@@ -2,6 +2,11 @@ import { getMicrosoftGraphToken } from "@/lib/microsoft-graph";
 
 let resolvedDriveId: string | undefined;
 
+async function graphErrorDetail(response: Response) {
+  const detail = await response.clone().text();
+  return detail.slice(0, 500);
+}
+
 async function getDriveId(token: string) {
   const configuredDriveId = process.env.SHAREPOINT_DRIVE_ID?.trim();
   if (configuredDriveId) return configuredDriveId;
@@ -13,7 +18,10 @@ async function getDriveId(token: string) {
     headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
   });
-  if (!response.ok) throw new Error(`No fue posible resolver la biblioteca de SharePoint (${response.status}).`);
+  if (!response.ok) {
+    const detail = await graphErrorDetail(response);
+    throw new Error(`No fue posible resolver la biblioteca de SharePoint (${response.status}). ${detail}`);
+  }
   const drive = (await response.json()) as { id?: string };
   if (!drive.id) throw new Error("Microsoft Graph no devolvió el ID de la biblioteca de SharePoint.");
   resolvedDriveId = drive.id;
@@ -51,7 +59,10 @@ async function ensureFolderPath(token: string, driveId: string, segments: string
       parentId = folder.id;
       continue;
     }
-    if (existing.status !== 404) throw new Error(`No fue posible comprobar la carpeta de SharePoint (${existing.status}).`);
+    if (existing.status !== 404) {
+      const detail = await graphErrorDetail(existing);
+      throw new Error(`No fue posible comprobar la carpeta de SharePoint (${existing.status}). ${detail}`);
+    }
 
     const childrenUrl = parentId
       ? `https://graph.microsoft.com/v1.0/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(parentId)}/children`
@@ -63,7 +74,8 @@ async function ensureFolderPath(token: string, driveId: string, segments: string
       cache: "no-store",
     });
     if (!created.ok && created.status !== 409) {
-      throw new Error(`No fue posible crear la carpeta '${segment}' en SharePoint (${created.status}).`);
+      const detail = await graphErrorDetail(created);
+      throw new Error(`No fue posible crear la carpeta '${segment}' en SharePoint (${created.status}). ${detail}`);
     }
 
     if (created.ok) {
@@ -100,7 +112,10 @@ export async function uploadDocument(objectKey: string, content: Uint8Array, con
     body: new Blob([content as BlobPart], { type: contentType }),
     cache: "no-store",
   });
-  if (!response.ok) throw new Error(`No fue posible almacenar el documento en SharePoint (${response.status}).`);
+  if (!response.ok) {
+    const detail = await graphErrorDetail(response);
+    throw new Error(`No fue posible almacenar el documento en SharePoint (${response.status}). ${detail}`);
+  }
 }
 
 export async function downloadDocument(objectKey: string) {
@@ -109,7 +124,10 @@ export async function downloadDocument(objectKey: string) {
     headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
   });
-  if (!response.ok) throw new Error(`No fue posible recuperar el documento de SharePoint (${response.status}).`);
+  if (!response.ok) {
+    const detail = await graphErrorDetail(response);
+    throw new Error(`No fue posible recuperar el documento de SharePoint (${response.status}). ${detail}`);
+  }
   return response;
 }
 
