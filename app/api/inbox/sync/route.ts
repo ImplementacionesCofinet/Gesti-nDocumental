@@ -63,7 +63,7 @@ function configuration() {
     tenantId: process.env.GRAPH_TENANT_ID?.trim() || "",
     clientId: process.env.GRAPH_CLIENT_ID?.trim() || "",
     clientSecret: process.env.GRAPH_CLIENT_SECRET?.trim() || "",
-    mailboxStartDate: process.env.INVOICE_MAILBOX_START_DATE?.trim() || "2026-10-01",
+    mailboxStartDate: process.env.INVOICE_MAILBOX_START_DATE?.trim() || "2026-12-01",
   };
 }
 

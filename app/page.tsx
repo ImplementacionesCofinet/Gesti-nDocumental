@@ -1,6 +1,7 @@
 "use client"
 
-import { Fragment, useEffect, useMemo, useState } from "react"
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
+import Link from "next/link"
 import { useSession } from "next-auth/react"
 import type { LucideIcon } from "lucide-react"
 import {
@@ -31,6 +32,7 @@ import {
   ShieldCheck,
   Upload,
   UserRound,
+  UsersRound,
   WalletCards,
   X,
   ZoomIn,
@@ -427,8 +429,9 @@ function navigationTab(label: string, role: Role) {
 }
 
 export default function Home() {
-  const { data: session } = useSession()
+  const { data: session, update } = useSession()
   const role = (session?.user?.appRole as Role | undefined) ?? "Radicador"
+  const assignedRoles = (session?.user?.appRoles ?? [role]) as Role[]
   const activeUser = session?.user?.name ?? session?.user?.email ?? "Usuario"
   const activeUserEmail = session?.user?.email?.toLowerCase() ?? ""
   const [invoices, setInvoices] = useState<Invoice[]>([])
@@ -462,10 +465,11 @@ export default function Home() {
   const [consultationDateFrom, setConsultationDateFrom] = useState("")
   const [consultationDateTo, setConsultationDateTo] = useState("")
   const [consultationStage, setConsultationStage] = useState<"Todos" | Role>("Todos")
-  const [, setClockTick] = useState(Date.now())
+  const [, setClockTick] = useState(0)
   const [mobileNav, setMobileNav] = useState(false)
   const [toast, setToast] = useState("")
   const [syncingMailbox, setSyncingMailbox] = useState(false)
+  const [switchingRole, setSwitchingRole] = useState(false)
   const [dianLoading, setDianLoading] = useState(false)
   const [dianResult, setDianResult] = useState<DianConciliationResult | null>(null)
   const [mailboxState, setMailboxState] = useState<MailboxState>({
@@ -556,7 +560,12 @@ export default function Home() {
     },
   ]
 
-  async function hydratePersistedInvoices() {
+  const showToast = useCallback((message: string) => {
+    setToast(message)
+    window.setTimeout(() => setToast(""), 3000)
+  }, [])
+
+  const hydratePersistedInvoices = useCallback(async () => {
     try {
       const response = await fetch("/api/invoices", { cache: "no-store" })
       const responseText = await response.text()
@@ -573,7 +582,7 @@ export default function Home() {
       console.error(message)
       showToast(message)
     }
-  }
+  }, [showToast])
 
   async function uploadInvoiceFile(invoiceId: string, file: File, kind: string) {
     const form = new FormData()
@@ -645,7 +654,7 @@ export default function Home() {
       window.clearTimeout(initialSync)
       window.clearInterval(interval)
     }
-  }, [])
+  }, [hydratePersistedInvoices])
 
   useEffect(() => {
     const interval = window.setInterval(() => setClockTick(Date.now()), 60_000)
@@ -666,11 +675,21 @@ export default function Home() {
         setAssignment((current) => current || users[0]?.email || "")
       })
       .catch(() => showToast("No fue posible cargar la configuración de usuarios."))
-  }, [session?.user?.email])
+  }, [session?.user?.email, showToast])
 
-  function showToast(message: string) {
-    setToast(message)
-    window.setTimeout(() => setToast(""), 3000)
+  async function switchRole(nextRole: string) {
+    if (switchingRole || !assignedRoles.includes(nextRole as Role) || nextRole === role) return
+    setSwitchingRole(true)
+    try {
+      await update({ appRole: nextRole })
+      setActiveTab("Todos")
+      setExpandedId(null)
+      await hydratePersistedInvoices()
+    } catch {
+      showToast("No fue posible cambiar de rol.")
+    } finally {
+      setSwitchingRole(false)
+    }
   }
 
   async function handleDianUpload(file: File | undefined) {
@@ -1915,6 +1934,12 @@ export default function Home() {
                 )
               })}
             </nav>
+            {role === "Administrador" && activeUserEmail === "automatizaciones.cofinet@cofinet.com.au" && (
+              <Link href="/admin/users" className="mt-5 flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm text-[#b6cccc] transition hover:bg-white/7 hover:text-white">
+                <UsersRound className="size-[18px] text-[#83a8ab]" />
+                <span>Usuarios y roles</span>
+              </Link>
+            )}
           </div>
           <div className="border-t border-white/10 p-4">
             <div className="flex items-center gap-3 rounded-xl bg-white/7 px-3 py-3">
@@ -1934,10 +1959,21 @@ export default function Home() {
               <span className="text-sm font-medium text-[#10242e] sm:hidden">{pageTitle}</span>
             </div>
             <div className="flex items-center gap-2 sm:gap-4">
-              <div className="hidden items-center gap-2 rounded-xl border border-[#d7e4e4] bg-[#fbfdfd] px-2.5 py-1.5 sm:flex">
-                <UserRound className="size-4 text-[#6d8a8c]" />
-                <span className="text-xs font-semibold text-[#31515a]">{activeUser} · {role}</span>
-              </div>
+              {assignedRoles.length > 1 ? (
+                <Select value={role} onValueChange={(value) => void switchRole(value)} disabled={switchingRole}>
+                  <SelectTrigger aria-label="Cambiar rol activo" className="h-9 max-w-[190px] rounded-xl border-[#cce7e1] bg-[#f7fcfa] text-xs font-semibold text-[#147c70] shadow-none sm:max-w-[230px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    {assignedRoles.map((assignedRole) => <SelectItem key={assignedRole} value={assignedRole}>{assignedRole}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <div className="hidden items-center gap-2 rounded-xl border border-[#d7e4e4] bg-[#fbfdfd] px-2.5 py-1.5 sm:flex">
+                  <UserRound className="size-4 text-[#6d8a8c]" />
+                  <span className="text-xs font-semibold text-[#31515a]">{activeUser} · {role}</span>
+                </div>
+              )}
               <button className="relative rounded-xl p-2 text-[#557079] hover:bg-[#eef4f4]" aria-label="Notificaciones"><Bell className="size-5" /><span className="absolute right-1.5 top-1.5 size-2 rounded-full bg-[#ef8a4d] ring-2 ring-white" /></button>
               <div className="hidden h-7 w-px bg-[#dce7e7] sm:block" />
               <div className="flex items-center gap-2.5"><div className="flex size-8 items-center justify-center rounded-full bg-[#e2b27c] text-xs font-bold text-[#49331e]">{avatarLetters(activeUser)}</div><span className="hidden text-sm font-medium text-[#314a54] sm:block">{activeUser}</span></div>

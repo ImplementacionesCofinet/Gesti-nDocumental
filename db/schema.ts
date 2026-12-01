@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { bigint, index, integer, jsonb, pgTable, serial, text, uniqueIndex } from "drizzle-orm/pg-core";
+import { bigint, boolean, index, integer, jsonb, pgTable, serial, text, uniqueIndex } from "drizzle-orm/pg-core";
 
 export const invoiceRecords = pgTable(
   "invoice_records",
@@ -87,3 +87,13 @@ export const ingestionMessages = pgTable(
     statusIndex: index("idx_ingestion_messages_status").on(table.status),
   }),
 );
+
+export const appUsers = pgTable("app_users", {
+  email: text("email").primaryKey(),
+  roles: jsonb("roles").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+  active: boolean("active").notNull().default(true),
+  area: text("area").notNull().default(""),
+  costCenter: text("cost_center").notNull().default(""),
+  createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+  updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+});

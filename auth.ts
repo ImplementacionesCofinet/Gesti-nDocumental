@@ -1,30 +1,9 @@
 import NextAuth from "next-auth";
 import MicrosoftEntraID from "next-auth/providers/microsoft-entra-id";
+import { environmentRoleAssignments, rolesForEmail } from "@/lib/app-users";
 
-const allowedRoles = new Set([
-  "Administrador",
-  "Radicador",
-  "Aprobador",
-  "Contabilidad",
-  "Rechazos DIAN manuales",
-  "Tesorería",
-  "Legalizaciones",
-]);
-
-export function roleAssignments(): Record<string, string> {
-  try {
-    const value = JSON.parse(process.env.APP_ROLE_ASSIGNMENTS ?? "{}");
-    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-    const assignments: Record<string, string> = {};
-    for (const [email, role] of Object.entries(value as Record<string, unknown>)) {
-      if (email.includes("@") && typeof role === "string" && allowedRoles.has(role)) {
-        assignments[email.trim().toLowerCase()] = role;
-      }
-    }
-    return assignments;
-  } catch {
-    return {};
-  }
+export function roleAssignments(): Record<string, string[]> {
+  return environmentRoleAssignments();
 }
 
 export function userProfiles(): Record<string, { area: string; costCenter: string }> {
@@ -50,16 +29,24 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
   providers: [MicrosoftEntraID],
   pages: { signIn: "/signin" },
   callbacks: {
-    signIn({ user }) {
-      return Boolean(user.email && roleAssignments()[user.email.trim().toLowerCase()]);
+    async signIn({ user }) {
+      return Boolean(user.email && (await rolesForEmail(user.email)).length);
     },
-    jwt({ token, user }) {
+    async jwt({ token, user, trigger, session: update }) {
       const email = user?.email ?? token.email;
-      token.appRole = typeof email === "string" ? roleAssignments()[email.trim().toLowerCase()] : undefined;
+      const roles = typeof email === "string" ? await rolesForEmail(email) : [];
+      token.appRoles = roles;
+      const requestedRole = (update as { appRole?: unknown } | undefined)?.appRole;
+      if (trigger === "update" && typeof requestedRole === "string" && roles.includes(requestedRole)) {
+        token.appRole = requestedRole;
+      }
+      const activeRole = typeof token.appRole === "string" ? token.appRole : "";
+      if (!roles.includes(activeRole)) token.appRole = roles[0];
       return token;
     },
     session({ session, token }) {
       if (session.user && typeof token.appRole === "string") session.user.appRole = token.appRole;
+      if (session.user) session.user.appRoles = Array.isArray(token.appRoles) ? token.appRoles : [];
       return session;
     },
     authorized({ auth, request }) {

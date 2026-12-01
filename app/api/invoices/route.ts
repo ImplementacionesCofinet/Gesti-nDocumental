@@ -1,4 +1,4 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, gte, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
@@ -20,15 +20,21 @@ export async function GET() {
 
   try {
     const db = getDb();
+    const visibleFrom = process.env.INVOICE_MAILBOX_START_DATE?.trim() || "2026-12-01";
+    const receivedSince = `${visibleFrom}T00:00:00Z`;
     const [rows, fileRows] = await Promise.all([
       (user.role === "Administrador"
-        ? db.select().from(invoiceRecords)
+        ? db.select().from(invoiceRecords).where(gte(invoiceRecords.receivedAt, receivedSince))
         : user.role === "Aprobador"
           ? db.select().from(invoiceRecords).where(and(
+              gte(invoiceRecords.receivedAt, receivedSince),
               eq(invoiceRecords.currentRole, user.role),
               sql`lower(${invoiceRecords.assignedTo}) = ${user.email.toLowerCase()}`,
             ))
-          : db.select().from(invoiceRecords).where(eq(invoiceRecords.currentRole, user.role)))
+          : db.select().from(invoiceRecords).where(and(
+              gte(invoiceRecords.receivedAt, receivedSince),
+              eq(invoiceRecords.currentRole, user.role),
+            )))
         .orderBy(desc(invoiceRecords.receivedAt)),
       db.select().from(invoiceFiles),
     ]);

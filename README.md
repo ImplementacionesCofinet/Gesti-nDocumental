@@ -19,11 +19,12 @@ Copia `.env.example` a `.env.local` para desarrollo. En Vercel configura las mis
 - `AUTH_SECRET`: secreto aleatorio de Auth.js; genera uno con `openssl rand -base64 32`.
 - `AUTH_MICROSOFT_ENTRA_ID_ID`, `AUTH_MICROSOFT_ENTRA_ID_SECRET`, `AUTH_MICROSOFT_ENTRA_ID_ISSUER`: credenciales y tenant de la aplicación Entra.
 - `CRON_SECRET`: secreto aleatorio compartido con Vercel Cron para la sincronización programada.
-- `APP_ROLE_ASSIGNMENTS`: JSON que asigna un rol a cada email corporativo. Solo emails incluidos pueden iniciar sesión.
+- `APP_ADMIN_EMAIL`: cuenta administradora principal, fija y protegida. Valor de producción: `automatizaciones.cofinet@cofinet.com.au`.
+- `APP_ROLE_ASSIGNMENTS`: asignaciones JSON de respaldo/compatibilidad. Las altas y cambios operativos se administran desde Usuarios y roles; quien tenga varios puede cambiar el rol activo desde la barra superior.
 - `APP_USER_PROFILES`: JSON opcional por email con `area` y `costCenter`.
 - `GRAPH_TENANT_ID`, `GRAPH_CLIENT_ID`, `GRAPH_CLIENT_SECRET`: identidad de aplicación usada por Microsoft Graph para correo y SharePoint.
 - `INVOICE_MAILBOX_ADDRESS`: buzón compartido de facturas; no hay un valor por defecto.
-- `INVOICE_MAILBOX_START_DATE`: primera fecha incluida al sincronizar el buzón. Valor inicial: `2026-10-01`.
+- `INVOICE_MAILBOX_START_DATE`: fecha mínima para sincronizar correos y mostrar facturas. Valor inicial: `2026-12-01`.
 - `SHAREPOINT_SITE_ID`: ID del sitio; la app resuelve la biblioteca predeterminada automáticamente.
 - `SHAREPOINT_DRIVE_ID`: opcional; configura un drive específico si el sitio tiene más de una biblioteca.
 - `SHAREPOINT_DOCUMENT_FOLDER`: ruta base dentro de la biblioteca, por ejemplo `Facturas recibidas` o `Aprobaciones de facturas 2 (EN DESARROLLO)/Facturas recibidas`. La app crea las carpetas que falten.
@@ -37,7 +38,7 @@ Crea en SharePoint una biblioteca privada con retención, auditoría y respaldo 
 Ejemplo para `APP_ROLE_ASSIGNMENTS`:
 
 ```json
-{"radicador@empresa.com":"Radicador","aprobador@empresa.com":"Aprobador","admin@empresa.com":"Administrador"}
+{"radicador@empresa.com":"Radicador","aprobador@empresa.com":"Aprobador","analista.contable@empresa.com":["Contabilidad","Legalizaciones"]}
 ```
 
 Ejemplo para `APP_USER_PROFILES`:
@@ -46,7 +47,7 @@ Ejemplo para `APP_USER_PROFILES`:
 {"aprobador@empresa.com":{"area":"Compras","costCenter":"Centro de costos 3"}}
 ```
 
-Los roles permitidos son `Administrador`, `Radicador`, `Aprobador`, `Contabilidad`, `Rechazos DIAN manuales`, `Tesorería` y `Legalizaciones`. La configuración vive en variables protegidas del entorno. Las API comprueban sesión, rol, asignación a la bandeja y origen de las mutaciones. Vercel Cron sincroniza el buzón cada cinco minutos; esta frecuencia requiere un plan Vercel compatible con ejecuciones de cron de cinco minutos. Configura `CRON_SECRET` en el entorno de producción.
+Los roles permitidos son `Administrador`, `Radicador`, `Aprobador`, `Contabilidad`, `Rechazos DIAN manuales`, `Tesorería` y `Legalizaciones`. Los usuarios, roles múltiples y estado activo/inactivo se guardan en PostgreSQL y se administran desde **Usuarios y roles**, opción disponible solo para la cuenta administradora fija. La migración `0003_curvy_cargill.sql` crea la tabla y deja inicializados a `automatizaciones.cofinet@cofinet.com.au` como administrador y a `juan.garcia@cofinet.com.au` con Contabilidad y Legalizaciones. Las API verifican la sesión y la asignación del rol activo.
 
 ## Base de datos
 
@@ -56,6 +57,8 @@ La migración PostgreSQL inicial y el cambio incremental se encuentran en `drizz
 pnpm install --frozen-lockfile
 pnpm db:migrate
 ```
+
+En la base de producción existente, cuyo esquema inicial se creó manualmente, no ejecutes de nuevo las migraciones `0000` a `0002`. Aplica únicamente `drizzle/postgres/0003_curvy_cargill.sql` desde Neon SQL Editor antes de desplegar esta versión; crea `app_users` e inicializa las cuentas administradoras/operativas acordadas.
 
 No ejecutes migraciones automáticamente en cada build de Vercel. El esquema actual persiste las facturas, referencias a archivos, idempotencia de ingesta e información de workflow. No hay un proceso automático de importación desde una base D1 anterior; antes del corte, valida si existen datos que deban migrarse.
 

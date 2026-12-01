@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
-import { roleAssignments } from "@/auth";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
+import { rolesForEmail } from "@/lib/app-users";
 import type { AppRole } from "@/lib/api-auth";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 
@@ -132,14 +132,14 @@ export async function PATCH(
       assignedTo = null;
       if (targetRole === "Aprobador") {
         const approverEmail = requestedAssignee || previousApproverEmail;
-        if (roleAssignments()[approverEmail] !== "Aprobador") {
+        if (!(await rolesForEmail(approverEmail)).includes("Aprobador")) {
           return Response.json({ error: "Selecciona un aprobador corporativo configurado." }, { status: 400 });
         }
         assignedTo = approverEmail;
       }
     }
     if (user.role === "Administrador" && targetRole === "Aprobador" && requestedAssignee) {
-      if (roleAssignments()[requestedAssignee] !== "Aprobador") {
+      if (!(await rolesForEmail(requestedAssignee)).includes("Aprobador")) {
         return Response.json({ error: "La asignación debe corresponder a un aprobador configurado." }, { status: 400 });
       }
       assignedTo = requestedAssignee;
