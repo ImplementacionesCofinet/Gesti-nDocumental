@@ -1744,11 +1744,12 @@ export default function Home() {
               <div className="rounded-xl border border-[#dce7e7] bg-white p-4">
                 <p className="text-sm font-semibold text-[#36525a]">6 · Asignar al Aprobador</p>
                 <p className="mt-1 text-xs leading-5 text-[#84959a]">La asignación solo está disponible cuando el NIT del destinatario es válido.</p>
+                {approvers.length === 0 && <p role="status" className="mt-2 text-xs font-medium text-[#a34b18]">No hay usuarios activos con rol Aprobador. El administrador debe asignar ese rol en Usuarios y roles.</p>}
                 <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end">
                   <div className="min-w-0 flex-1">
                     <label htmlFor={"assignment-" + invoice.id} className="mb-1.5 block text-xs font-semibold text-[#557079]">Aprobador responsable <span className="text-[#b54d4d]">*</span></label>
                     <Select value={assignment} onValueChange={setAssignment}>
-                      <SelectTrigger id={"assignment-" + invoice.id} className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm text-[#36525a] shadow-none"><SelectValue /></SelectTrigger>
+                      <SelectTrigger id={"assignment-" + invoice.id} disabled={approvers.length === 0} className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm text-[#36525a] shadow-none"><SelectValue placeholder="Selecciona un aprobador" /></SelectTrigger>
                       <SelectContent>
                         {approvers.map((approver) => (
                           <SelectItem key={approver.email} value={approver.email}>
