@@ -199,6 +199,7 @@ const costCenterOptions = [
   "Oficina UK",
   "Beneficio",
   "Producción",
+  "COMERCIO EXTERIOR",
 ]
 
 const roleConfig: Record<Role, { title: string; subtitle: string; icon: LucideIcon; nav: string[] }> = {
