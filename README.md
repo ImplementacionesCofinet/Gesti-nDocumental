@@ -69,7 +69,7 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-En Vercel configura Node.js 22, usa `pnpm install --frozen-lockfile` como instalación y `pnpm build` como build. Ejecuta antes de publicar:
+En Vercel configura Node.js 22, usa `pnpm install --frozen-lockfile` como instalación y `pnpm build` como build. Revisión de despliegue: 2026-12-01. Ejecuta antes de publicar:
 
 ```sh
 pnpm exec tsc --noEmit
