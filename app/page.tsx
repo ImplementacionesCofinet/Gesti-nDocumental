@@ -1468,10 +1468,18 @@ export default function Home() {
               <p className="text-xs text-[#84959a]">{document.label}</p>
             </div>
             {document.url ? (
-              <a href={document.url} download className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold text-[#147c70] hover:underline">
-                <Download className="size-3.5" />
-                Descargar
-              </a>
+              <div className="flex shrink-0 items-center gap-3">
+                {/\.(pdf|png|jpe?g)$/i.test(document.name) && (
+                  <a href={document.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#147c70] hover:underline">
+                    <ZoomIn className="size-3.5" />
+                    Ver
+                  </a>
+                )}
+                <a href={document.url} download className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#147c70] hover:underline">
+                  <Download className="size-3.5" />
+                  Descargar
+                </a>
+              </div>
             ) : (
               <span className="shrink-0 text-xs text-[#9aabad]">No disponible</span>
             )}
@@ -1859,6 +1867,11 @@ export default function Home() {
             {isCurrentRole && role === "Tesorería" && invoice.stage === "En pago" && (
               <div className="space-y-3 rounded-xl border border-[#d9d2f2] bg-[#faf8ff] p-4">
                 <div><p className="text-sm font-semibold text-[#51458a]">Cerrar el pago</p><p className="mt-1 text-xs leading-5 text-[#756ca1]">La factura permanece en Tesorería hasta guardar el comprobante y archivarla.</p></div>
+                <div className="rounded-lg border border-[#e1dcf2] bg-white px-3 py-2.5">
+                  <p className="text-xs font-medium text-[#756ca1]">CP generada por Contabilidad</p>
+                  <p className="mt-1 break-all text-sm font-semibold text-[#51458a]">{invoice.causationDocument || "Pendiente de registrar"}</p>
+                  <p className="mt-1 text-xs text-[#84959a]">Los soportes adjuntos se pueden abrir desde “Documentos y soportes” del expediente.</p>
+                </div>
                 <label htmlFor={"payment-" + invoice.id} className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-dashed border-[#cfc7eb] bg-white px-3 py-3 text-sm text-[#51458a]">
                   <span className="flex min-w-0 items-center gap-2"><Upload className="size-4 shrink-0" /><span className="truncate">{paymentProofDraft || "Seleccionar comprobante de pago"}</span></span>
                   <span className="text-xs font-semibold text-[#62529b]">Examinar</span>
