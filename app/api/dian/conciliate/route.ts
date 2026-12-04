@@ -108,7 +108,7 @@ export async function POST(request: Request) {
       notes: [
         "El cruce principal se hace por CUFE/CUDE.",
         "Si una factura no tiene CUFE en el registro, se revisa como respaldo por NIT del emisor + prefijo + folio.",
-        "El Excel de la DIAN no contiene PDF ni XML. Los faltantes se radican automáticamente cuando el ZIP con ambos archivos está disponible en el buzón y se sincroniza.",
+        "El Excel de la DIAN no contiene PDF ni XML. Los faltantes se incorporan al sincronizar el ZIP del buzón o registrar manualmente el PDF recibido.",
       ],
       missing: missingDocuments,
       invalid: invalidRecipient,

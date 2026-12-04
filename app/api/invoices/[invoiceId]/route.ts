@@ -1,9 +1,11 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { rolesForEmail } from "@/lib/app-users";
 import type { AppRole } from "@/lib/api-auth";
 import { invoiceFiles, invoiceRecords, workflowNotifications } from "@/db/schema";
+import { invoiceFilenameBase } from "@/lib/document-naming.js";
+import { renameInvoiceStorage } from "@/lib/document-storage";
 import { sendMicrosoftGraphMail } from "@/lib/microsoft-graph";
 
 const workflowFieldsByRole: Record<AppRole, Set<string>> = {
@@ -43,6 +45,13 @@ const validRoles = new Set<AppRole>([
   "Administrador", "Radicador", "Aprobador", "Contabilidad", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones",
 ]);
 const validStages = new Set(["Nueva", "En revisión", "Devuelta", "Por rechazar", "En pago", "Archivada"]);
+const editableInvoiceFields = new Set([
+  "number", "prefix", "folio", "supplier", "supplierNit", "amount", "dueDate", "dueSource",
+  "recipientName", "recipientNit", "documentType", "description", "paymentTerm", "cufe", "issueDate",
+]);
+const editableDocumentTypes = new Set([
+  "Factura electrónica", "Nota crédito", "Nota débito", "Documento equivalente",
+]);
 const validReturnCategories = new Set([
   "Falta de documentos o soportes", "Mala asignación", "Datos incompletos o incorrectos",
   "Centro de costos o área", "Corrección solicitada al proveedor", "Diferencia de valor o concepto", "Otro",
@@ -100,18 +109,113 @@ export async function PATCH(
     if (!updates || typeof updates !== "object" || Array.isArray(updates)) {
       return Response.json({ error: "Actualización inválida." }, { status: 400 });
     }
-    if (Object.keys(updates).some((field) => !workflowFieldsByRole[user.role].has(field))) {
-      return Response.json({ error: "La actualización incluye campos no permitidos." }, { status: 400 });
-    }
 
     const db = getDb();
     const [invoice] = await db.select().from(invoiceRecords).where(eq(invoiceRecords.id, invoiceId)).limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
+    const canEditInvoice = user.role === "Radicador" &&
+      invoice.currentRole === "Radicador" &&
+      invoice.stage !== "Archivada" &&
+      !/cuenta de cobro|documento soporte/i.test(invoice.documentType);
+    const requestedInvoiceFields = Object.keys(updates).filter((field) => editableInvoiceFields.has(field));
+    if (requestedInvoiceFields.length > 0 && !canEditInvoice) {
+      return Response.json({ error: "Solo puedes editar los datos mientras la factura está en la bandeja del Radicador." }, { status: 403 });
+    }
+    if (Object.keys(updates).some((field) =>
+      !workflowFieldsByRole[user.role].has(field) && !(canEditInvoice && editableInvoiceFields.has(field))
+    )) {
+      return Response.json({ error: "La actualización incluye campos no permitidos." }, { status: 400 });
+    }
     if (user.role !== "Administrador" && invoice.currentRole !== user.role) {
       return Response.json({ error: "Esta factura no está en tu bandeja." }, { status: 403 });
     }
     if (user.role === "Aprobador" && invoice.assignedTo?.toLowerCase() !== user.email.toLowerCase()) {
       return Response.json({ error: "Esta factura está asignada a otro aprobador." }, { status: 403 });
+    }
+
+    const documentUpdates: {
+      number?: string;
+      prefix?: string;
+      folio?: string;
+      supplier?: string;
+      supplierNit?: string;
+      amount?: number;
+      dueDate?: string | null;
+      dueSource?: string;
+      recipientName?: string;
+      recipientNit?: string;
+      documentType?: string;
+      description?: string;
+      paymentTerm?: string | null;
+      cufe?: string | null;
+    } = {};
+    for (const field of requestedInvoiceFields) {
+      const value = updates[field];
+      if (["number", "prefix", "folio", "supplier", "supplierNit", "dueSource", "recipientName", "recipientNit", "documentType", "description", "paymentTerm", "cufe", "issueDate"].includes(field) && typeof value !== "string") {
+        return Response.json({ error: `El campo ${field} debe ser texto.` }, { status: 400 });
+      }
+      if (typeof value === "string" && value.length > (field === "description" ? 5000 : 500)) {
+        return Response.json({ error: `El campo ${field} excede la longitud permitida.` }, { status: 400 });
+      }
+      if (field === "amount" && (!Number.isSafeInteger(value) || Number(value) < 0)) {
+        return Response.json({ error: "El valor debe ser un número entero igual o mayor que cero." }, { status: 400 });
+      }
+      if ((field === "dueDate" || field === "issueDate") && typeof value === "string" && value) {
+        const date = new Date(`${value}T00:00:00.000Z`);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) {
+          return Response.json({ error: "Ingresa una fecha válida." }, { status: 400 });
+        }
+      }
+      if (field === "documentType" && typeof value === "string" && !editableDocumentTypes.has(value)) {
+        return Response.json({ error: "El tipo documental seleccionado no es válido." }, { status: 400 });
+      }
+      if (typeof value === "string") {
+        const cleaned = value.trim();
+        if (field === "number") documentUpdates.number = cleaned;
+        if (field === "prefix") documentUpdates.prefix = cleaned;
+        if (field === "folio") documentUpdates.folio = cleaned;
+        if (field === "supplier") documentUpdates.supplier = cleaned;
+        if (field === "supplierNit") documentUpdates.supplierNit = cleaned;
+        if (field === "dueSource") documentUpdates.dueSource = cleaned;
+        if (field === "recipientName") documentUpdates.recipientName = cleaned;
+        if (field === "recipientNit") documentUpdates.recipientNit = cleaned;
+        if (field === "documentType") documentUpdates.documentType = cleaned;
+        if (field === "description") documentUpdates.description = cleaned;
+        if (field === "paymentTerm") documentUpdates.paymentTerm = cleaned || null;
+        if (field === "cufe") documentUpdates.cufe = cleaned || null;
+      }
+      if (field === "amount") documentUpdates.amount = Number(value);
+      if (field === "dueDate") documentUpdates.dueDate = typeof value === "string" && value ? value : null;
+    }
+    for (const field of ["number", "folio", "supplier", "supplierNit", "recipientName", "recipientNit"] as const) {
+      if (documentUpdates[field] !== undefined && !documentUpdates[field]) {
+        return Response.json({ error: "Número, folio, proveedor y datos del destinatario son obligatorios." }, { status: 400 });
+      }
+    }
+    const identityChanged =
+      (documentUpdates.supplierNit ?? invoice.supplierNit).toLowerCase() !== invoice.supplierNit.toLowerCase() ||
+      (documentUpdates.prefix ?? invoice.prefix).toLowerCase() !== invoice.prefix.toLowerCase() ||
+      (documentUpdates.folio ?? invoice.folio).toLowerCase() !== invoice.folio.toLowerCase() ||
+      (documentUpdates.cufe ?? invoice.cufe ?? "").toLowerCase() !== (invoice.cufe ?? "").toLowerCase();
+    if (canEditInvoice && identityChanged) {
+      const supplierNit = documentUpdates.supplierNit ?? invoice.supplierNit;
+      const prefix = documentUpdates.prefix ?? invoice.prefix;
+      const folio = documentUpdates.folio ?? invoice.folio;
+      const cufe = documentUpdates.cufe ?? invoice.cufe ?? "";
+      const duplicateConditions = [
+        sql`(
+          lower(${invoiceRecords.supplierNit}) = ${supplierNit.toLowerCase()}
+          AND lower(${invoiceRecords.prefix}) = ${prefix.toLowerCase()}
+          AND lower(${invoiceRecords.folio}) = ${folio.toLowerCase()}
+        )`,
+      ];
+      if (cufe) duplicateConditions.push(sql`lower(${invoiceRecords.cufe}) = ${cufe.toLowerCase()}`);
+      const [duplicate] = await db.select({ id: invoiceRecords.id }).from(invoiceRecords)
+        .where(and(sql`${invoiceRecords.id} <> ${invoiceId}`, or(...duplicateConditions)))
+        .limit(1);
+      if (duplicate) {
+        return Response.json({ error: "Ya existe otro documento con ese CUFE o con el mismo NIT, prefijo y folio." }, { status: 409 });
+      }
     }
 
     const targetRole = typeof updates.currentRole === "string" ? updates.currentRole : invoice.currentRole;
@@ -127,12 +231,15 @@ export async function PATCH(
     }
 
     const now = new Date().toISOString();
+    const workflowUpdates = Object.fromEntries(
+      Object.entries(updates).filter(([field]) => !editableInvoiceFields.has(field)),
+    );
     const {
       comments: requestedComments,
       lastMovement: requestedMovement,
       returnReasonCategory: requestedReturnCategory,
       ...stateUpdates
-    } = updates;
+    } = workflowUpdates;
     const requestedAssignee = typeof updates.assignedTo === "string" ? updates.assignedTo.trim().toLowerCase() : "";
     const priorVisits = Array.isArray(invoice.workflowState.workflowVisits)
       ? invoice.workflowState.workflowVisits.filter((visit): visit is Record<string, unknown> => Boolean(visit) && typeof visit === "object")
@@ -159,7 +266,8 @@ export async function PATCH(
     if (updates.assignedTo !== undefined && targetRole !== "Aprobador" && targetRole === invoice.currentRole) {
       return Response.json({ error: "La asignación solo puede cambiar al asignar un Aprobador." }, { status: 400 });
     }
-    if (invoice.currentRole === "Radicador" && targetRole === "Aprobador" && invoice.recipientNit.replace(/\D/g, "").slice(0, 9) !== "901373083") {
+    const targetRecipientNit = documentUpdates.recipientNit ?? invoice.recipientNit;
+    if (invoice.currentRole === "Radicador" && targetRole === "Aprobador" && targetRecipientNit.replace(/\D/g, "").slice(0, 9) !== "901373083") {
       return Response.json({ error: "No se puede radicar: el NIT destinatario no coincide." }, { status: 400 });
     }
 
@@ -273,8 +381,33 @@ export async function PATCH(
       return Response.json({ error: "Registra el documento de legalización antes de archivar." }, { status: 400 });
     }
 
+    let renamedFiles: Awaited<ReturnType<typeof renameInvoiceStorage>> = [];
+    const changesFilename = ["number", "prefix", "folio", "supplier", "issueDate"]
+      .some((field) => requestedInvoiceFields.includes(field));
+    if (canEditInvoice && changesFilename) {
+      const files = await db.select({
+        id: invoiceFiles.id,
+        filename: invoiceFiles.filename,
+        fileKind: invoiceFiles.fileKind,
+        objectKey: invoiceFiles.objectKey,
+      }).from(invoiceFiles).where(eq(invoiceFiles.invoiceId, invoiceId));
+      const pdf = files.find((file) => file.fileKind === "pdf");
+      const currentDate = pdf?.filename.match(/^(\d{4}-\d{2}-\d{2})_/)?.[1] || invoice.receivedAt.slice(0, 10);
+      const issueDate = typeof updates.issueDate === "string" && updates.issueDate ? updates.issueDate : currentDate;
+      const targetBaseName = invoiceFilenameBase({
+        issueDate,
+        receivedAt: invoice.receivedAt,
+        prefix: documentUpdates.prefix ?? invoice.prefix,
+        folio: documentUpdates.folio ?? invoice.folio,
+        number: documentUpdates.number ?? invoice.number,
+        supplier: documentUpdates.supplier ?? invoice.supplier,
+      });
+      renamedFiles = await renameInvoiceStorage(files, targetBaseName);
+    }
+
     const [updated] = await db.update(invoiceRecords)
       .set({
+        ...documentUpdates,
         stage: targetStage,
         currentRole: targetRole,
         assignedTo,
@@ -290,6 +423,11 @@ export async function PATCH(
       .returning({ id: invoiceRecords.id });
 
     if (!updated) return Response.json({ error: "El expediente cambió en otra sesión. Actualiza la bandeja e inténtalo de nuevo." }, { status: 409 });
+    for (const file of renamedFiles) {
+      await db.update(invoiceFiles)
+        .set({ filename: file.filename, objectKey: file.objectKey })
+        .where(eq(invoiceFiles.id, file.id));
+    }
 
     const assignmentChanged =
       targetRole === "Aprobador" &&

@@ -45,6 +45,10 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import {
+  InvoiceEditorDialog,
+  type InvoiceDraft,
+} from "@/components/invoice-editor-dialog"
 
 type Role =
   | "Administrador"
@@ -222,7 +226,7 @@ const roleConfig: Record<Role, { title: string; subtitle: string; icon: LucideIc
   },
   Radicador: {
     title: "Entrada automática",
-    subtitle: "Valida el destinatario, revisa los documentos recibidos y asígnalos a un Aprobador.",
+    subtitle: "Revisa y registra facturas, compáralas con el Excel de la DIAN y asígnalas a un Aprobador.",
     icon: Inbox,
     nav: ["Entrada automática", "Devueltas", "Archivo"],
   },
@@ -486,6 +490,11 @@ export default function Home() {
   const [switchingRole, setSwitchingRole] = useState(false)
   const [dianLoading, setDianLoading] = useState(false)
   const [dianResult, setDianResult] = useState<DianConciliationResult | null>(null)
+  const [invoiceEditor, setInvoiceEditor] = useState<{
+    mode: "create" | "edit"
+    invoice?: Invoice
+    initialValues?: Partial<InvoiceDraft>
+  } | null>(null)
   const [mailboxState, setMailboxState] = useState<MailboxState>({
     mailbox: "No configurado",
     configured: false,
@@ -770,22 +779,98 @@ export default function Home() {
     }
   }
 
+  async function saveInvoiceDraft(draft: InvoiceDraft, file?: File) {
+    if (invoiceEditor?.mode === "create") {
+      if (!file) throw new Error("Adjunta el PDF de la factura.")
+      const form = new FormData()
+      Object.entries(draft).forEach(([key, value]) => form.set(key, String(value)))
+      form.set("file", file)
+      const response = await fetch("/api/invoices", { method: "POST", body: form, cache: "no-store" })
+      const payload = await response.json() as { id?: string; error?: string }
+      if (!response.ok) throw new Error(payload.error || "No fue posible registrar la factura.")
+      await hydratePersistedInvoices()
+      setInvoiceEditor(null)
+      if (role === "Radicador") {
+        setActiveTab("Entrada automática")
+        setExpandedId(payload.id ?? null)
+        showToast("Factura registrada y guardada en SharePoint.")
+      } else {
+        showToast("Factura registrada y enviada a la bandeja del Radicador.")
+      }
+      return
+    }
+
+    const invoice = invoiceEditor?.invoice
+    if (!invoice) throw new Error("No se encontró la factura que deseas editar.")
+    const response = await fetch(`/api/invoices/${encodeURIComponent(invoice.id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        updates: {
+          ...draft,
+          amount: Number(draft.amount),
+          lastMovement: "El Radicador actualizó los datos del documento.",
+        },
+      }),
+      cache: "no-store",
+    })
+    const payload = await response.json() as { error?: string }
+    if (!response.ok) throw new Error(payload.error || "No fue posible guardar los cambios.")
+    await hydratePersistedInvoices()
+    setInvoiceEditor(null)
+    showToast("Información actualizada; los nombres en SharePoint quedaron sincronizados.")
+  }
+
   function renderDianMissingRows() {
     if (!dianResult || dianResult.missing.length === 0) return null
     return (
       <div className="mt-3">
         <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#a34b18]">Faltantes identificados</p>
-        <p className="mt-1 text-xs leading-5 text-[#84959a]">El Excel de la DIAN no incluye el XML ni el PDF. Los documentos faltantes se incorporan al sincronizar el buzón con el ZIP original.</p>
+        <p className="mt-1 text-xs leading-5 text-[#84959a]">El Excel de la DIAN no incluye el PDF. Si el documento no llegó por el buzón, puedes registrarlo manualmente con el PDF recibido.</p>
         <div className="mt-2 space-y-2">
           {dianResult.missing.slice(0, 6).map((row) => {
+            const documentType = row.documentType.toLowerCase().includes("nota crédito")
+              ? "Nota crédito"
+              : row.documentType.toLowerCase().includes("nota débito")
+                ? "Nota débito"
+                : row.documentType.toLowerCase().includes("equivalente")
+                  ? "Documento equivalente"
+                  : "Factura electrónica"
+            const issueDate = row.issueDate.match(/^\d{4}-\d{2}-\d{2}/)?.[0]
             return (
               <Fragment key={`${row.rowNumber}-${row.cufe}`}>
-                <div className="flex flex-col gap-2 rounded-lg border border-[#f0dfd2] bg-[#fffaf6] px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-col gap-2 rounded-lg border border-[#f0dfd2] bg-[#fffaf6] px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
                   <div className="min-w-0">
                     <p className="truncate text-xs font-semibold text-[#7e421f]">{row.prefix ? `${row.prefix}-` : ""}{row.folio} · {row.supplierName}</p>
                     <p className="truncate text-[11px] text-[#986642]">{row.documentType}</p>
                     <p className="truncate font-mono text-[10px] text-[#a27b61]">CUFE: {row.cufe || "No informado"}</p>
                   </div>
+                    {(role === "Radicador" || role === "Contabilidad") && (
+                      <Button
+                        type="button"
+                        onClick={() => setInvoiceEditor({
+                          mode: "create",
+                          initialValues: {
+                            number: row.prefix ? `${row.prefix}-${row.folio}` : row.folio,
+                            prefix: row.prefix,
+                            folio: row.folio,
+                            supplier: row.supplierName,
+                            supplierNit: row.supplierNit,
+                            amount: String(row.total),
+                            recipientName: row.recipientName,
+                            recipientNit: row.recipientNit,
+                            documentType,
+                            description: "Documento identificado en la conciliación con el listado DIAN.",
+                            cufe: row.cufe,
+                            ...(issueDate ? { issueDate } : {}),
+                          },
+                        })}
+                        variant="outline"
+                        className="h-8 shrink-0 rounded-lg border-[#e8cdb9] bg-white px-2.5 text-xs text-[#a34b18] shadow-none hover:bg-[#fff5ed]"
+                      >
+                        Registrar con PDF
+                      </Button>
+                    )}
                 </div>
               </Fragment>
             )
@@ -1647,6 +1732,11 @@ export default function Home() {
               </div>
               <div className="flex items-center gap-2">
                 <StageBadge stage={invoice.stage} />
+                {role === "Radicador" && isCurrentRole && invoice.stage !== "Archivada" && !isSupportDocument && (
+                  <Button type="button" onClick={() => setInvoiceEditor({ mode: "edit", invoice })} variant="outline" className="h-9 rounded-lg border-[#cce7e1] px-3 text-xs text-[#147c70] shadow-none hover:bg-[#f0faf7]">
+                    Editar información
+                  </Button>
+                )}
                 <button type="button" onClick={() => selectInvoice(invoice)} className="rounded-lg p-1.5 text-[#718089] hover:bg-[#edf5f4]" aria-label="Cerrar detalle">
                   <ChevronDown className="size-5 rotate-180" />
                 </button>
@@ -1686,8 +1776,8 @@ export default function Home() {
                 <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-white text-[#44767d]"><Inbox className="size-4" /></div>
                 <div className="min-w-0 flex-1">
                   <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#44767d]">2 · Origen y validación</p>
-                  <p className="mt-1.5 break-all text-sm font-semibold text-[#284f57]">facturacionelectronica@cofinet.com.au</p>
-                  <p className="mt-1 text-xs leading-5 text-[#688187]">Recibida automáticamente el {invoice.received}. El sistema conserva XML y PDF para revisión humana.</p>
+                  <p className="mt-1.5 break-all text-sm font-semibold text-[#284f57]">{invoice.sourceTime === "Recepción automática" ? "facturacionelectronica@cofinet.com.au" : invoice.sourceTime}</p>
+                  <p className="mt-1 text-xs leading-5 text-[#688187]">{invoice.sourceTime === "Recepción automática" ? `Recibida automáticamente el ${invoice.received}. El sistema conserva XML y PDF para revisión humana.` : `Ingresada manualmente el ${invoice.received} y enviada a la bandeja del Radicador.`}</p>
                 </div>
                 <span className={"inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold " + (recipientOk ? "border-[#cce7e1] bg-white text-[#147c70]" : "border-[#efc7c7] bg-white text-[#b54d4d]")}>
                   {recipientOk ? <ShieldCheck className="size-3.5" /> : <ShieldAlert className="size-3.5" />}
@@ -2110,6 +2200,7 @@ export default function Home() {
             <div className="mb-5 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
               <div><p className="mb-1.5 text-xs font-semibold uppercase tracking-[0.1em] text-[#197c70]">Operación</p><h1 className="text-[28px] font-semibold tracking-[-0.03em] text-[#10242e] sm:text-[32px]">{pageTitle}</h1><p className="mt-1 max-w-2xl text-sm leading-5 text-[#667a82]">{isTrackingView ? "Revisa el tiempo exacto de cada documento en su etapa y responsable." : isConsultationView ? "Localiza cualquier documento y abre su recorrido completo." : config.subtitle}</p></div>
               <div className="flex flex-wrap items-center gap-2">
+              {(role === "Radicador" || role === "Contabilidad") && <Button onClick={() => setInvoiceEditor({ mode: "create" })} className="h-10 rounded-xl bg-[#147c70] px-3.5 text-sm text-white hover:bg-[#10685f]"><Upload className="size-4" />Registrar factura</Button>}
                 <Button onClick={downloadExcel} variant="outline" className="h-10 rounded-xl border-[#d7e4e4] bg-white px-3.5 text-sm text-[#557079] shadow-none hover:bg-[#f2f7f7]"><FileDown className="size-4" />Descargar relación Excel</Button>
               </div>
             </div>
@@ -2126,7 +2217,7 @@ export default function Home() {
               </div>
             )}
 
-            {(role === "Contabilidad" || (role === "Administrador" && !isAdminUtilityView)) && (
+            {(role === "Radicador" || role === "Contabilidad" || (role === "Administrador" && !isAdminUtilityView)) && (
               <div className="mb-6 rounded-xl border border-[#d7e4e4] bg-white px-4 py-4 sm:px-5">
                 <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
                 <div className="flex min-w-0 items-start gap-3">
@@ -2134,7 +2225,7 @@ export default function Home() {
                     <div className="min-w-0">
                       <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#62529b]">Revisión contra listado DIAN</p>
                       <p className="mt-1 text-sm font-semibold text-[#36525a]">Carga el Excel descargado de facturas recibidas</p>
-                      <p className="mt-1 max-w-3xl text-xs leading-5 text-[#84959a]">El Excel de la DIAN permite identificar faltantes por CUFE. La consulta oficial de XML y la radicación directa están deshabilitadas hasta contar con integración autorizada; los documentos originales se reciben por el buzón.</p>
+                      <p className="mt-1 max-w-3xl text-xs leading-5 text-[#84959a]">El cruce identifica documentos faltantes por CUFE o por NIT, prefijo y folio. No se descargan PDF/XML desde la DIAN: sincroniza el buzón o registra el documento con su PDF.</p>
                     </div>
                   </div>
                   <div className="flex shrink-0 flex-wrap gap-2">
@@ -2148,7 +2239,7 @@ export default function Home() {
                     ["1", "Comparar", "Cruce principal por CUFE/CUDE."],
                     ["2", "Validar", `NIT receptor ${expectedRecipientNit}.`],
                     ["3", "Identificar", "Revisar los faltantes por CUFE."],
-                    ["4", "Incorporar", "Sincronizar el ZIP original del buzón."],
+                    ["4", "Incorporar", "Sincronizar el ZIP o registrar el PDF manualmente."],
                   ].map(([number, title, detail]) => (
                     <div key={number} className="min-w-0 rounded-xl bg-[#faf8ff] px-3 py-2.5">
                       <div className="flex items-center gap-2"><span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-[#62529b] text-[11px] font-bold text-white">{number}</span><p className="text-xs font-semibold text-[#36525a]">{title}</p></div>
@@ -2168,7 +2259,15 @@ export default function Home() {
                       ].map(([label, count, tone]) => <div key={String(label)} className={"rounded-xl px-3 py-2.5 " + tone}><p className="text-[11px] font-medium opacity-80">{label}</p><p className="mt-0.5 text-lg font-semibold">{count}</p></div>)}
                     </div>
                     <div className="mt-3 flex flex-col gap-3 rounded-xl border border-[#e1ebeb] bg-[#fbfdfd] px-3 py-3 sm:flex-row sm:items-start sm:justify-between">
-                      <div className="min-w-0"><p className="text-xs font-semibold text-[#36525a]">Cruce realizado con CUFE</p><p className="mt-1 text-xs leading-5 text-[#84959a]">{dianResult.matchedBy.cufe} coincidencia{dianResult.matchedBy.cufe === 1 ? "" : "s"} por CUFE y {dianResult.matchedBy.supplierDocument} por NIT del emisor + prefijo + folio.</p>{dianResult.radicatedNow ? <p className="mt-1 text-xs font-semibold text-[#147c70]">Se radicaron automáticamente {dianResult.radicatedNow} documento{dianResult.radicatedNow === 1 ? "" : "s"} encontrado{dianResult.radicatedNow === 1 ? "" : "s"} en el buzón.</p> : dianResult.missingDocuments > 0 ? <p className="mt-1 text-xs font-semibold text-[#a34b18]">Los faltantes deben revisarse en PDF y autorizarse uno por uno. Si la conexión DIAN no está disponible, se cargará el ZIP manualmente.</p> : null}</div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-[#36525a]">Cruce realizado con CUFE</p>
+                        <p className="mt-1 text-xs leading-5 text-[#84959a]">{dianResult.matchedBy.cufe} coincidencia{dianResult.matchedBy.cufe === 1 ? "" : "s"} por CUFE y {dianResult.matchedBy.supplierDocument} por NIT del emisor + prefijo + folio.</p>
+                        {dianResult.radicatedNow ? (
+                          <p className="mt-1 text-xs font-semibold text-[#147c70]">Se radicaron automáticamente {dianResult.radicatedNow} documento{dianResult.radicatedNow === 1 ? "" : "s"} encontrado{dianResult.radicatedNow === 1 ? "" : "s"} en el buzón.</p>
+                        ) : dianResult.missingDocuments > 0 ? (
+                          <p className="mt-1 text-xs font-semibold text-[#a34b18]">Revisa el PDF de cada faltante y usa “Registrar con PDF” para ingresarlo manualmente, o sincroniza el buzón.</p>
+                        ) : null}
+                      </div>
                       <p className="shrink-0 text-xs text-[#84959a]">{dianResult.fileName}</p>
                     </div>
                     {renderDianMissingRows()}
@@ -2259,6 +2358,15 @@ export default function Home() {
           </div>
         </section>
       </div>
+      {invoiceEditor && (
+        <InvoiceEditorDialog
+          mode={invoiceEditor.mode}
+          invoice={invoiceEditor.invoice}
+          initialValues={invoiceEditor.initialValues}
+          onClose={() => setInvoiceEditor(null)}
+          onSave={saveInvoiceDraft}
+        />
+      )}
       {toast && <div role="status" className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-xl bg-[#0d2833] px-4 py-3 text-sm font-medium text-white shadow-[0_14px_35px_rgb(13_40_51/25%)]"><Check className="size-4 text-[#6ed1c2]" />{toast}</div>}
     </main>
   )

@@ -41,6 +41,13 @@ async function documentUrl(objectKey: string, token: string) {
   return `https://graph.microsoft.com/v1.0/drives/${encodeURIComponent(driveId)}/root:/${path}`;
 }
 
+async function folderUrl(folderName: string, token: string) {
+  const driveId = await getDriveId(token);
+  const segments = [...configuredDocumentFolder().split("/").filter(Boolean), folderName];
+  const path = segments.map(encodeURIComponent).join("/");
+  return `https://graph.microsoft.com/v1.0/drives/${encodeURIComponent(driveId)}/root:/${path}`;
+}
+
 async function ensureFolderPath(token: string, driveId: string, segments: string[]) {
   let path = "";
   let parentId: string | undefined;
@@ -141,6 +148,101 @@ export async function deleteDocument(objectKey: string) {
   if (!response.ok && response.status !== 404) {
     throw new Error(`No fue posible eliminar el documento de SharePoint (${response.status}).`);
   }
+}
+
+export async function renameInvoiceStorage(
+  files: Array<{ id: string; filename: string; fileKind: string; objectKey: string }>,
+  targetBaseName: string,
+) {
+  if (files.length === 0) return [];
+  const paths = files.map((file) => file.objectKey.split("/"));
+  const folders = new Set(paths.map((parts) => parts[1]));
+  if (folders.size !== 1 || paths.some((parts) => parts.length !== 3 || parts[0] !== "invoices" || !parts[2])) {
+    throw new Error("Los archivos del expediente no comparten una ruta de almacenamiento válida.");
+  }
+
+  const oldFolder = [...folders][0];
+  if (!oldFolder) throw new Error("No fue posible determinar la carpeta actual del expediente.");
+  const token = await getMicrosoftGraphToken();
+  const oldFolderUrl = await folderUrl(oldFolder, token);
+  const targetFolderUrl = await folderUrl(targetBaseName, token);
+
+  if (oldFolder !== targetBaseName) {
+    const [currentFolder, destinationFolder] = await Promise.all([
+      fetch(oldFolderUrl, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" }),
+      fetch(targetFolderUrl, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" }),
+    ]);
+
+    if (!currentFolder.ok && currentFolder.status !== 404) {
+      throw new Error(`No fue posible comprobar la carpeta actual en SharePoint (${currentFolder.status}).`);
+    }
+    if (!destinationFolder.ok && destinationFolder.status !== 404) {
+      throw new Error(`No fue posible comprobar la carpeta destino en SharePoint (${destinationFolder.status}).`);
+    }
+    if (currentFolder.status === 404 && destinationFolder.status === 404) {
+      throw new Error("No se encontró la carpeta del expediente en SharePoint.");
+    }
+    if (currentFolder.ok && destinationFolder.ok) {
+      throw new Error(`Ya existe una carpeta con el nombre destino en SharePoint: ${targetBaseName}`);
+    }
+    if (currentFolder.ok) {
+      const renamed = await fetch(oldFolderUrl, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: targetBaseName }),
+        cache: "no-store",
+      });
+      if (!renamed.ok) {
+        const detail = await graphErrorDetail(renamed);
+        throw new Error(`No fue posible renombrar la carpeta en SharePoint (${renamed.status}). ${detail}`);
+      }
+    }
+  }
+
+  const updatedFiles: Array<{ id: string; filename: string; objectKey: string }> = [];
+  for (const file of files) {
+    const parts = file.objectKey.split("/");
+    const currentName = parts[2];
+    const targetName = file.fileKind === "pdf" || file.fileKind === "xml"
+      ? `${targetBaseName}.${file.fileKind}`
+      : currentName;
+    const targetObjectKey = `invoices/${targetBaseName}/${targetName}`;
+
+    if (file.fileKind === "pdf" || file.fileKind === "xml") {
+      const currentObjectKey = `invoices/${targetBaseName}/${currentName}`;
+      const currentUrl = await documentUrl(currentObjectKey, token);
+      const targetUrl = await documentUrl(targetObjectKey, token);
+      if (currentName !== targetName) {
+        const current = await fetch(currentUrl, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+        if (current.status === 404) {
+          const alreadyRenamed = await fetch(targetUrl, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+          if (!alreadyRenamed.ok) {
+            throw new Error(`No se encontró el archivo en SharePoint para completar el cambio de nombre: ${file.filename}`);
+          }
+        } else if (!current.ok) {
+          throw new Error(`No fue posible comprobar el archivo en SharePoint (${current.status}): ${file.filename}`);
+        } else {
+          const renamed = await fetch(currentUrl, {
+            method: "PATCH",
+            headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ name: targetName }),
+            cache: "no-store",
+          });
+          if (!renamed.ok) {
+            const detail = await graphErrorDetail(renamed);
+            throw new Error(`No fue posible renombrar el archivo en SharePoint (${renamed.status}). ${detail}`);
+          }
+        }
+      }
+    }
+    updatedFiles.push({
+      id: file.id,
+      filename: file.fileKind === "pdf" || file.fileKind === "xml" ? targetName : file.filename,
+      objectKey: targetObjectKey,
+    });
+  }
+
+  return updatedFiles;
 }
 
 export function isDocumentStorageConfigured() {

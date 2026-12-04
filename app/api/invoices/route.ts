@@ -1,6 +1,8 @@
-import { and, desc, eq, gte, inArray, notLike, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, notLike, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
+import { deleteDocument, isDocumentStorageConfigured, uploadDocument } from "@/lib/document-storage";
+import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 
 type InvoiceFileRow = typeof invoiceFiles.$inferSelect;
@@ -102,7 +104,11 @@ export async function GET() {
         documentReason: row.documentReason ?? undefined,
         description: row.description,
         attachments: files.length,
-        sourceTime: "Recepción automática",
+        sourceTime: row.mailbox === "Registro manual"
+          ? "Registro manual por Radicador"
+          : row.mailbox.startsWith("Registro manual por ")
+            ? row.mailbox
+            : "Recepción automática",
         sourceFiles: sourceFiles.map((file) => file.filename),
         supportFiles: supportFiles.map((file) => file.filename),
         sourceFileUrls,
@@ -123,6 +129,155 @@ export async function GET() {
   } catch (error) {
     const message = error instanceof Error ? error.message : "No fue posible consultar las facturas almacenadas.";
     return Response.json({ error: message, invoices: [], persistent: false }, { status: 500 });
+  }
+}
+
+export async function POST(request: Request) {
+  const user = await requireApiUser(["Radicador", "Contabilidad"], request);
+  if (user instanceof Response) return user;
+
+  let uploadedObjectKey: string | undefined;
+  let invoiceId: string | undefined;
+  try {
+    const form = await request.formData();
+    const file = form.get("file");
+    if (!(file instanceof File) || file.size < 1 || file.size > 4 * 1024 * 1024) {
+      return Response.json({ error: "Adjunta el PDF de la factura (máximo 4 MB)." }, { status: 400 });
+    }
+
+    const number = String(form.get("number") ?? "").trim().slice(0, 200);
+    const prefix = String(form.get("prefix") ?? "").trim().slice(0, 80);
+    const folio = String(form.get("folio") ?? "").trim().slice(0, 120);
+    const supplier = String(form.get("supplier") ?? "").trim().slice(0, 300);
+    const supplierNit = String(form.get("supplierNit") ?? "").trim().slice(0, 40);
+    const recipientName = String(form.get("recipientName") ?? "").trim().slice(0, 300);
+    const recipientNit = String(form.get("recipientNit") ?? "").trim().slice(0, 40);
+    const documentType = String(form.get("documentType") ?? "").trim();
+    const description = String(form.get("description") ?? "").trim().slice(0, 5000);
+    const paymentTerm = String(form.get("paymentTerm") ?? "").trim().slice(0, 200);
+    const cufe = String(form.get("cufe") ?? "").trim().slice(0, 500);
+    const issueDate = String(form.get("issueDate") ?? "").trim();
+    const dueDate = String(form.get("dueDate") ?? "").trim();
+    const amountValue = String(form.get("amount") ?? "").trim();
+    const amount = Number(amountValue);
+    if (!number || !folio || !supplier || !supplierNit || !recipientName || !recipientNit || !description) {
+      return Response.json({ error: "Completa número, folio, proveedor, NIT, destinatario y descripción." }, { status: 400 });
+    }
+    if (!["Factura electrónica", "Nota crédito", "Nota débito", "Documento equivalente"].includes(documentType)) {
+      return Response.json({ error: "Selecciona un tipo de documento electrónico válido." }, { status: 400 });
+    }
+    if (!amountValue || !Number.isSafeInteger(amount) || amount < 0) {
+      return Response.json({ error: "El valor debe ser un número entero igual o mayor que cero." }, { status: 400 });
+    }
+    const isValidDate = (value: string) => {
+      const date = new Date(`${value}T00:00:00.000Z`);
+      return /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+    };
+    if (!isValidDate(issueDate) || (dueDate && !isValidDate(dueDate))) {
+      return Response.json({ error: "Ingresa fechas válidas para emisión y vencimiento." }, { status: 400 });
+    }
+
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (new TextDecoder().decode(bytes.slice(0, 5)) !== "%PDF-") {
+      return Response.json({ error: "El archivo adjunto debe ser un PDF válido." }, { status: 415 });
+    }
+    if (!isDocumentStorageConfigured()) {
+      return Response.json({ error: "El almacenamiento de documentos no está configurado." }, { status: 503 });
+    }
+
+    const db = getDb();
+    const duplicateConditions = [
+      sql`(
+        lower(${invoiceRecords.supplierNit}) = ${supplierNit.toLowerCase()}
+        AND lower(${invoiceRecords.prefix}) = ${prefix.toLowerCase()}
+        AND lower(${invoiceRecords.folio}) = ${folio.toLowerCase()}
+      )`,
+    ];
+    if (cufe) duplicateConditions.push(sql`lower(${invoiceRecords.cufe}) = ${cufe.toLowerCase()}`);
+    const [duplicate] = await db.select({ id: invoiceRecords.id }).from(invoiceRecords)
+      .where(or(...duplicateConditions))
+      .limit(1);
+    if (duplicate) {
+      return Response.json({ error: "Ya existe un documento con ese CUFE o con el mismo NIT, prefijo y folio." }, { status: 409 });
+    }
+
+    const now = new Date().toISOString();
+    invoiceId = crypto.randomUUID();
+    const fileId = crypto.randomUUID();
+    const baseName = invoiceFilenameBase({
+      issueDate,
+      receivedAt: now,
+      prefix,
+      folio,
+      number,
+      supplier,
+    });
+    uploadedObjectKey = `invoices/${baseName}/${baseName}.pdf`;
+    const history = [`${now} · ${user.name} (Radicador) · Factura registrada manualmente.`];
+    const workflowState = {
+      manualEntry: true,
+      stageEnteredAt: now,
+      workflowVisits: [{ role: "Radicador", user: user.role === "Radicador" ? user.email : "Sin asignar", startedAt: now }],
+      comments: [],
+    };
+
+    await uploadDocument(uploadedObjectKey, bytes, "application/pdf");
+    await db.insert(invoiceRecords).values({
+      id: invoiceId,
+      sourceKey: `manual:${invoiceId}`,
+      number,
+      prefix,
+      folio,
+      supplier,
+      supplierNit,
+      amount,
+      dueDate: dueDate || null,
+      dueSource: dueDate ? "Fecha ingresada manualmente" : "No registrada",
+      receivedAt: now,
+      recipientName,
+      recipientNit,
+      stage: "Nueva",
+      currentRole: "Radicador",
+      documentType,
+      sourceSubject: "Registro manual",
+      routingHint: "CXP",
+      description,
+      paymentTerm: paymentTerm || null,
+      cufe: cufe || null,
+      history: JSON.stringify(history),
+      workflowState,
+      mailbox: `Registro manual por ${user.role}`,
+      sourceMessageId: invoiceId,
+      sourceAttachmentId: fileId,
+    });
+    await db.insert(invoiceFiles).values({
+      id: fileId,
+      invoiceId,
+      filename: `${baseName}.pdf`,
+      fileKind: "pdf",
+      contentType: "application/pdf",
+      objectKey: uploadedObjectKey,
+      size: bytes.byteLength,
+    });
+
+    return Response.json({ id: invoiceId }, { status: 201 });
+  } catch (error) {
+    if (uploadedObjectKey) {
+      try {
+        await deleteDocument(uploadedObjectKey);
+      } catch (cleanupError) {
+        console.error("No fue posible limpiar el PDF de una factura manual fallida:", cleanupError);
+      }
+    }
+    if (invoiceId) {
+      try {
+        await getDb().delete(invoiceRecords).where(eq(invoiceRecords.id, invoiceId));
+      } catch (cleanupError) {
+        console.error("No fue posible limpiar el registro manual fallido:", cleanupError);
+      }
+    }
+    const message = error instanceof Error ? error.message : "No fue posible registrar la factura manualmente.";
+    return Response.json({ error: message }, { status: 500 });
   }
 }
 
