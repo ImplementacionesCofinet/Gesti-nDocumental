@@ -1,4 +1,4 @@
-import { desc } from "drizzle-orm"
+import { desc, notLike } from "drizzle-orm"
 import { getDb } from "@/db"
 import { requireApiUser } from "@/lib/api-auth"
 import { invoiceRecords } from "@/db/schema"
@@ -50,7 +50,9 @@ export async function POST(request: Request) {
 
     const parsed = readDianWorkbook(new Uint8Array(await file.arrayBuffer()))
     const db = getDb()
-    const existing = await db.select().from(invoiceRecords).orderBy(desc(invoiceRecords.receivedAt))
+    const existing = await db.select().from(invoiceRecords)
+      .where(notLike(invoiceRecords.sourceKey, "pdf:%"))
+      .orderBy(desc(invoiceRecords.receivedAt))
     const byCufe = new Map(existing.filter((invoice) => invoice.cufe).map((invoice) => [invoice.cufe!.trim().toLowerCase(), invoice]))
     const bySupplierDocument = new Map(existing.map((invoice) => [invoiceKey(invoice.supplierNit, invoice.prefix, invoice.folio), invoice]))
 
