@@ -668,7 +668,7 @@ export default function Home() {
       setMailboxState({
         mailbox: payload.mailbox || "No configurado",
         configured: true,
-        message: `${processed} factura${processed === 1 ? "" : "s"} nueva${processed === 1 ? "" : "s"}, ${skipped} ya registrada${skipped === 1 ? "" : "s"}${rejected ? ` y ${rejected} no radicada${rejected === 1 ? "" : "s"} por NIT` : ""}.`,
+        message: `${processed} factura${processed === 1 ? "" : "s"} nueva${processed === 1 ? "" : "s"}, ${skipped} ya registrada${skipped === 1 ? "" : "s"}${rejected ? ` y ${rejected} rechazada${rejected === 1 ? "" : "s"} por NIT o formato` : ""}.`,
         lastSyncAt: payload.synchronizedAt || new Date().toISOString(),
       })
       if (!silent) showToast("Buzón sincronizado correctamente.")
