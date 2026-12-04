@@ -71,6 +71,12 @@ async function itemUrl(objectKey, accessToken) {
   return `${graphBase}/drives/${encodeURIComponent(await getDriveId(accessToken))}/root:/${path}`;
 }
 
+async function folderUrl(folderName, accessToken) {
+  const folderParts = documentFolder.split("/").filter(Boolean);
+  const path = [...folderParts, folderName].map(encodeURIComponent).join("/");
+  return `${graphBase}/drives/${encodeURIComponent(await getDriveId(accessToken))}/root:/${path}`;
+}
+
 async function getIssueDate(objectKey, accessToken, fallbackDate) {
   const response = await fetch(`${await itemUrl(objectKey, accessToken)}:/content`, {
     headers: { Authorization: `Bearer ${accessToken}` },
@@ -133,6 +139,85 @@ async function renameFile(file, targetName, accessToken) {
   return true;
 }
 
+async function renameFolder(invoiceId, targetFolder, accessToken) {
+  const files = await db`
+    SELECT id, object_key AS "objectKey"
+    FROM invoice_files
+    WHERE invoice_id = ${invoiceId}
+  `;
+  if (files.length === 0) return false;
+
+  for (const file of files) {
+    const [root, folder, filename] = file.objectKey.split("/");
+    if (root !== "invoices" || !folder || !filename) {
+      throw new Error(`La ruta del archivo ${file.id} no corresponde a una carpeta de expediente válida.`);
+    }
+  }
+
+  const currentFolders = new Set(files.map((file) => file.objectKey.split("/")[1]));
+  const oldFolders = [...currentFolders].filter((folder) => folder !== targetFolder);
+  if (oldFolders.length > 1) {
+    throw new Error(`Los archivos del expediente ${invoiceId} están repartidos entre varias carpetas de SharePoint.`);
+  }
+  const oldFolder = oldFolders[0] || targetFolder;
+  if (oldFolder === targetFolder) return false;
+
+  console.log(`${applyChanges ? "RENOMBRAR CARPETA" : "VISTA PREVIA CARPETA"}: ${oldFolder} -> ${targetFolder}`);
+  const oldUrl = await folderUrl(oldFolder, accessToken);
+  const newUrl = await folderUrl(targetFolder, accessToken);
+  const destination = await fetch(newUrl, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    cache: "no-store",
+  });
+  if (!destination.ok && destination.status !== 404) {
+    throw new Error(`No fue posible comprobar la carpeta destino en SharePoint (${destination.status}): ${targetFolder}`);
+  }
+  if (!applyChanges) {
+    if (destination.ok) throw new Error(`Ya existe una carpeta con el nombre destino en SharePoint: ${targetFolder}`);
+    return true;
+  }
+
+  const current = await fetch(oldUrl, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    cache: "no-store",
+  });
+  if (current.status === 404) {
+    if (!destination.ok) {
+      throw new Error(`No se encontró la carpeta original ni la carpeta destino en SharePoint: ${oldFolder}`);
+    }
+  } else if (!current.ok) {
+    throw new Error(`No fue posible comprobar la carpeta en SharePoint (${current.status}): ${oldFolder}`);
+  } else if (destination.ok) {
+    throw new Error(`Ya existe una carpeta con el nombre destino en SharePoint: ${targetFolder}`);
+  } else {
+    const renamed = await fetch(oldUrl, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: targetFolder }),
+      cache: "no-store",
+    });
+    if (!renamed.ok) {
+      const detail = (await renamed.text()).slice(0, 300);
+      throw new Error(`No fue posible renombrar la carpeta en SharePoint (${renamed.status}): ${detail}`);
+    }
+  }
+
+  for (const file of files) {
+    const parts = file.objectKey.split("/");
+    const targetObjectKey = [parts[0], targetFolder, ...parts.slice(2)].join("/");
+    if (targetObjectKey === file.objectKey) continue;
+    await db`
+      UPDATE invoice_files
+      SET object_key = ${targetObjectKey}
+      WHERE id = ${file.id}
+    `;
+  }
+  return true;
+}
+
 const records = await db`
   SELECT
     id,
@@ -163,7 +248,6 @@ const allFiles = await db`
     file_kind AS "fileKind",
     object_key AS "objectKey"
   FROM invoice_files
-  WHERE file_kind IN ('pdf', 'xml')
   ORDER BY created_at, id
 `;
 const filesByInvoice = new Map();
@@ -232,6 +316,7 @@ for (const record of accounts) {
 
 const accessToken = await graphToken();
 let renamedCount = 0;
+let renamedFolderCount = 0;
 for (const record of records) {
   const files = filesByInvoice.get(record.id) ?? [];
   if (record.documentType === "Cuenta de cobro") {
@@ -244,6 +329,7 @@ for (const record of records) {
       internalNumber,
     });
     if (await renameFile(pdf, `${baseName}.pdf`, accessToken)) renamedCount += 1;
+    if (await renameFolder(record.id, baseName, accessToken)) renamedFolderCount += 1;
     continue;
   }
 
@@ -263,9 +349,10 @@ for (const record of records) {
   });
   if (await renameFile(pdf, `${baseName}.pdf`, accessToken)) renamedCount += 1;
   if (xml && await renameFile(xml, `${baseName}.xml`, accessToken)) renamedCount += 1;
+  if (await renameFolder(record.id, baseName, accessToken)) renamedFolderCount += 1;
 }
 
-console.log(`${applyChanges ? "Operación completada" : "Vista previa completada"}: ${renamedCount} archivo(s) ${applyChanges ? "renombrado(s)" : "por renombrar"}.`);
+console.log(`${applyChanges ? "Operación completada" : "Vista previa completada"}: ${renamedCount} archivo(s) y ${renamedFolderCount} carpeta(s) ${applyChanges ? "renombrado(s)" : "por renombrar"}.`);
 if (!applyChanges) {
   console.log("Para aplicar los cambios: pnpm documents:standardize-names -- --apply");
 }

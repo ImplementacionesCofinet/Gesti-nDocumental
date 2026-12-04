@@ -35,8 +35,8 @@ function configuredDocumentFolder() {
 
 async function documentUrl(objectKey: string, token: string) {
   const driveId = await getDriveId(token);
-  const [, invoiceFolder, ...fileParts] = objectKey.split("/");
-  const storageSegments = [...configuredDocumentFolder().split("/").filter(Boolean), invoiceFolder, ...fileParts];
+  const [, storageFolder, ...fileParts] = objectKey.split("/");
+  const storageSegments = [...configuredDocumentFolder().split("/").filter(Boolean), storageFolder, ...fileParts];
   const path = storageSegments.map(encodeURIComponent).join("/");
   return `https://graph.microsoft.com/v1.0/drives/${encodeURIComponent(driveId)}/root:/${path}`;
 }
@@ -92,17 +92,17 @@ async function ensureFolderPath(token: string, driveId: string, segments: string
   }
 }
 
-async function ensureInvoiceFolder(token: string, driveId: string, invoiceId: string) {
-  const segments = [...configuredDocumentFolder().split("/").filter(Boolean), invoiceId];
+async function ensureInvoiceFolder(token: string, driveId: string, folderName: string) {
+  const segments = [...configuredDocumentFolder().split("/").filter(Boolean), folderName];
   await ensureFolderPath(token, driveId, segments);
 }
 
 export async function uploadDocument(objectKey: string, content: Uint8Array, contentType: string) {
   const token = await getMicrosoftGraphToken();
   const driveId = await getDriveId(token);
-  const [rootFolder, invoiceFolder] = objectKey.split("/");
-  if (rootFolder !== "invoices" || !invoiceFolder) throw new Error("La ruta del documento no corresponde a un expediente válido.");
-  await ensureInvoiceFolder(token, driveId, invoiceFolder);
+  const [rootFolder, folderName] = objectKey.split("/");
+  if (rootFolder !== "invoices" || !folderName) throw new Error("La ruta del documento no corresponde a un expediente válido.");
+  await ensureInvoiceFolder(token, driveId, folderName);
   const response = await fetch(`${await documentUrl(objectKey, token)}:/content`, {
     method: "PUT",
     headers: {

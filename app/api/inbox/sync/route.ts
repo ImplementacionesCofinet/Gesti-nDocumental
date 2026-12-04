@@ -304,6 +304,14 @@ async function ingestZip(
   const sourceKey = sourceKeyFor(parsed);
   const [existing] = await db.select().from(invoiceRecords).where(eq(invoiceRecords.sourceKey, sourceKey)).limit(1);
   const invoiceId = existing?.id || crypto.randomUUID();
+  const baseName = invoiceFilenameBase({
+    issueDate: parsed.issueDate,
+    receivedAt: message.receivedDateTime,
+    prefix: parsed.prefix,
+    folio: parsed.folio,
+    number: parsed.number,
+    supplier: parsed.supplier,
+  });
   if (!existing) {
     const history = [
       "Documento recibido automáticamente desde el correo",
@@ -344,14 +352,7 @@ async function ingestZip(
   if (!isDocumentStorageConfigured()) throw new Error("El almacenamiento de documentos no está configurado.");
   const existingFiles = await db.select().from(invoiceFiles).where(eq(invoiceFiles.invoiceId, invoiceId));
   const existingNames = new Set(existingFiles.map((file) => file.filename));
-  const baseName = invoiceFilenameBase({
-    issueDate: parsed.issueDate,
-    receivedAt: message.receivedDateTime,
-    prefix: parsed.prefix,
-    folio: parsed.folio,
-    number: parsed.number,
-    supplier: parsed.supplier,
-  });
+  const storageFolder = existingFiles[0]?.objectKey.split("/")[1] || baseName;
   for (const file of files) {
     const isPrimaryDocument = file === pdfFile || file === xmlFile;
     const filename = isPrimaryDocument ? `${baseName}.${file.kind}` : file.name;
@@ -360,7 +361,7 @@ async function ingestZip(
       (isPrimaryDocument && existingFiles.some((existingFile) => existingFile.fileKind === file.kind))
     ) continue;
     const id = crypto.randomUUID();
-    const objectKey = `invoices/${invoiceId}/${isPrimaryDocument ? filename : `${id}-${filename}`}`;
+    const objectKey = `invoices/${storageFolder}/${isPrimaryDocument ? filename : `${id}-${filename}`}`;
     const contentType = file.kind === "pdf" ? "application/pdf" : file.kind === "xml" ? "application/xml" : "application/octet-stream";
     await uploadDocument(objectKey, file.content, contentType);
     await db.insert(invoiceFiles).values({
@@ -399,6 +400,11 @@ async function ingestSupport(
   const invoiceId = existing?.id || crypto.randomUUID();
   const reference = metadata.reference || pdfFile.name.replace(/\.pdf$/i, "");
   const internalNumber = existing?.internalNumber || await nextAccountCollectionNumber();
+  const baseName = accountCollectionFilenameBase({
+    receivedAt: message.receivedDateTime,
+    supplier: metadata.supplierName,
+    internalNumber,
+  });
   if (!existing) {
     const history = [
       "Documento soporte recibido automáticamente desde el correo",
@@ -446,15 +452,12 @@ async function ingestSupport(
   if (!isDocumentStorageConfigured()) throw new Error("El almacenamiento de documentos no está configurado.");
   const existingFiles = await db.select().from(invoiceFiles).where(eq(invoiceFiles.invoiceId, invoiceId));
   const existingNames = new Set(existingFiles.map((file) => file.filename));
+  const storageFolder = existingFiles[0]?.objectKey.split("/")[1] || baseName;
   for (const file of files) {
-    const filename = `${accountCollectionFilenameBase({
-      receivedAt: message.receivedDateTime,
-      supplier: metadata.supplierName,
-      internalNumber,
-    })}.pdf`;
+    const filename = `${baseName}.pdf`;
     if (existingNames.has(filename) || existingFiles.some((existingFile) => existingFile.fileKind === "pdf")) continue;
     const id = crypto.randomUUID();
-    const objectKey = `invoices/${invoiceId}/${filename}`;
+    const objectKey = `invoices/${storageFolder}/${filename}`;
     const contentType = file.kind === "pdf" ? "application/pdf" : file.kind === "xml" ? "application/xml" : "application/octet-stream";
     await uploadDocument(objectKey, file.content, contentType);
     await db.insert(invoiceFiles).values({

@@ -71,7 +71,12 @@ export async function POST(
 
     const fileId = crypto.randomUUID();
     const filename = safeFilename(file.name);
-    const objectKey = `invoices/${invoiceId}/${fileId}-${filename}`;
+    const [existingFile] = await db.select({ objectKey: invoiceFiles.objectKey })
+      .from(invoiceFiles)
+      .where(eq(invoiceFiles.invoiceId, invoiceId))
+      .limit(1);
+    const storageFolder = existingFile?.objectKey.split("/")[1] || invoiceId;
+    const objectKey = `invoices/${storageFolder}/${fileId}-${filename}`;
     await uploadDocument(objectKey, bytes, contentType);
 
     try {
