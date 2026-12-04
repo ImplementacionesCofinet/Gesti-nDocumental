@@ -295,14 +295,20 @@ export async function PATCH(
       targetRole === "Aprobador" &&
       Boolean(assignedTo) &&
       (invoice.currentRole !== "Aprobador" || invoice.assignedTo?.toLowerCase() !== assignedTo?.toLowerCase());
+    const warnings: string[] = [];
     if (assignmentChanged) {
-      await db.insert(workflowNotifications).values({
-        recipientEmail: assignedTo!,
-        invoiceId: invoice.id,
-        title: "Factura asignada para aprobación",
-        message: `La factura ${invoice.number} fue asignada a tu bandeja por ${user.name}.`,
-        createdAt: now,
-      });
+      try {
+        await db.insert(workflowNotifications).values({
+          recipientEmail: assignedTo!,
+          invoiceId: invoice.id,
+          title: "Factura asignada para aprobación",
+          message: `La factura ${invoice.number} fue asignada a tu bandeja por ${user.name}.`,
+          createdAt: now,
+        });
+      } catch (notificationError) {
+        console.error("No fue posible guardar la notificación interna:", notificationError);
+        warnings.push("La factura se asignó, pero falta aplicar la migración de notificaciones en la base de datos.");
+      }
       try {
         await sendMicrosoftGraphMail({
           to: assignedTo!,
@@ -316,10 +322,11 @@ export async function PATCH(
         });
       } catch (emailError) {
         console.error("No fue posible enviar la notificación por correo:", emailError);
+        warnings.push("La factura se asignó, pero no se pudo enviar el correo de notificación.");
       }
     }
 
-    return Response.json({ id: updated.id, workflowState, history });
+    return Response.json({ id: updated.id, workflowState, history, warnings });
   } catch (error) {
     const message = error instanceof Error ? error.message : "No fue posible actualizar la factura.";
     return Response.json({ error: message }, { status: 400 });

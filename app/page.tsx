@@ -877,11 +877,13 @@ export default function Home() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ updates: persistedUpdates }),
     }).then(async (response) => {
-      if (!response.ok) throw new Error("No fue posible guardar el cambio.")
+      const payload = await response.json() as { error?: string; warnings?: string[] }
+      if (!response.ok) throw new Error(payload.error || "No fue posible guardar el cambio.")
       await hydratePersistedInvoices()
+      if (payload.warnings?.length) showToast(payload.warnings.join(" "))
     }).catch(() => {
-      setInvoices((current) => current.map((invoice) => invoice.id === selected.id ? selected : invoice))
-      showToast("No se guardó el cambio. Verifica tu conexión y tus permisos.")
+      void hydratePersistedInvoices()
+      showToast("No fue posible confirmar el cambio. Se actualizó la bandeja para verificar su estado.")
     })
     showToast(message)
   }
