@@ -3,7 +3,8 @@ import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { rolesForEmail } from "@/lib/app-users";
 import type { AppRole } from "@/lib/api-auth";
-import { invoiceFiles, invoiceRecords } from "@/db/schema";
+import { invoiceFiles, invoiceRecords, workflowNotifications } from "@/db/schema";
+import { sendMicrosoftGraphMail } from "@/lib/microsoft-graph";
 
 const workflowFieldsByRole: Record<AppRole, Set<string>> = {
   Administrador: new Set([
@@ -72,6 +73,17 @@ function parseHistory(value: string): string[] {
   } catch {
     return [];
   }
+}
+
+function escapeHtml(value: string): string {
+  const entities: Record<string, string> = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  };
+  return value.replace(/[&<>"']/g, (character) => entities[character]);
 }
 
 export async function PATCH(
@@ -278,6 +290,34 @@ export async function PATCH(
       .returning({ id: invoiceRecords.id });
 
     if (!updated) return Response.json({ error: "El expediente cambió en otra sesión. Actualiza la bandeja e inténtalo de nuevo." }, { status: 409 });
+
+    const assignmentChanged =
+      targetRole === "Aprobador" &&
+      Boolean(assignedTo) &&
+      (invoice.currentRole !== "Aprobador" || invoice.assignedTo?.toLowerCase() !== assignedTo?.toLowerCase());
+    if (assignmentChanged) {
+      await db.insert(workflowNotifications).values({
+        recipientEmail: assignedTo!,
+        invoiceId: invoice.id,
+        title: "Factura asignada para aprobación",
+        message: `La factura ${invoice.number} fue asignada a tu bandeja por ${user.name}.`,
+        createdAt: now,
+      });
+      try {
+        await sendMicrosoftGraphMail({
+          to: assignedTo!,
+          subject: `Factura ${invoice.number} asignada para aprobación`,
+          htmlBody: `
+            <p>Hola,</p>
+            <p>La factura <strong>${escapeHtml(invoice.number)}</strong> fue asignada a tu bandeja para aprobación.</p>
+            <p>Asignó: ${escapeHtml(user.name)} (${escapeHtml(user.role)}).</p>
+            <p>Ingresa al sistema de Gestión Documental para revisarla.</p>
+          `,
+        });
+      } catch (emailError) {
+        console.error("No fue posible enviar la notificación por correo:", emailError);
+      }
+    }
 
     return Response.json({ id: updated.id, workflowState, history });
   } catch (error) {

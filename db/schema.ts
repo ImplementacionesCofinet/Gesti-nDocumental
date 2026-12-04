@@ -97,3 +97,21 @@ export const appUsers = pgTable("app_users", {
   createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
   updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
 });
+
+export const workflowNotifications = pgTable(
+  "workflow_notifications",
+  {
+    id: serial("id").primaryKey(),
+    recipientEmail: text("recipient_email").notNull(),
+    invoiceId: text("invoice_id")
+      .notNull()
+      .references(() => invoiceRecords.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    message: text("message").notNull(),
+    read: boolean("read").notNull().default(false),
+    createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+  },
+  (table) => ({
+    recipientIndex: index("idx_workflow_notifications_recipient").on(table.recipientEmail),
+  }),
+);

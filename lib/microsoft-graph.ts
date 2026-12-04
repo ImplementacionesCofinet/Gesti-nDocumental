@@ -31,3 +31,37 @@ export async function getMicrosoftGraphToken() {
   };
   return payload.access_token;
 }
+
+export async function sendMicrosoftGraphMail(options: {
+  to: string;
+  subject: string;
+  htmlBody: string;
+}) {
+  const sender = process.env.GRAPH_MAIL_SENDER?.trim();
+  if (!sender) throw new Error("Falta configurar GRAPH_MAIL_SENDER.");
+
+  const token = await getMicrosoftGraphToken();
+  const response = await fetch(
+    `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(sender)}/sendMail`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        message: {
+          subject: options.subject,
+          body: { contentType: "HTML", content: options.htmlBody },
+          toRecipients: [{ emailAddress: { address: options.to } }],
+        },
+        saveToSentItems: true,
+      }),
+      cache: "no-store",
+    },
+  );
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`Microsoft Graph respondió ${response.status}: ${detail.slice(0, 240)}`);
+  }
+}

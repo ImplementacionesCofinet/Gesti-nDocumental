@@ -43,6 +43,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 
 type Role =
@@ -141,6 +142,14 @@ type MailboxState = {
 }
 
 type AppUserOption = { email: string; area: string; costCenter: string }
+type WorkflowNotification = {
+  id: number
+  invoiceId: string
+  title: string
+  message: string
+  read: boolean
+  createdAt: string
+}
 
 type DianRowSummary = {
   rowNumber: number
@@ -469,6 +478,8 @@ export default function Home() {
   const [, setClockTick] = useState(0)
   const [mobileNav, setMobileNav] = useState(false)
   const [toast, setToast] = useState("")
+  const [notifications, setNotifications] = useState<WorkflowNotification[]>([])
+  const [unreadCount, setUnreadCount] = useState(0)
   const [syncingMailbox, setSyncingMailbox] = useState(false)
   const [switchingRole, setSwitchingRole] = useState(false)
   const [dianLoading, setDianLoading] = useState(false)
@@ -566,6 +577,36 @@ export default function Home() {
     window.setTimeout(() => setToast(""), 3000)
   }, [])
 
+  const hydrateNotifications = useCallback(async () => {
+    try {
+      const response = await fetch("/api/notifications", { cache: "no-store" })
+      if (!response.ok) return
+      const payload = await response.json() as {
+        notifications?: WorkflowNotification[]
+        unreadCount?: number
+      }
+      setNotifications(payload.notifications ?? [])
+      setUnreadCount(payload.unreadCount ?? 0)
+    } catch {
+      // Las notificaciones no deben impedir el uso de las demás funciones.
+    }
+  }, [])
+
+  async function markNotificationRead(notification: WorkflowNotification) {
+    await fetch("/api/notifications", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: notification.id }),
+      cache: "no-store",
+    }).catch(() => undefined)
+    setNotifications((current) => current.map((item) =>
+      item.id === notification.id ? { ...item, read: true } : item,
+    ))
+    setUnreadCount((current) => Math.max(0, current - (notification.read ? 0 : 1)))
+    const invoice = invoices.find((item) => item.id === notification.invoiceId)
+    if (invoice) setExpandedId(invoice.id)
+  }
+
   const hydratePersistedInvoices = useCallback(async () => {
     try {
       const response = await fetch("/api/invoices", { cache: "no-store" })
@@ -661,6 +702,16 @@ export default function Home() {
     const interval = window.setInterval(() => setClockTick(Date.now()), 60_000)
     return () => window.clearInterval(interval)
   }, [])
+
+  useEffect(() => {
+    if (!session?.user?.email) return
+    const initialLoad = window.setTimeout(() => void hydrateNotifications(), 0)
+    const interval = window.setInterval(() => void hydrateNotifications(), 60_000)
+    return () => {
+      window.clearTimeout(initialLoad)
+      window.clearInterval(interval)
+    }
+  }, [session?.user?.email, hydrateNotifications])
 
   useEffect(() => {
     if (!session?.user?.email) return
@@ -1989,7 +2040,62 @@ export default function Home() {
                   <span className="text-xs font-semibold text-[#31515a]">{activeUser} · {role}</span>
                 </div>
               )}
-              <button className="relative rounded-xl p-2 text-[#557079] hover:bg-[#eef4f4]" aria-label="Notificaciones"><Bell className="size-5" /><span className="absolute right-1.5 top-1.5 size-2 rounded-full bg-[#ef8a4d] ring-2 ring-white" /></button>
+              <Popover>
+                <PopoverTrigger asChild>
+                  <button className="relative rounded-xl p-2 text-[#557079] hover:bg-[#eef4f4]" aria-label="Notificaciones">
+                    <Bell className="size-5" />
+                    {unreadCount > 0 && (
+                      <span className="absolute right-1 top-1 flex min-w-4 h-4 items-center justify-center rounded-full bg-[#ef8a4d] px-1 text-[9px] font-bold text-white ring-2 ring-white">
+                        {unreadCount > 99 ? "99+" : unreadCount}
+                      </span>
+                    )}
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-[360px] rounded-2xl p-0">
+                  <div className="flex items-center justify-between border-b border-[#edf2f2] px-4 py-3">
+                    <p className="text-sm font-semibold text-[#21414b]">Notificaciones</p>
+                    {unreadCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await fetch("/api/notifications", {
+                            method: "PATCH",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ all: true }),
+                            cache: "no-store",
+                          }).catch(() => undefined)
+                          setNotifications((current) => current.map((item) => ({ ...item, read: true })))
+                          setUnreadCount(0)
+                        }}
+                        className="text-xs font-semibold text-[#147c70] hover:underline"
+                      >
+                        Marcar todas como leídas
+                      </button>
+                    )}
+                  </div>
+                  <div className="max-h-[380px] overflow-y-auto">
+                    {notifications.length === 0 ? (
+                      <p className="px-4 py-8 text-center text-sm text-[#84959a]">No tienes notificaciones.</p>
+                    ) : notifications.map((notification) => (
+                      <button
+                        type="button"
+                        key={notification.id}
+                        onClick={() => void markNotificationRead(notification)}
+                        className={`w-full border-b border-[#f0f4f4] px-4 py-3 text-left transition last:border-b-0 hover:bg-[#f7fbfa] ${notification.read ? "" : "bg-[#f2f8f7]"}`}
+                      >
+                        <div className="flex items-start gap-2">
+                          {!notification.read && <span className="mt-1.5 size-2 shrink-0 rounded-full bg-[#ef8a4d]" />}
+                          <div>
+                            <p className="text-sm font-semibold text-[#21414b]">{notification.title}</p>
+                            <p className="mt-1 text-xs leading-5 text-[#667a82]">{notification.message}</p>
+                            <p className="mt-1 text-[10px] text-[#96a5a8]">{notification.createdAt.slice(0, 16).replace("T", " ")}</p>
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </PopoverContent>
+              </Popover>
               <div className="hidden h-7 w-px bg-[#dce7e7] sm:block" />
               <div className="flex items-center gap-2.5"><div className="flex size-8 items-center justify-center rounded-full bg-[#e2b27c] text-xs font-bold text-[#49331e]">{avatarLetters(activeUser)}</div><span className="hidden text-sm font-medium text-[#314a54] sm:block">{activeUser}</span></div>
             </div>
