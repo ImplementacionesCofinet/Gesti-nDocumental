@@ -1,10 +1,11 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { unzipSync, strFromU8 } from "fflate";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { isDocumentStorageConfigured, uploadDocument } from "@/lib/document-storage";
+import { accountCollectionFilenameBase, invoiceFilenameBase } from "@/lib/document-naming.js";
 import { getMicrosoftGraphToken } from "@/lib/microsoft-graph";
-import { ingestionMessages, invoiceFiles, invoiceRecords } from "@/db/schema";
+import { documentCounters, ingestionMessages, invoiceFiles, invoiceRecords } from "@/db/schema";
 
 const expectedRecipientNit = "901373083";
 
@@ -214,6 +215,19 @@ function sourceKeyFor(invoice: ParsedInvoice) {
   return invoice.cufe || `${invoice.recipientNit}:${invoice.prefix}:${invoice.folio}`;
 }
 
+async function nextAccountCollectionNumber() {
+  const [counter] = await getDb()
+    .insert(documentCounters)
+    .values({ key: "account_collection", value: 1 })
+    .onConflictDoUpdate({
+      target: documentCounters.key,
+      set: { value: sql`${documentCounters.value} + 1` },
+    })
+    .returning({ value: documentCounters.value });
+  if (!counter) throw new Error("No fue posible asignar el consecutivo de la cuenta de cobro.");
+  return `CC-${String(counter.value).padStart(6, "0")}`;
+}
+
 async function graphJson<T>(url: string, token: string): Promise<T> {
   const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
   if (!response.ok) {
@@ -330,16 +344,29 @@ async function ingestZip(
   if (!isDocumentStorageConfigured()) throw new Error("El almacenamiento de documentos no está configurado.");
   const existingFiles = await db.select().from(invoiceFiles).where(eq(invoiceFiles.invoiceId, invoiceId));
   const existingNames = new Set(existingFiles.map((file) => file.filename));
+  const baseName = invoiceFilenameBase({
+    issueDate: parsed.issueDate,
+    receivedAt: message.receivedDateTime,
+    prefix: parsed.prefix,
+    folio: parsed.folio,
+    number: parsed.number,
+    supplier: parsed.supplier,
+  });
   for (const file of files) {
-    if (existingNames.has(file.name)) continue;
+    const isPrimaryDocument = file === pdfFile || file === xmlFile;
+    const filename = isPrimaryDocument ? `${baseName}.${file.kind}` : file.name;
+    if (
+      existingNames.has(filename) ||
+      (isPrimaryDocument && existingFiles.some((existingFile) => existingFile.fileKind === file.kind))
+    ) continue;
     const id = crypto.randomUUID();
-    const objectKey = `invoices/${invoiceId}/${id}-${file.name}`;
+    const objectKey = `invoices/${invoiceId}/${isPrimaryDocument ? filename : `${id}-${filename}`}`;
     const contentType = file.kind === "pdf" ? "application/pdf" : file.kind === "xml" ? "application/xml" : "application/octet-stream";
     await uploadDocument(objectKey, file.content, contentType);
     await db.insert(invoiceFiles).values({
       id,
       invoiceId,
-      filename: file.name,
+      filename,
       fileKind: file.kind,
       contentType,
       objectKey,
@@ -370,7 +397,8 @@ async function ingestSupport(
   const sourceKey = `support:${message.id}:${attachment.id}`;
   const [existing] = await db.select().from(invoiceRecords).where(eq(invoiceRecords.sourceKey, sourceKey)).limit(1);
   const invoiceId = existing?.id || crypto.randomUUID();
-  const reference = metadata.reference || pdfFile.name.replace(/\\.pdf$/i, "");
+  const reference = metadata.reference || pdfFile.name.replace(/\.pdf$/i, "");
+  const internalNumber = existing?.internalNumber || await nextAccountCollectionNumber();
   if (!existing) {
     const history = [
       "Documento soporte recibido automáticamente desde el correo",
@@ -383,9 +411,10 @@ async function ingestSupport(
     await db.insert(invoiceRecords).values({
       id: invoiceId,
       sourceKey,
-      number: reference,
+      number: internalNumber,
       prefix: "",
       folio: reference,
+      internalNumber,
       supplier: metadata.supplierName,
       supplierNit: metadata.supplierNit,
       amount: 0,
@@ -408,21 +437,30 @@ async function ingestSupport(
       sourceMessageId: message.id,
       sourceAttachmentId: attachment.id,
     });
+  } else if (!existing.internalNumber) {
+    await db.update(invoiceRecords)
+      .set({ number: internalNumber, internalNumber, updatedAt: new Date().toISOString() })
+      .where(eq(invoiceRecords.id, invoiceId));
   }
 
   if (!isDocumentStorageConfigured()) throw new Error("El almacenamiento de documentos no está configurado.");
   const existingFiles = await db.select().from(invoiceFiles).where(eq(invoiceFiles.invoiceId, invoiceId));
   const existingNames = new Set(existingFiles.map((file) => file.filename));
   for (const file of files) {
-    if (existingNames.has(file.name)) continue;
+    const filename = `${accountCollectionFilenameBase({
+      receivedAt: message.receivedDateTime,
+      supplier: metadata.supplierName,
+      internalNumber,
+    })}.pdf`;
+    if (existingNames.has(filename) || existingFiles.some((existingFile) => existingFile.fileKind === "pdf")) continue;
     const id = crypto.randomUUID();
-    const objectKey = `invoices/${invoiceId}/${id}-${file.name}`;
+    const objectKey = `invoices/${invoiceId}/${filename}`;
     const contentType = file.kind === "pdf" ? "application/pdf" : file.kind === "xml" ? "application/xml" : "application/octet-stream";
     await uploadDocument(objectKey, file.content, contentType);
     await db.insert(invoiceFiles).values({
       id,
       invoiceId,
-      filename: file.name,
+      filename,
       fileKind: file.kind,
       contentType,
       objectKey,
@@ -505,6 +543,14 @@ export async function POST(request: Request) {
       );
       const messageAttachments = (attachments.value || []).filter((attachment) => !attachment.isInline && Boolean(attachment.name));
       const supportMetadata = parseSupportSubject(message.subject || "");
+      if (supportMetadata?.documentType === "Documento soporte") {
+        const errorMessage = "El documento fue excluido: el buzón solo procesa facturas y cuentas de cobro.";
+        for (const attachment of messageAttachments) {
+          await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo-adjunto", "rejected", errorMessage, null);
+          rejected += 1;
+        }
+        continue;
+      }
       if (supportMetadata && (messageAttachments.length !== 1 || !messageAttachments[0]?.name?.toLowerCase().endsWith(".pdf"))) {
         const errorMessage = "El asunto identifica una cuenta de cobro, pero el correo debe contener un único archivo PDF.";
         for (const attachment of messageAttachments) {

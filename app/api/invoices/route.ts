@@ -1,9 +1,16 @@
-import { and, desc, eq, gte, notLike, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, notLike, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 
 type InvoiceFileRow = typeof invoiceFiles.$inferSelect;
+const acceptedDocumentTypes = [
+  "Factura electrónica",
+  "Nota crédito",
+  "Nota débito",
+  "Documento equivalente",
+  "Cuenta de cobro",
+];
 
 function parseHistory(value: string): string[] {
   try {
@@ -27,18 +34,21 @@ export async function GET() {
         ? db.select().from(invoiceRecords).where(and(
             gte(invoiceRecords.receivedAt, receivedSince),
             notLike(invoiceRecords.sourceKey, "pdf:%"),
+            inArray(invoiceRecords.documentType, acceptedDocumentTypes),
           ))
         : user.role === "Aprobador"
           ? db.select().from(invoiceRecords).where(and(
               gte(invoiceRecords.receivedAt, receivedSince),
               eq(invoiceRecords.currentRole, user.role),
               notLike(invoiceRecords.sourceKey, "pdf:%"),
+              inArray(invoiceRecords.documentType, acceptedDocumentTypes),
               sql`lower(${invoiceRecords.assignedTo}) = ${user.email.toLowerCase()}`,
             ))
           : db.select().from(invoiceRecords).where(and(
               gte(invoiceRecords.receivedAt, receivedSince),
               eq(invoiceRecords.currentRole, user.role),
               notLike(invoiceRecords.sourceKey, "pdf:%"),
+              inArray(invoiceRecords.documentType, acceptedDocumentTypes),
             )))
         .orderBy(desc(invoiceRecords.receivedAt)),
       db.select().from(invoiceFiles),
@@ -66,6 +76,7 @@ export async function GET() {
         ...row.workflowState,
         id: row.id,
         number: row.number,
+        displayName: pdfFile?.filename,
         prefix: row.prefix,
         folio: row.folio,
         supplier: row.supplier,
@@ -81,6 +92,7 @@ export async function GET() {
         stage: row.stage,
         currentRole: row.currentRole,
         assignedTo: row.assignedTo ?? undefined,
+        internalNumber: row.internalNumber ?? undefined,
         paymentTerm: row.paymentTerm ?? undefined,
         documentType: row.documentType,
         sourceSubject: row.sourceSubject,

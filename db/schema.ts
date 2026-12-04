@@ -22,6 +22,7 @@ export const invoiceRecords = pgTable(
     stage: text("stage").notNull().default("Nueva"),
     currentRole: text("current_role").notNull().default("Radicador"),
     assignedTo: text("assigned_to"),
+    internalNumber: text("internal_number"),
     paymentTerm: text("payment_term"),
     documentType: text("document_type").notNull().default("Factura electrónica"),
     sourceSubject: text("source_subject").notNull().default(""),
@@ -115,3 +116,8 @@ export const workflowNotifications = pgTable(
     recipientIndex: index("idx_workflow_notifications_recipient").on(table.recipientEmail),
   }),
 );
+
+export const documentCounters = pgTable("document_counters", {
+  key: text("key").primaryKey(),
+  value: integer("value").notNull().default(0),
+});

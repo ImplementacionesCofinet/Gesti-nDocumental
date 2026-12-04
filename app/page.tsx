@@ -83,6 +83,7 @@ type WorkflowVisit = {
 type Invoice = {
   id: string
   number: string
+  displayName?: string
   prefix: string
   folio: string
   supplier: string
@@ -98,6 +99,7 @@ type Invoice = {
   stage: Stage
   currentRole: Role
   assignedTo?: string
+  internalNumber?: string
   paymentTerm?: string
   documentType?: string
   sourceSubject?: string
@@ -1342,7 +1344,7 @@ export default function Home() {
                   return (
                     <tr key={invoice.id} onClick={() => loadInvoice(invoice)} className="cursor-pointer bg-white transition hover:bg-[#f7fbfa]">
                       <td className="px-4 py-4 text-center"><span className="inline-flex size-7 items-center justify-center rounded-full bg-[#eef4f4] text-xs font-semibold text-[#557079]">{index + 1}</span></td>
-                      <td className="px-5 py-4"><p className="text-sm font-semibold text-[#21414b]">{invoice.number}</p><p className="mt-0.5 text-xs text-[#84959a]">{invoice.documentType || "Factura electrónica"} · Recibida {invoice.received}</p></td>
+                      <td className="px-5 py-4"><p className="text-sm font-semibold text-[#21414b]">{invoice.number}</p><p className="mt-0.5 truncate text-xs text-[#84959a]">{invoice.displayName || `${invoice.documentType || "Factura electrónica"} · Recibida ${invoice.received}`}</p></td>
                       <td className="max-w-[250px] px-4 py-4"><p className="truncate text-sm font-medium text-[#36525a]">{invoice.supplier}</p><p className="mt-0.5 text-xs text-[#84959a]">NIT {invoice.nit}</p></td>
                       <td className="px-4 py-4"><p className="text-sm font-semibold text-[#36525a]">{currentLocation}</p><p className="mt-0.5 text-xs text-[#84959a]">{currentResponsible}</p><div className="mt-1"><StageBadge stage={invoice.stage} /></div></td>
                       <td className="px-4 py-4"><p className={"text-sm font-semibold " + (invoice.stage === "Archivada" ? "text-[#657b80]" : "text-[#147c70]")}>{invoice.stage === "Archivada" ? "Cerrada" : formatElapsedSince(invoice.stageEnteredAt)}</p><p className="mt-0.5 text-xs text-[#84959a]">{currentVisit?.startedAt ? `Desde ${formatDate(currentVisit.startedAt)}` : "Sin registro"}</p></td>
@@ -1640,6 +1642,7 @@ export default function Home() {
               <div>
                 <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#147c70]">1 · Datos de la factura</p>
                 <h2 className="mt-1 text-xl font-semibold tracking-[-0.02em] text-[#10242e]">{invoice.number}</h2>
+                {invoice.displayName && <p className="mt-1 break-all text-xs text-[#84959a]">{invoice.displayName}</p>}
                 <p className="mt-1 break-words text-sm text-[#667a82]">{invoice.supplier}</p>
               </div>
               <div className="flex items-center gap-2">
