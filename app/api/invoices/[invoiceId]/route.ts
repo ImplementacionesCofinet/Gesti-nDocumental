@@ -3,7 +3,7 @@ import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { rolesForEmail } from "@/lib/app-users";
 import type { AppRole } from "@/lib/api-auth";
-import { invoiceFiles, invoiceRecords, workflowNotifications } from "@/db/schema";
+import { invoiceFiles, invoiceRecords, paymentBatchItems, workflowNotifications } from "@/db/schema";
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { renameInvoiceStorage } from "@/lib/document-storage";
 import { sendMicrosoftGraphMail } from "@/lib/microsoft-graph";
@@ -21,7 +21,7 @@ const workflowFieldsByRole: Record<AppRole, Set<string>> = {
     "lastMovement",
   ]),
   Aprobador: new Set([
-    "stage", "currentRole", "area", "costCenter", "relatedDocumentReference",
+    "stage", "currentRole", "area", "relatedDocumentReference",
     "documentReason", "internalReturnReason", "rejectionReason", "returnReasonCategory", "comments",
     "lastMovement",
   ]),
@@ -30,6 +30,10 @@ const workflowFieldsByRole: Record<AppRole, Set<string>> = {
     "accountingReturnReason", "rejectionReason", "causationDocument", "returnReasonCategory", "comments",
     "lastMovement",
   ]),
+  "Aprobación de pago": new Set([
+    "stage", "currentRole", "paymentApprovalStatus", "comments", "lastMovement",
+  ]),
+  "Preparación de pago": new Set(["comments", "lastMovement"]),
   Tesorería: new Set([
     "stage", "currentRole", "treasuryReturnReason", "returnReasonCategory", "comments", "lastMovement",
   ]),
@@ -42,7 +46,8 @@ const workflowFieldsByRole: Record<AppRole, Set<string>> = {
 };
 
 const validRoles = new Set<AppRole>([
-  "Administrador", "Radicador", "Aprobador", "Contabilidad", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones",
+  "Administrador", "Radicador", "Aprobador", "Contabilidad", "Aprobación de pago",
+  "Preparación de pago", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones",
 ]);
 const validStages = new Set(["Nueva", "En revisión", "Devuelta", "Por rechazar", "En pago", "Archivada"]);
 const editableInvoiceFields = new Set([
@@ -56,11 +61,14 @@ const validReturnCategories = new Set([
   "Falta de documentos o soportes", "Mala asignación", "Datos incompletos o incorrectos",
   "Centro de costos o área", "Corrección solicitada al proveedor", "Diferencia de valor o concepto", "Otro",
 ]);
+const causationDocumentPattern = /^[A-Z]{2,5}-\d+(?:-\d+)*$/;
 const allowedTransitions: Record<AppRole, Set<AppRole>> = {
   Administrador: new Set(validRoles),
   Radicador: new Set(["Aprobador"]),
   Aprobador: new Set(["Radicador", "Contabilidad", "Rechazos DIAN manuales"]),
-  Contabilidad: new Set(["Aprobador", "Tesorería", "Legalizaciones"]),
+  Contabilidad: new Set(["Aprobador", "Aprobación de pago", "Legalizaciones"]),
+  "Aprobación de pago": new Set(["Preparación de pago"]),
+  "Preparación de pago": new Set(),
   Tesorería: new Set(["Contabilidad"]),
   Legalizaciones: new Set(),
   "Rechazos DIAN manuales": new Set(),
@@ -70,6 +78,8 @@ const stagesByRole: Record<AppRole, Set<string>> = {
   Radicador: new Set(["Nueva", "Devuelta"]),
   Aprobador: new Set(["En revisión"]),
   Contabilidad: new Set(["En revisión"]),
+  "Aprobación de pago": new Set(["En revisión"]),
+  "Preparación de pago": new Set(["En revisión"]),
   Tesorería: new Set(["En pago", "Archivada"]),
   Legalizaciones: new Set(["En revisión", "Archivada"]),
   "Rechazos DIAN manuales": new Set(["Por rechazar", "Archivada"]),
@@ -229,6 +239,38 @@ export async function PATCH(
     if (!stagesByRole[targetRole as AppRole].has(targetStage)) {
       return Response.json({ error: "El estado no corresponde a la bandeja seleccionada." }, { status: 400 });
     }
+    if (
+      user.role === "Contabilidad" &&
+      invoice.currentRole === "Contabilidad" &&
+      targetRole === "Aprobación de pago" &&
+      !causationDocumentPattern.test(String(updates.causationDocument ?? invoice.workflowState.causationDocument ?? "").trim().toUpperCase())
+    ) {
+      return Response.json({ error: "Registra una causación válida antes de enviar a Aprobación de pago." }, { status: 400 });
+    }
+    if (user.role === "Aprobación de pago" && targetRole === "Preparación de pago" && updates.paymentApprovalStatus !== "Aprobada") {
+      return Response.json({ error: "Aprueba el pago antes de enviar el documento a Preparación de pago." }, { status: 400 });
+    }
+    if (
+      user.role === "Aprobación de pago" &&
+      updates.paymentApprovalStatus !== undefined &&
+      updates.paymentApprovalStatus !== "Aprobada" &&
+      updates.paymentApprovalStatus !== "En espera"
+    ) {
+      return Response.json({ error: "El estado de aprobación de pago no es válido." }, { status: 400 });
+    }
+    if (user.role === "Aprobador" && invoice.currentRole === "Aprobador" && targetRole === "Contabilidad") {
+      const hasObservation = Array.isArray(updates.comments) &&
+        updates.comments.some((comment) =>
+          Boolean(comment) &&
+          typeof comment === "object" &&
+          "text" in comment &&
+          typeof comment.text === "string" &&
+          comment.text.trim().length > 0
+        );
+      if (!hasObservation) {
+        return Response.json({ error: "Escribe una observación antes de enviar a Contabilidad." }, { status: 400 });
+      }
+    }
 
     const now = new Date().toISOString();
     const workflowUpdates = Object.fromEntries(
@@ -240,6 +282,16 @@ export async function PATCH(
       returnReasonCategory: requestedReturnCategory,
       ...stateUpdates
     } = workflowUpdates;
+    if (stateUpdates.causationDocument !== undefined) {
+      if (typeof stateUpdates.causationDocument !== "string") {
+        return Response.json({ error: "El documento de causación debe ser texto." }, { status: 400 });
+      }
+      const causationDocument = stateUpdates.causationDocument.trim().toUpperCase();
+      if (!causationDocumentPattern.test(causationDocument)) {
+        return Response.json({ error: "Usa el formato prefijo-número, por ejemplo CP-12345, FP-12345 o CF-12345." }, { status: 400 });
+      }
+      stateUpdates.causationDocument = causationDocument;
+    }
     const requestedAssignee = typeof updates.assignedTo === "string" ? updates.assignedTo.trim().toLowerCase() : "";
     const priorVisits = Array.isArray(invoice.workflowState.workflowVisits)
       ? invoice.workflowState.workflowVisits.filter((visit): visit is Record<string, unknown> => Boolean(visit) && typeof visit === "object")
@@ -273,6 +325,12 @@ export async function PATCH(
 
     const previousState = invoice.workflowState;
     const workflowState = { ...previousState, ...stateUpdates };
+    if (invoice.currentRole === "Contabilidad" && targetRole === "Aprobación de pago") {
+      workflowState.paymentApprovalStatus = "Pendiente";
+    }
+    if (user.role === "Aprobación de pago" && targetRole === "Preparación de pago") {
+      workflowState.paymentApprovalStatus = "Aprobada";
+    }
     const movement = typeof requestedMovement === "string" ? requestedMovement.trim().slice(0, 1000) : "Actualización del expediente";
     const moved = targetRole !== invoice.currentRole || targetStage !== invoice.stage;
     const existingVisits = priorVisits;
@@ -356,8 +414,8 @@ export async function PATCH(
       ].slice(-500);
     }
 
-    if (targetRole === "Tesorería" && !String(workflowState.causationDocument ?? "").trim()) {
-      return Response.json({ error: "Registra la causación antes de enviar a Tesorería." }, { status: 400 });
+    if (targetRole === "Tesorería" && !causationDocumentPattern.test(String(workflowState.causationDocument ?? "").trim().toUpperCase())) {
+      return Response.json({ error: "Registra la causación con formato prefijo-número antes de enviar a Tesorería." }, { status: 400 });
     }
     if (targetStage === "Archivada" && targetRole === "Tesorería") {
       const proofId = workflowState.paymentProof;
@@ -423,6 +481,15 @@ export async function PATCH(
       .returning({ id: invoiceRecords.id });
 
     if (!updated) return Response.json({ error: "El expediente cambió en otra sesión. Actualiza la bandeja e inténtalo de nuevo." }, { status: 409 });
+    if (invoice.currentRole === "Tesorería" && targetRole === "Contabilidad" && typeof previousState.paymentBatchId === "string") {
+      await db.update(paymentBatchItems)
+        .set({ active: false })
+        .where(and(
+          eq(paymentBatchItems.invoiceId, invoice.id),
+          eq(paymentBatchItems.batchId, previousState.paymentBatchId),
+          eq(paymentBatchItems.active, true),
+        ));
+    }
     for (const file of renamedFiles) {
       await db.update(invoiceFiles)
         .set({ filename: file.filename, objectKey: file.objectKey })

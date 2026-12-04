@@ -7,6 +7,8 @@ export const appRoles = [
   "Radicador",
   "Aprobador",
   "Contabilidad",
+  "Aprobación de pago",
+  "Preparación de pago",
   "Rechazos DIAN manuales",
   "Tesorería",
   "Legalizaciones",

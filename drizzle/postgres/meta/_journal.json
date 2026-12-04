@@ -43,6 +43,34 @@
       "when": 1796416175642,
       "tag": "0005_vengeful_midnight",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796419747644,
+      "tag": "0006_last_vengeance",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796419877245,
+      "tag": "0007_gorgeous_hawkeye",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796420080527,
+      "tag": "0008_minor_sugar_man",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796420146423,
+      "tag": "0009_condemned_banshee",
+      "breakpoints": true
     }
   ]
 }

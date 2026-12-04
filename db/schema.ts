@@ -1,5 +1,12 @@
 import { sql } from "drizzle-orm";
-import { bigint, boolean, index, integer, jsonb, pgTable, serial, text, uniqueIndex } from "drizzle-orm/pg-core";
+import { bigint, boolean, index, integer, jsonb, pgTable, primaryKey, serial, text, uniqueIndex } from "drizzle-orm/pg-core";
+
+export const paymentBatches = pgTable("payment_batches", {
+  id: text("id").primaryKey(),
+  paymentDate: text("payment_date").notNull(),
+  createdBy: text("created_by").notNull(),
+  createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+});
 
 export const invoiceRecords = pgTable(
   "invoice_records",
@@ -121,3 +128,20 @@ export const documentCounters = pgTable("document_counters", {
   key: text("key").primaryKey(),
   value: integer("value").notNull().default(0),
 });
+
+export const paymentBatchItems = pgTable(
+  "payment_batch_items",
+  {
+    batchId: text("batch_id")
+      .notNull()
+      .references(() => paymentBatches.id, { onDelete: "cascade" }),
+    invoiceId: text("invoice_id")
+      .notNull()
+      .references(() => invoiceRecords.id, { onDelete: "cascade" }),
+    active: boolean("active").notNull().default(true),
+  },
+  (table) => ({
+    primaryKey: primaryKey({ columns: [table.batchId, table.invoiceId] }),
+    activeInvoiceUnique: uniqueIndex("uq_payment_batch_items_active_invoice").on(table.invoiceId).where(sql`active`),
+  }),
+);

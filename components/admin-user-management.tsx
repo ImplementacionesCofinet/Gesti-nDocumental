@@ -6,7 +6,7 @@ import { ArrowLeft, Check, LoaderCircle, UserPlus, UsersRound } from "lucide-rea
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
-const roles = ["Radicador", "Aprobador", "Contabilidad", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones"];
+const roles = ["Radicador", "Aprobador", "Contabilidad", "Aprobación de pago", "Preparación de pago", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones"];
 
 type ManagedUser = {
   email: string;

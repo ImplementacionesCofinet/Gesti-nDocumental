@@ -53,7 +53,7 @@ export async function GET() {
 
     if (isFixedAdmin(user.email)) {
       const users = [...usersByEmail.values()].sort((left, right) => left.email.localeCompare(right.email));
-      return Response.json({ users, profile, availableRoles: ["Radicador", "Aprobador", "Contabilidad", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones"] });
+      return Response.json({ users, profile, availableRoles: ["Radicador", "Aprobador", "Contabilidad", "Aprobación de pago", "Preparación de pago", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones"] });
     }
 
     const approvers = user.role === "Administrador" || user.role === "Radicador"

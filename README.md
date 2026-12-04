@@ -47,7 +47,7 @@ Ejemplo para `APP_USER_PROFILES`:
 {"aprobador@empresa.com":{"area":"Compras","costCenter":"Centro de costos 3"}}
 ```
 
-Los roles permitidos son `Administrador`, `Radicador`, `Aprobador`, `Contabilidad`, `Rechazos DIAN manuales`, `Tesorería` y `Legalizaciones`. Los usuarios, roles múltiples y estado activo/inactivo se guardan en PostgreSQL y se administran desde **Usuarios y roles**, opción disponible solo para la cuenta administradora fija. La migración `0003_curvy_cargill.sql` crea la tabla y deja inicializados a `automatizaciones.cofinet@cofinet.com.au` como administrador y a `juan.garcia@cofinet.com.au` con Contabilidad y Legalizaciones. Las API verifican la sesión y la asignación del rol activo.
+Los roles permitidos son `Administrador`, `Radicador`, `Aprobador`, `Contabilidad`, `Aprobación de pago`, `Preparación de pago`, `Rechazos DIAN manuales`, `Tesorería` y `Legalizaciones`. Después de la causación, Aprobación de pago puede aprobar el documento para Preparación de pago o dejarlo en espera en su propia bandeja. Preparación de pago selecciona documentos aprobados, registra un lote y fecha de pago, y los envía a Tesorería; Tesorería conserva el cierre con comprobante y archivo. Los gastos enviados a Legalizaciones siguen por fuera de este circuito. Los usuarios, roles múltiples y estado activo/inactivo se guardan en PostgreSQL y se administran desde **Usuarios y roles**, opción disponible solo para la cuenta administradora fija. La migración `0003_curvy_cargill.sql` crea la tabla y deja inicializados a `automatizaciones.cofinet@cofinet.com.au` como administrador y a `juan.garcia@cofinet.com.au` con Contabilidad y Legalizaciones. Las API verifican la sesión y la asignación del rol activo.
 
 ## Base de datos
 
@@ -59,6 +59,8 @@ pnpm db:migrate
 ```
 
 En la base de producción existente, cuyo esquema inicial se creó manualmente, no ejecutes de nuevo las migraciones `0000` a `0002`. Aplica únicamente `drizzle/postgres/0003_curvy_cargill.sql` desde Neon SQL Editor antes de desplegar esta versión; crea `app_users` e inicializa las cuentas administradoras/operativas acordadas.
+
+Para una base que ya tiene aplicadas las migraciones hasta `0005_vengeful_midnight.sql`, aplica en orden las migraciones `0006_last_vengeance.sql` a `0009_condemned_banshee.sql` desde Neon SQL Editor. Estas crean el registro persistente de lotes y sus documentos asociados.
 
 No ejecutes migraciones automáticamente en cada build de Vercel. El esquema actual persiste las facturas, referencias a archivos, idempotencia de ingesta e información de workflow. No hay un proceso automático de importación desde una base D1 anterior; antes del corte, valida si existen datos que deban migrarse.
 

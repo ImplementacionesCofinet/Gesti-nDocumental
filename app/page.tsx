@@ -43,6 +43,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { Textarea } from "@/components/ui/textarea"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
@@ -55,6 +56,8 @@ type Role =
   | "Radicador"
   | "Aprobador"
   | "Contabilidad"
+  | "Aprobación de pago"
+  | "Preparación de pago"
   | "Rechazos DIAN manuales"
   | "Tesorería"
   | "Legalizaciones"
@@ -123,6 +126,9 @@ type Invoice = {
   xmlUrl?: string
   cufe?: string
   causationDocument?: string
+  paymentApprovalStatus?: "Pendiente" | "En espera" | "Aprobada"
+  paymentBatchId?: string
+  paymentDate?: string
   internalReturnReason?: string
   accountingReturnReason?: string
   treasuryReturnReason?: string
@@ -199,30 +205,29 @@ const dateFormatter = new Intl.DateTimeFormat("es-CO", {
   month: "short",
   year: "numeric",
 })
+function todayInColombia() {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Bogota",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date())
+  const part = (type: string) => parts.find((item) => item.type === type)?.value ?? ""
+  return `${part("year")}-${part("month")}-${part("day")}`
+}
+
 const money = new Intl.NumberFormat("es-CO", {
   style: "currency",
   currency: "COP",
   maximumFractionDigits: 0,
 })
 
-const costCenterOptions = [
-  "TIC",
-  "Contabilidad",
-  "Tesorería",
-  "Sistemas",
-  "Oficina EEUU",
-  "Oficina UK",
-  "Beneficio",
-  "Producción",
-  "COMERCIO EXTERIOR",
-]
-
 const roleConfig: Record<Role, { title: string; subtitle: string; icon: LucideIcon; nav: string[] }> = {
   Administrador: {
     title: "Vista general",
     subtitle: "Consulta el estado de los documentos y administra las bandejas que requieren tu intervención.",
     icon: LayoutDashboard,
-    nav: ["Resumen", "Indicadores", "Consulta", "Entrada automática", "Por aprobar", "Rechazos manuales", "Contabilidad", "Legalizaciones", "Tesorería", "Archivo"],
+    nav: ["Resumen", "Indicadores", "Consulta", "Entrada automática", "Por aprobar", "Rechazos manuales", "Contabilidad", "Aprobación de pago", "Preparación de pago", "Legalizaciones", "Tesorería", "Archivo"],
   },
   Radicador: {
     title: "Entrada automática",
@@ -232,7 +237,7 @@ const roleConfig: Record<Role, { title: string; subtitle: string; icon: LucideIc
   },
   Aprobador: {
     title: "Mis tareas",
-    subtitle: "Completa el área y centro de costos, revisa la compra y decide el siguiente paso.",
+    subtitle: "Revisa la compra, deja una observación para Contabilidad y decide el siguiente paso.",
     icon: FileCheck2,
     nav: ["Mis tareas", "Devueltas", "Archivo"],
   },
@@ -241,6 +246,18 @@ const roleConfig: Record<Role, { title: string; subtitle: string; icon: LucideIc
     subtitle: "Verifica los soportes, registra la causación o envía el documento a Legalizaciones cuando fue pagado de contado.",
     icon: FileCheck2,
     nav: ["Por revisar", "Causadas", "Archivo"],
+  },
+  "Aprobación de pago": {
+    title: "Aprobación de pago",
+    subtitle: "Revisa las facturas y cuentas de cobro causadas, aprueba su pago o déjalas en espera.",
+    icon: FileCheck2,
+    nav: ["Pendientes", "Todos"],
+  },
+  "Preparación de pago": {
+    title: "Preparación de pago",
+    subtitle: "Agrupa los documentos aprobados para pago en un lote con fecha y envíalos a Tesorería.",
+    icon: WalletCards,
+    nav: ["Pendientes", "Todos"],
   },
   "Rechazos DIAN manuales": {
     title: "Rechazos DIAN manuales",
@@ -263,10 +280,12 @@ const roleConfig: Record<Role, { title: string; subtitle: string; icon: LucideIc
 }
 
 const tabsByRole: Record<Role, string[]> = {
-  Administrador: ["Todos", "Entrada automática", "Por aprobar", "Contabilidad", "Legalizaciones", "Tesorería", "Rechazos manuales", "Archivadas"],
+  Administrador: ["Todos", "Entrada automática", "Por aprobar", "Contabilidad", "Aprobación de pago", "Preparación de pago", "Legalizaciones", "Tesorería", "Rechazos manuales", "Archivadas"],
   Radicador: ["Entrada automática", "Devueltas", "Todos", "Archivadas"],
   Aprobador: ["Pendientes", "Devueltas", "Todos", "Archivadas"],
   Contabilidad: ["Por revisar", "Causadas", "Todos", "Archivadas"],
+  "Aprobación de pago": ["Pendientes", "Todos"],
+  "Preparación de pago": ["Pendientes", "Todos"],
   "Rechazos DIAN manuales": ["Por rechazar", "Archivadas"],
   Tesorería: ["Por pagar", "Archivadas"],
   Legalizaciones: ["Por confirmar", "Archivadas"],
@@ -295,6 +314,18 @@ function normalizeNit(value: string) {
 
 function matchesRecipientNit(value: string) {
   return normalizeNit(value).slice(0, 9) === expectedRecipientNit
+}
+
+function normalizeCausationDocument(value: string) {
+  const normalized = value.trim().toUpperCase()
+  return /^[A-Z]{2,5}-\d+(?:-\d+)*$/.test(normalized) ? normalized : ""
+}
+
+function isReadyForPaymentBatch(invoice: Invoice) {
+  return invoice.currentRole === "Preparación de pago" &&
+    invoice.stage === "En revisión" &&
+    invoice.paymentApprovalStatus === "Aprobada" &&
+    Boolean(normalizeCausationDocument(invoice.causationDocument ?? ""))
 }
 
 function daysUntil(date?: string) {
@@ -331,6 +362,8 @@ const roleStageLabels: Record<Role, string> = {
   Radicador: "Radicación",
   Aprobador: "Aprobación",
   Contabilidad: "Contabilidad",
+  "Aprobación de pago": "Aprobación de pago",
+  "Preparación de pago": "Preparación de pago",
   "Rechazos DIAN manuales": "Rechazo manual DIAN",
   Tesorería: "Tesorería",
   Legalizaciones: "Legalizaciones",
@@ -411,6 +444,8 @@ function matchesTab(invoice: Invoice, role: Role, tab: string) {
   if (role === "Administrador" && tab === "Por aprobar") return invoice.currentRole === "Aprobador" && invoice.stage !== "Archivada"
   if (role === "Administrador" && tab === "Rechazos manuales") return invoice.currentRole === "Rechazos DIAN manuales" && invoice.stage !== "Archivada"
   if (role === "Administrador" && tab === "Contabilidad") return invoice.currentRole === "Contabilidad" && invoice.stage !== "Archivada"
+  if (role === "Administrador" && tab === "Aprobación de pago") return invoice.currentRole === "Aprobación de pago" && invoice.stage !== "Archivada"
+  if (role === "Administrador" && tab === "Preparación de pago") return invoice.currentRole === "Preparación de pago" && invoice.stage !== "Archivada"
   if (role === "Administrador" && tab === "Tesorería") return invoice.currentRole === "Tesorería" && invoice.stage !== "Archivada"
   if (role === "Administrador" && tab === "Legalizaciones") return invoice.currentRole === "Legalizaciones" && invoice.stage !== "Archivada"
   if (role === "Administrador" && tab === "Archivo") return invoice.stage === "Archivada"
@@ -433,6 +468,8 @@ function navigationTab(label: string, role: Role) {
       Consulta: "Consulta",
       "Rechazos manuales": "Rechazos manuales",
       Contabilidad: "Por revisar",
+      "Aprobación de pago": "Aprobación de pago",
+      "Preparación de pago": "Preparación de pago",
       Legalizaciones: "Por confirmar",
       Tesorería: "Por pagar",
       Archivo: "Archivadas",
@@ -458,7 +495,10 @@ export default function Home() {
   const [search, setSearch] = useState("")
   const [sortAscending, setSortAscending] = useState(true)
   const [assignment, setAssignment] = useState("")
-  const [costCenterDraft, setCostCenterDraft] = useState("")
+  const [selectedPaymentInvoiceIds, setSelectedPaymentInvoiceIds] = useState<string[]>([])
+  const [paymentBatchDate, setPaymentBatchDate] = useState(todayInColombia)
+  const [creatingPaymentBatch, setCreatingPaymentBatch] = useState(false)
+  const [approvalObservationDraft, setApprovalObservationDraft] = useState("")
   const [causationDraft, setCausationDraft] = useState("")
   const [relatedDocumentDraft, setRelatedDocumentDraft] = useState("")
   const [documentReasonDraft, setDocumentReasonDraft] = useState("")
@@ -534,6 +574,14 @@ export default function Home() {
   }, [activeTab, role, roleInvoices, search, sortAscending])
 
   const pendingCount = roleInvoices.filter((invoice) => invoice.stage !== "Archivada").length
+  const selectedPaymentInvoices = invoices.filter((invoice) =>
+    selectedPaymentInvoiceIds.includes(invoice.id) && isReadyForPaymentBatch(invoice),
+  )
+  const selectablePaymentInvoices = role === "Preparación de pago"
+    ? visibleInvoices.filter(isReadyForPaymentBatch)
+    : []
+  const allVisiblePaymentInvoicesSelected = selectablePaymentInvoices.length > 0 &&
+    selectablePaymentInvoices.every((invoice) => selectedPaymentInvoiceIds.includes(invoice.id))
   const dueSoonCount = roleInvoices.filter(
     (invoice) => invoice.stage !== "Archivada" && daysUntil(invoice.dueDate) <= 3,
   ).length
@@ -564,6 +612,22 @@ export default function Home() {
       count: invoices.filter((invoice) => invoice.currentRole === "Contabilidad" && invoice.stage !== "Archivada").length,
       icon: FileText,
       tone: "bg-[#fff1e5] text-[#b55d25]",
+    },
+    {
+      label: "Aprobación de pago",
+      detail: "Por decidir o en espera",
+      tab: "Aprobación de pago",
+      count: invoices.filter((invoice) => invoice.currentRole === "Aprobación de pago" && invoice.stage !== "Archivada").length,
+      icon: FileCheck2,
+      tone: "bg-[#edf3f4] text-[#557079]",
+    },
+    {
+      label: "Preparación de pago",
+      detail: "Aprobadas para incluir en un lote",
+      tab: "Preparación de pago",
+      count: invoices.filter((invoice) => invoice.currentRole === "Preparación de pago" && invoice.stage !== "Archivada").length,
+      icon: WalletCards,
+      tone: "bg-[#e8f6f3] text-[#147c70]",
     },
     {
       label: "Legalizaciones",
@@ -747,6 +811,7 @@ export default function Home() {
       await update({ appRole: nextRole })
       setActiveTab("Todos")
       setExpandedId(null)
+      setSelectedPaymentInvoiceIds([])
       await hydratePersistedInvoices()
     } catch {
       showToast("No fue posible cambiar de rol.")
@@ -921,7 +986,6 @@ export default function Home() {
 
   function loadInvoice(invoice: Invoice) {
     setExpandedId(invoice.id)
-    setCostCenterDraft(invoice.costCenter)
     setCausationDraft(invoice.causationDocument ?? "")
     setRelatedDocumentDraft(invoice.relatedDocumentReference ?? "")
     setDocumentReasonDraft(invoice.documentReason ?? "")
@@ -935,6 +999,7 @@ export default function Home() {
     setDecisionMode(null)
     setDecisionReason("")
     setDecisionReasonCategory("")
+    setApprovalObservationDraft("")
     setCommentDraft("")
   }
 
@@ -988,8 +1053,8 @@ export default function Home() {
   }
 
   function sendToAccounting() {
-    if (!costCenterDraft) {
-      showToast("Selecciona el centro de costos antes de enviar.")
+    if (!selected || !approvalObservationDraft.trim()) {
+      showToast("Escribe una observación antes de aprobar y enviar a Contabilidad.")
       return
     }
     const isCreditNote = (selected?.documentType || "").toLowerCase().includes("nota")
@@ -997,17 +1062,25 @@ export default function Home() {
       showToast("Para una nota crédito registra la factura relacionada y el motivo del ajuste.")
       return
     }
+    const observation = {
+      id: crypto.randomUUID(),
+      author: activeUser,
+      role,
+      text: approvalObservationDraft.trim(),
+      date: new Date().toISOString(),
+    }
     updateSelected(
       {
         area: activeApproverProfile.area,
-        costCenter: costCenterDraft,
         currentRole: "Contabilidad",
         stage: "En revisión",
         relatedDocumentReference: relatedDocumentDraft.trim() || undefined,
         documentReason: documentReasonDraft.trim() || undefined,
+        comments: [...selected.comments, observation],
       },
       isCreditNote ? "Nota crédito relacionada y enviada a Contabilidad." : "Documento aprobado y enviado a Contabilidad.",
     )
+    setApprovalObservationDraft("")
   }
 
   function submitDecision() {
@@ -1065,25 +1138,88 @@ export default function Home() {
   }
 
   function saveCausation() {
-    if (!causationDraft.trim()) {
-      showToast("Escribe el documento de causación.")
+    const causationDocument = normalizeCausationDocument(causationDraft)
+    if (!causationDocument) {
+      showToast("Usa el formato prefijo-número, por ejemplo CP-12345, FP-12345 o CF-12345.")
       return
     }
     updateSelected(
-      { causationDocument: causationDraft.trim() },
-      "Documento de causación guardado: " + causationDraft.trim(),
+      { causationDocument },
+      "Documento de causación guardado: " + causationDocument,
     )
   }
 
-  function sendToTreasury() {
-    if (!selected?.causationDocument) {
-      showToast("Guarda primero el documento de causación.")
+  function sendToPaymentApproval() {
+    if (!selected?.causationDocument || !normalizeCausationDocument(selected.causationDocument)) {
+      showToast("Guarda el documento de causación con formato prefijo-número antes de enviar.")
       return
     }
     updateSelected(
-      { currentRole: "Tesorería", stage: "En pago" },
-      "Factura enviada a Tesorería con causación registrada.",
+      { currentRole: "Aprobación de pago", stage: "En revisión" },
+      "Documento causado y enviado a Aprobación de pago.",
     )
+    setExpandedId(null)
+  }
+
+  function approvePayment() {
+    updateSelected(
+      { currentRole: "Preparación de pago", stage: "En revisión", paymentApprovalStatus: "Aprobada" },
+      "Pago aprobado y enviado a Preparación de pago.",
+    )
+    setExpandedId(null)
+  }
+
+  function deferPayment() {
+    updateSelected(
+      { paymentApprovalStatus: "En espera" },
+      "Documento dejado en espera por Aprobación de pago.",
+    )
+  }
+
+  function togglePaymentInvoice(invoiceId: string) {
+    setSelectedPaymentInvoiceIds((current) =>
+      current.includes(invoiceId) ? current.filter((id) => id !== invoiceId) : [...current, invoiceId],
+    )
+  }
+
+  function toggleVisiblePaymentInvoices() {
+    const visibleIds = selectablePaymentInvoices.map((invoice) => invoice.id)
+    const visibleSet = new Set(visibleIds)
+    const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedPaymentInvoiceIds.includes(id))
+    setSelectedPaymentInvoiceIds((current) => allSelected
+      ? current.filter((id) => !visibleSet.has(id))
+      : [...new Set([...current, ...visibleIds])],
+    )
+  }
+
+  async function createPaymentBatch() {
+    const invoiceIds = selectedPaymentInvoices.map((invoice) => invoice.id)
+    if (invoiceIds.length === 0 || invoiceIds.length > 500) {
+      showToast("Selecciona entre 1 y 500 documentos aprobados para preparar el lote.")
+      return
+    }
+    if (!paymentBatchDate) {
+      showToast("Selecciona la fecha de pago del lote.")
+      return
+    }
+    setCreatingPaymentBatch(true)
+    try {
+      const response = await fetch("/api/payment-batches", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invoiceIds, paymentDate: paymentBatchDate }),
+      })
+      const payload = await response.json() as { batchId?: string; invoiceCount?: number; error?: string }
+      if (!response.ok) throw new Error(payload.error || "No fue posible crear el lote de pago.")
+      setSelectedPaymentInvoiceIds([])
+      setExpandedId(null)
+      await hydratePersistedInvoices()
+      showToast(`Lote ${payload.batchId} creado para ${formatDate(paymentBatchDate)}. ${payload.invoiceCount ?? invoiceIds.length} documentos enviados a Tesorería.`)
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "No fue posible crear el lote de pago.")
+    } finally {
+      setCreatingPaymentBatch(false)
+    }
   }
 
   function sendToLegalizations() {
@@ -1397,7 +1533,7 @@ export default function Home() {
                   <SelectTrigger className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm text-[#36525a] shadow-none"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="Todos">Todas las bandejas</SelectItem>
-                    {(["Radicador", "Aprobador", "Contabilidad", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones"] as Role[]).map((option) => <SelectItem key={option} value={option}>{stageLabelFor(option)}</SelectItem>)}
+                    {(["Radicador", "Aprobador", "Contabilidad", "Aprobación de pago", "Preparación de pago", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones"] as Role[]).map((option) => <SelectItem key={option} value={option}>{stageLabelFor(option)}</SelectItem>)}
                   </SelectContent>
                 </Select>
               </div>
@@ -1454,6 +1590,8 @@ export default function Home() {
       Radicador: "Radicación",
       Aprobador: "Aprobación",
       Contabilidad: "Contabilidad",
+      "Aprobación de pago": "Aprobación de pago",
+      "Preparación de pago": "Preparación de pago",
       "Rechazos DIAN manuales": "Rechazo manual DIAN",
       Tesorería: "Tesorería",
       Legalizaciones: "Legalizaciones",
@@ -1474,6 +1612,8 @@ export default function Home() {
       { label: "Documentos sin asignar", role: "Radicador" as Role, count: openInvoices.filter((invoice) => invoice.currentRole === "Radicador").length, tone: "bg-[#e8f6f3] text-[#147c70]" },
       { label: "Documentos por aprobar", role: "Aprobador" as Role, count: openInvoices.filter((invoice) => invoice.currentRole === "Aprobador").length, tone: "bg-[#eef7f7] text-[#3f6870]" },
       { label: "Documentos en Contabilidad", role: "Contabilidad" as Role, count: openInvoices.filter((invoice) => invoice.currentRole === "Contabilidad").length, tone: "bg-[#fff1e5] text-[#b55d25]" },
+      { label: "Aprobación de pago", role: "Aprobación de pago" as Role, count: openInvoices.filter((invoice) => invoice.currentRole === "Aprobación de pago").length, tone: "bg-[#edf3f4] text-[#557079]" },
+      { label: "Preparación de pago", role: "Preparación de pago" as Role, count: openInvoices.filter((invoice) => invoice.currentRole === "Preparación de pago").length, tone: "bg-[#e8f6f3] text-[#147c70]" },
       { label: "Documentos en Tesorería", role: "Tesorería" as Role, count: openInvoices.filter((invoice) => invoice.currentRole === "Tesorería").length, tone: "bg-[#f4f1ff] text-[#62529b]" },
       { label: "Documentos en otras bandejas", role: "Legalizaciones" as Role, count: openInvoices.filter((invoice) => invoice.currentRole === "Legalizaciones" || invoice.currentRole === "Rechazos DIAN manuales").length, tone: "bg-[#faf8ff] text-[#62529b]" },
     ]
@@ -1516,7 +1656,7 @@ export default function Home() {
                 <Select value={trackingProcess} onValueChange={(value) => setTrackingProcess(value as Role)}>
                   <SelectTrigger className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm text-[#36525a] shadow-none"><SelectValue /></SelectTrigger>
                   <SelectContent>
-                    {(["Radicador", "Aprobador", "Contabilidad", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones"] as Role[]).map((option) => <SelectItem key={option} value={option}>{stageLabel[option]}</SelectItem>)}
+                    {(["Radicador", "Aprobador", "Contabilidad", "Aprobación de pago", "Preparación de pago", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones"] as Role[]).map((option) => <SelectItem key={option} value={option}>{stageLabel[option]}</SelectItem>)}
                   </SelectContent>
                 </Select>
               </div>
@@ -1798,7 +1938,7 @@ export default function Home() {
                 {[
                   ["1", "Recibida", invoice.currentRole === "Radicador" || invoice.stage !== "Nueva"],
                   ["2", "Asignada", invoice.currentRole !== "Radicador"],
-                  ["3", "Revisada", ["Contabilidad", "Tesorería"].includes(invoice.currentRole) || invoice.stage === "Archivada"],
+                  ["3", "Revisada", ["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"].includes(invoice.currentRole) || invoice.stage === "Archivada"],
                   ["4", "Pagada", invoice.stage === "Archivada" && Boolean(invoice.paymentProof)],
                   ["5", "Archivada", invoice.stage === "Archivada"],
                 ].map(([number, label, complete]) => (
@@ -1826,7 +1966,7 @@ export default function Home() {
                 </div>
                 <div className="rounded-lg bg-[#f4f8f8] px-3 py-2">
                   <p className="text-xs text-[#84959a]">Centro de costos</p>
-                  <p className="mt-1 break-words text-sm text-[#36525a]">{invoice.costCenter || "Pendiente de diligenciar por el Aprobador"}</p>
+                  <p className="mt-1 break-words text-sm text-[#36525a]">{invoice.costCenter || "Pendiente de diligenciar por Contabilidad"}</p>
                 </div>
               </div>
               {isCreditNote && (
@@ -1924,22 +2064,14 @@ export default function Home() {
 
             {isCurrentRole && role === "Aprobador" && invoice.stage !== "Archivada" && (
               <div className="space-y-3 rounded-xl border border-[#dce7e7] bg-white p-4">
-                <div><p className="text-sm font-semibold text-[#36525a]">6 · Decisión del Aprobador</p><p className="mt-1 text-xs leading-5 text-[#84959a]">El área se muestra automáticamente según la persona asumida. Solo debes seleccionar el centro de costos.</p></div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="rounded-xl border border-[#d7e4e4] bg-[#f7fbfb] px-3 py-2.5">
-                    <p className="text-xs text-[#84959a]">Área del Aprobador</p>
-                    <p className="mt-1 text-sm font-semibold text-[#36525a]">{activeApproverProfile.area}</p>
-                    <p className="mt-1 text-xs text-[#84959a]">Asociada a {activeUser}</p>
-                  </div>
-                  <div className="min-w-0">
-                    <label htmlFor={"cost-center-" + invoice.id} className="mb-1.5 block text-xs font-semibold text-[#557079]">Centro de costos <span className="text-[#b54d4d]">*</span></label>
-                    <Select value={costCenterDraft} onValueChange={setCostCenterDraft}>
-                      <SelectTrigger id={"cost-center-" + invoice.id} className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm text-[#36525a] shadow-none"><SelectValue placeholder="Seleccionar centro de costos" /></SelectTrigger>
-                      <SelectContent>
-                        {costCenterOptions.map((option) => <SelectItem key={option} value={option}>{option}</SelectItem>)}
-                      </SelectContent>
-                    </Select>
-                  </div>
+                <div>
+                  <p className="text-sm font-semibold text-[#36525a]">6 · Decisión del Aprobador</p>
+                  <p className="mt-1 text-xs leading-5 text-[#84959a]">Deja una observación obligatoria para Contabilidad. El centro de costos se definirá en esa área.</p>
+                </div>
+                <div className="rounded-xl border border-[#d7e4e4] bg-[#f7fbfb] px-3 py-2.5">
+                  <p className="text-xs text-[#84959a]">Área del Aprobador</p>
+                  <p className="mt-1 text-sm font-semibold text-[#36525a]">{activeApproverProfile.area}</p>
+                  <p className="mt-1 text-xs text-[#84959a]">Asociada a {activeUser}</p>
                 </div>
                 {isCreditNote && (
                   <div className="rounded-xl border border-[#d8d6ea] bg-[#faf8ff] p-3">
@@ -1958,6 +2090,20 @@ export default function Home() {
                     <Button type="button" onClick={saveDocumentContext} variant="outline" className="mt-3 h-9 rounded-xl border-[#d8d6ea] text-xs text-[#62529b] shadow-none hover:bg-white"><Check className="size-3.5" />Guardar información de la nota</Button>
                   </div>
                 )}
+                <div>
+                  <label htmlFor={"approval-observation-" + invoice.id} className="mb-1.5 block text-xs font-semibold text-[#557079]">
+                    Observación para Contabilidad <span className="text-[#b54d4d]">*</span>
+                  </label>
+                  <Textarea
+                    id={"approval-observation-" + invoice.id}
+                    required
+                    maxLength={5000}
+                    value={approvalObservationDraft}
+                    onChange={(event) => setApprovalObservationDraft(event.target.value)}
+                    placeholder="Describe la revisión y cualquier contexto que deba conocer Contabilidad."
+                    className="min-h-20 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm shadow-none focus-visible:ring-[#6ed1c2]/40"
+                  />
+                </div>
                 <div className="grid gap-2 pt-1 sm:grid-cols-3">
                   <Button onClick={() => setDecisionMode("return")} variant="outline" className="h-10 rounded-xl border-[#d8e4e4] text-sm text-[#4d6870] shadow-none hover:bg-[#f7fbfb]"><RotateCcw className="size-4" />Devolver al Radicador</Button>
                   <Button onClick={sendToAccounting} variant="outline" className="h-10 rounded-xl border-[#cce7e1] text-sm text-[#147c70] shadow-none hover:bg-[#f0faf7]"><Check className="size-4" />Enviar a Contabilidad</Button>
@@ -1972,15 +2118,34 @@ export default function Home() {
                 <div><p className="text-sm font-semibold text-[#36525a]">Revisión contable</p><p className="mt-1 text-xs leading-5 text-[#84959a]">Registra la causación solo cuando el documento genere una obligación de pago. Si fue un gasto de viaje pagado de contado, envíalo a Legalizaciones.</p></div>
                 {isCreditNote && <div className="rounded-xl border border-[#d8d6ea] bg-[#faf8ff] px-3 py-2.5 text-xs text-[#51458a]"><span className="font-semibold">Nota crédito relacionada:</span> {invoice.relatedDocumentReference || "Pendiente de registrar por el Gestor"}. <span className="font-semibold">Motivo:</span> {invoice.documentReason || "Pendiente"}.</div>}
                 <label htmlFor={"causation-" + invoice.id} className="text-xs font-semibold text-[#557079]">Documento de causación <span className="text-[#b54d4d]">*</span></label>
-                <Input id={"causation-" + invoice.id} value={causationDraft} onChange={(event) => setCausationDraft(event.target.value)} placeholder="Ej. CXP-2026-00984" className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm shadow-none focus-visible:ring-[#6ed1c2]/40" aria-label="Documento de causación" />
+                <Input id={"causation-" + invoice.id} value={causationDraft} onChange={(event) => setCausationDraft(event.target.value)} placeholder="Ej. CP-12345, FP-12345 o CF-12345" className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm shadow-none focus-visible:ring-[#6ed1c2]/40" aria-label="Documento de causación" />
+                <p className="text-xs text-[#84959a]">Formato requerido: prefijo-número (por ejemplo, CP-12345).</p>
                 <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                   <Button onClick={() => setDecisionMode("returnToApprover")} variant="outline" className="h-10 rounded-xl border-[#d8e4e4] text-sm text-[#4d6870] shadow-none hover:bg-[#f7fbfb]"><RotateCcw className="size-4" />Devolver al Aprobador</Button>
                   <Button onClick={saveCausation} variant="outline" className="h-10 rounded-xl border-[#d7e4e4] text-sm text-[#36525a] shadow-none hover:bg-[#f7fbfb]"><Check className="size-4" />Guardar causación</Button>
-                  <Button onClick={sendToTreasury} disabled={!invoice.causationDocument} className="h-10 rounded-xl bg-[#147c70] text-white hover:bg-[#10685f] disabled:cursor-not-allowed disabled:opacity-50"><Send className="size-4" />Enviar a Tesorería</Button>
+                  <Button onClick={sendToPaymentApproval} disabled={!normalizeCausationDocument(invoice.causationDocument ?? "")} className="h-10 rounded-xl bg-[#147c70] text-white hover:bg-[#10685f] disabled:cursor-not-allowed disabled:opacity-50"><Send className="size-4" />Enviar a Aprobación de pago</Button>
                   <Button onClick={sendToLegalizations} variant="outline" className="h-10 rounded-xl border-[#cce7e1] text-sm text-[#147c70] shadow-none hover:bg-[#f0faf7]"><Archive className="size-4" />Enviar a Legalizaciones</Button>
                 </div>
                 {invoice.causationDocument && <p className="text-xs font-medium text-[#147c70]">Causación guardada: {invoice.causationDocument}</p>}
                 {renderDecisionForm()}
+              </div>
+            )}
+
+            {isCurrentRole && role === "Aprobación de pago" && invoice.stage !== "Archivada" && (
+              <div className="space-y-3 rounded-xl border border-[#dce7e7] bg-white p-4">
+                <div>
+                  <p className="text-sm font-semibold text-[#36525a]">Aprobación de pago</p>
+                  <p className="mt-1 text-xs leading-5 text-[#84959a]">El documento ya está causado. Aprueba su pago para enviarlo a Preparación de pago, o déjalo en espera dentro de esta bandeja.</p>
+                </div>
+                <div className="rounded-lg border border-[#e1ebeb] bg-[#f7fbfb] px-3 py-2.5">
+                  <p className="text-xs text-[#84959a]">Documento de causación</p>
+                  <p className="mt-1 break-all text-sm font-semibold text-[#36525a]">{invoice.causationDocument || "Pendiente"}</p>
+                  <p className="mt-2 text-xs text-[#84959a]">Estado de decisión: <span className="font-semibold text-[#36525a]">{invoice.paymentApprovalStatus || "Pendiente"}</span></p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button onClick={approvePayment} className="h-10 rounded-xl bg-[#147c70] text-sm text-white hover:bg-[#10685f]"><Check className="size-4" />Aprobar pago y enviar</Button>
+                  <Button onClick={deferPayment} variant="outline" className="h-10 rounded-xl border-[#d7e4e4] text-sm text-[#557079] shadow-none hover:bg-[#f7fbfb]"><Clock3 className="size-4" />Dejar en espera</Button>
+                </div>
               </div>
             )}
 
@@ -2014,8 +2179,9 @@ export default function Home() {
               <div className="space-y-3 rounded-xl border border-[#d9d2f2] bg-[#faf8ff] p-4">
                 <div><p className="text-sm font-semibold text-[#51458a]">Cerrar el pago</p><p className="mt-1 text-xs leading-5 text-[#756ca1]">La factura permanece en Tesorería hasta guardar el comprobante y archivarla.</p></div>
                 <div className="rounded-lg border border-[#e1dcf2] bg-white px-3 py-2.5">
-                  <p className="text-xs font-medium text-[#756ca1]">CP generada por Contabilidad</p>
+                  <p className="text-xs font-medium text-[#756ca1]">Documento de causación</p>
                   <p className="mt-1 break-all text-sm font-semibold text-[#51458a]">{invoice.causationDocument || "Pendiente de registrar"}</p>
+                  {invoice.paymentBatchId && <p className="mt-2 text-xs text-[#756ca1]">Lote {invoice.paymentBatchId} · Fecha de pago {formatDate(invoice.paymentDate)}</p>}
                   <p className="mt-1 text-xs text-[#84959a]">Los soportes adjuntos se pueden abrir desde “Documentos y soportes” del expediente.</p>
                 </div>
                 <label htmlFor={"payment-" + invoice.id} className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-dashed border-[#cfc7eb] bg-white px-3 py-3 text-sm text-[#51458a]">
@@ -2281,7 +2447,7 @@ export default function Home() {
             {role === "Administrador" && !isAdminUtilityView && (
               <div className="mb-6">
                 <div><p className="text-sm font-semibold text-[#36525a]">Resumen del circuito</p><p className="mt-1 text-xs leading-5 text-[#84959a]">Selecciona una tarjeta para revisar las facturas de esa bandeja sin cambiar el rol asumido.</p></div>
-                <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+                <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                   {adminQueueCards.map((card) => {
                     const Icon = card.icon
                     return (
@@ -2323,10 +2489,30 @@ export default function Home() {
                 <Button variant="outline" className="h-10 rounded-xl border-[#d7e4e4] bg-white px-3.5 text-sm text-[#557079] shadow-none hover:bg-[#f2f7f7]"><Filter className="size-4" />Filtrar</Button>
               </div>
 
+              {role === "Preparación de pago" && (
+                <div className="flex flex-col gap-4 border-b border-[#e5eeee] bg-[#f7fbfb] px-5 py-4 sm:flex-row sm:items-end sm:justify-between sm:px-6">
+                  <div>
+                    <p className="text-sm font-semibold text-[#36525a]">Preparar lote de pago</p>
+                    <p className="mt-1 text-xs text-[#84959a]">Selecciona documentos aprobados y asigna la fecha en que se enviarán a Tesorería.</p>
+                    <p className="mt-2 text-xs font-medium text-[#147c70]">{selectedPaymentInvoices.length} seleccionados · {money.format(selectedPaymentInvoices.reduce((sum, invoice) => sum + invoice.amount, 0)).replace(" ", " ")}</p>
+                  </div>
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                    <div>
+                      <label htmlFor="payment-batch-date" className="mb-1.5 block text-xs font-semibold text-[#557079]">Fecha de pago</label>
+                      <Input id="payment-batch-date" type="date" required value={paymentBatchDate} onChange={(event) => setPaymentBatchDate(event.target.value)} className="h-10 rounded-xl border-[#d7e4e4] bg-white text-sm text-[#36525a] shadow-none" />
+                    </div>
+                    <Button type="button" onClick={createPaymentBatch} disabled={creatingPaymentBatch || selectedPaymentInvoices.length === 0 || selectedPaymentInvoices.length > 500 || !paymentBatchDate} className="h-10 rounded-xl bg-[#147c70] text-sm text-white hover:bg-[#10685f] disabled:cursor-not-allowed disabled:opacity-50">
+                      {creatingPaymentBatch ? <RotateCcw className="size-4 animate-spin" /> : <Send className="size-4" />}
+                      {creatingPaymentBatch ? "Preparando lote…" : "Enviar lote a Tesorería"}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[1040px] text-left">
                   <thead className="bg-[#f8fbfb] text-[11px] font-semibold uppercase tracking-[0.08em] text-[#83949a]">
-                    <tr><th className="w-16 px-4 py-3 text-center font-semibold">N.º</th><th className="px-6 py-3 font-semibold">Factura</th><th className="px-4 py-3 font-semibold">Proveedor</th><th className="px-4 py-3 font-semibold">Bandeja actual</th><th className="px-4 py-3 font-semibold">Tiempo en bandeja</th><th className="px-4 py-3 font-semibold">Vencimiento</th><th className="px-4 py-3 font-semibold">Valor</th><th className="px-4 py-3 font-semibold">Estado</th><th className="px-4 py-3" /></tr>
+                    <tr><th className="w-16 px-4 py-3 text-center font-semibold">{role === "Preparación de pago" ? <input type="checkbox" checked={allVisiblePaymentInvoicesSelected} disabled={selectablePaymentInvoices.length === 0} onChange={toggleVisiblePaymentInvoices} aria-label="Seleccionar todos los documentos visibles para pago" className="size-4 accent-[#147c70] disabled:cursor-not-allowed disabled:opacity-40" /> : "N.º"}</th><th className="px-6 py-3 font-semibold">Factura</th><th className="px-4 py-3 font-semibold">Proveedor</th><th className="px-4 py-3 font-semibold">Bandeja actual</th><th className="px-4 py-3 font-semibold">Tiempo en bandeja</th><th className="px-4 py-3 font-semibold">Vencimiento</th><th className="px-4 py-3 font-semibold">Valor</th><th className="px-4 py-3 font-semibold">Estado</th><th className="px-4 py-3" /></tr>
                   </thead>
                   <tbody className="divide-y divide-[#edf2f2]">
                     {visibleInvoices.map((invoice, index) => {
@@ -2334,14 +2520,14 @@ export default function Home() {
                       return (
                         <Fragment key={invoice.id}>
                           <tr onClick={() => selectInvoice(invoice)} className={"cursor-pointer transition hover:bg-[#f7fbfa] " + (isExpanded ? "bg-[#f1f9f7]" : "bg-white")}>
-                            <td className="w-16 px-4 py-4 text-center"><span className="inline-flex size-7 items-center justify-center rounded-full bg-[#eef4f4] text-xs font-semibold text-[#557079]">{index + 1}</span></td>
+                            <td className="w-16 px-4 py-4 text-center">{role === "Preparación de pago" ? <div className="flex items-center justify-center gap-2"><input type="checkbox" checked={selectedPaymentInvoiceIds.includes(invoice.id)} disabled={!isReadyForPaymentBatch(invoice)} onClick={(event) => event.stopPropagation()} onChange={() => togglePaymentInvoice(invoice.id)} aria-label={`Seleccionar documento ${invoice.number}`} className="size-4 accent-[#147c70] disabled:cursor-not-allowed disabled:opacity-40" /><span className="text-xs text-[#84959a]">{index + 1}</span></div> : <span className="inline-flex size-7 items-center justify-center rounded-full bg-[#eef4f4] text-xs font-semibold text-[#557079]">{index + 1}</span>}</td>
                             <td className="px-6 py-4"><div className="flex items-center gap-3"><span className={"flex size-9 items-center justify-center rounded-lg " + (isExpanded ? "bg-[#d7f0eb] text-[#147c70]" : "bg-[#eef4f4] text-[#6b8288]")}><FileText className="size-4" /></span><div><p className="text-sm font-semibold text-[#21414b]">{invoice.number}</p><p className="mt-0.5 text-xs text-[#84959a]">{invoice.documentType || "Factura electrónica"} · Recibida {invoice.received}</p></div></div></td>
                             <td className="max-w-[250px] px-4 py-4"><p className="truncate text-sm font-medium text-[#36525a]">{invoice.supplier}</p><p className="mt-0.5 text-xs text-[#84959a]">NIT {invoice.nit}</p></td>
                             <td className="px-4 py-4"><span className="text-sm text-[#36525a]">{invoice.currentRole}</span>{invoice.assignedTo && <p className="mt-0.5 text-xs text-[#84959a]">{invoice.assignedTo}</p>}</td>
                             <td className="px-4 py-4"><p className={"text-sm font-semibold " + (invoice.stage === "Archivada" ? "text-[#657b80]" : "text-[#147c70]")}>{invoice.stage === "Archivada" ? "Cerrada" : formatElapsedSince(invoice.stageEnteredAt)}</p><p className="mt-0.5 text-xs text-[#84959a]">{invoice.stage === "Archivada" ? "En Archivo" : `Desde ${formatDate(invoice.stageEnteredAt)}`}</p></td>
                             <td className="px-4 py-4"><p className="whitespace-nowrap text-sm font-semibold text-[#36525a]">{formatDate(invoice.dueDate)}</p><DueMark date={invoice.dueDate} archived={invoice.stage === "Archivada"} /></td>
                             <td className="px-4 py-4 text-sm font-semibold text-[#2e4e57]">{money.format(invoice.amount).replace(" ", " ")}</td>
-                            <td className="px-4 py-4"><StageBadge stage={invoice.stage} /></td>
+                            <td className="px-4 py-4"><StageBadge stage={invoice.stage} />{invoice.paymentApprovalStatus === "En espera" && <p className="mt-1 text-[11px] font-medium text-[#a34b18]">En espera de aprobación</p>}</td>
                             <td className="px-4 py-4 text-right">{isExpanded ? <ChevronDown className="ml-auto size-4 text-[#147c70]" /> : <ChevronRight className="ml-auto size-4 text-[#b0bfc2]" />}</td>
                           </tr>
                           {isExpanded && <tr><td colSpan={9} className="p-0">{renderExpanded(invoice)}</td></tr>}

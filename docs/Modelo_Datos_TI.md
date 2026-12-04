@@ -47,7 +47,7 @@ erDiagram
 ### Catálogos y seguridad
 
 - `app_users`: personas que interactúan con el aplicativo.
-- `app_roles`: Radicador, Aprobador, Contabilidad, Rechazos DIAN manuales, Tesorería, Legalizaciones y Administrador.
+- `app_roles`: Radicador, Aprobador, Contabilidad, Aprobación de pago, Preparación de pago, Rechazos DIAN manuales, Tesorería, Legalizaciones y Administrador.
 - `user_roles`: relación muchos a muchos entre usuarios y roles.
 - `areas`: TIC, Compras, Contabilidad, Gestión documental, Tesorería, etc.
 - `cost_centers`: opciones seleccionables por el Aprobador.
@@ -62,13 +62,14 @@ erDiagram
 
 ### Trazabilidad
 
-- `workflow_visits`: una fila por permanencia en Radicación, Aprobación, Contabilidad, Tesorería, Rechazos o Legalizaciones. Al salir de la bandeja se cierra con `ended_at` y `duration_seconds`.
+- `workflow_visits`: una fila por permanencia en Radicación, Aprobación, Contabilidad, Aprobación de pago, Preparación de pago, Tesorería, Rechazos o Legalizaciones. Al salir de la bandeja se cierra con `ended_at` y `duration_seconds`.
 - `workflow_events`: acciones ejecutadas y auditoría del movimiento. Incluye motivo y categoría cuando se devuelve o se envía a rechazo.
 - `audit_log`: cambios sensibles de seguridad, configuración y administración.
 
 ### Procesos especiales
 
 - `accounting_records`: documento de causación diligenciado por Contabilidad.
+- `payment_batches`: lote creado por Preparación de pago, con fecha de pago y los documentos que se enviaron a Tesorería.
 - `payments`: fecha, referencia y usuario que registra el pago. El comprobante se guarda como `document_files` con tipo `PAYMENT_PROOF`.
 - `legalizations`: documento de legalización para soportes pagados de contado que no generan CxP.
 - `rejection_cases`: gestión manual ante DIAN, certificado adjunto y archivo posterior.
@@ -83,12 +84,14 @@ erDiagram
 2. Un CUFE/CUDE no puede crear dos fichas de factura.
 3. La combinación proveedor + prefijo + folio debe controlar duplicados cuando todavía no exista CUFE.
 4. Cada cambio de bandeja debe cerrar la permanencia abierta y crear una nueva. No se deben sobrescribir los tiempos históricos.
-5. El documento de causación es un campo de Contabilidad; enviar a Tesorería no significa crear automáticamente la causación.
-6. Tesorería permanece responsable hasta que registre el comprobante de pago y cierre el expediente.
-7. La devolución exige categoría y comentario. El rechazo manual exige motivo y certificado antes de archivar.
-8. El PDF y el XML deben permanecer descargables según permisos; el PDF puede mostrarse en línea.
-9. Un archivo recibido debe identificarse por `message_id + attachment_id` para evitar reprocesamiento.
-10. Los secretos de Microsoft Graph, DIAN y almacenamiento no deben estar en el repositorio; deben vivir en el administrador de secretos o variables protegidas del entorno.
+5. Contabilidad debe registrar una causación antes de enviar facturas y cuentas de cobro a Aprobación de pago.
+6. Aprobación de pago puede aprobar el pago o dejar el documento en espera en su bandeja. Solo los aprobados pasan a Preparación de pago.
+7. Preparación de pago registra un lote y su fecha, y selecciona los documentos que mueve a Tesorería.
+8. Tesorería permanece responsable hasta que registre el comprobante de pago y cierre el expediente.
+9. La devolución exige categoría y comentario. El rechazo manual exige motivo y certificado antes de archivar.
+10. El PDF y el XML deben permanecer descargables según permisos; el PDF puede mostrarse en línea.
+11. Un archivo recibido debe identificarse por `message_id + attachment_id` para evitar reprocesamiento.
+12. Los secretos de Microsoft Graph, DIAN y almacenamiento no deben estar en el repositorio; deben vivir en el administrador de secretos o variables protegidas del entorno.
 
 ## 6. Flujo de tiempos
 

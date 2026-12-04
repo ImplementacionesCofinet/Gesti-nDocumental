@@ -1,0 +1,4 @@
+ALTER TABLE "invoice_records" ADD COLUMN "payment_batch_id" text;--> statement-breakpoint
+ALTER TABLE "invoice_records" ADD CONSTRAINT "invoice_records_payment_batch_id_payment_batches_id_fk" FOREIGN KEY ("payment_batch_id") REFERENCES "public"."payment_batches"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "payment_batch_items" ADD CONSTRAINT "fk_payment_batch_items_invoice_batch" FOREIGN KEY ("invoice_id","batch_id") REFERENCES "public"."invoice_records"("id","payment_batch_id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+CREATE UNIQUE INDEX "uq_invoice_records_id_payment_batch" ON "invoice_records" USING btree ("id","payment_batch_id");
