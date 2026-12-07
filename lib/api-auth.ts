@@ -5,6 +5,7 @@ export type AppRole =
   | "Radicador"
   | "Aprobador"
   | "Contabilidad"
+  | "Consulta global"
   | "Aprobación de pago"
   | "Preparación de pago"
   | "Rechazos DIAN manuales"

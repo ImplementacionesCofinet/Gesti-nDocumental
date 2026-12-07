@@ -47,7 +47,7 @@ erDiagram
 ### Catálogos y seguridad
 
 - `app_users`: personas que interactúan con el aplicativo.
-- `app_roles`: Radicador, Aprobador, Contabilidad, Aprobación de pago, Preparación de pago, Rechazos DIAN manuales, Tesorería, Legalizaciones y Administrador.
+- `app_roles`: Radicador, Aprobador, Contabilidad, Consulta global, Aprobación de pago, Preparación de pago, Rechazos DIAN manuales, Tesorería, Legalizaciones y Administrador. Consulta global puede leer todas las bandejas y aprobar pagos, sin permisos para otros movimientos.
 - `user_roles`: relación muchos a muchos entre usuarios y roles.
 - `areas`: TIC, Compras, Contabilidad, Gestión documental, Tesorería, etc.
 - `cost_centers`: opciones seleccionables por el Aprobador.

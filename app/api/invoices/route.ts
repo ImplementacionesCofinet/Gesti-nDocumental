@@ -3,6 +3,7 @@ import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { deleteDocument, isDocumentStorageConfigured, uploadDocument } from "@/lib/document-storage";
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
+import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 
 type InvoiceFileRow = typeof invoiceFiles.$inferSelect;
@@ -13,6 +14,7 @@ const acceptedDocumentTypes = [
   "Documento equivalente",
   "Cuenta de cobro",
 ];
+const globalArchiveRoles = ["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"] as const;
 
 function parseHistory(value: string): string[] {
   try {
@@ -32,7 +34,7 @@ export async function GET() {
     const visibleFrom = process.env.INVOICE_MAILBOX_START_DATE?.trim() || "2026-12-01";
     const receivedSince = `${visibleFrom}T00:00:00Z`;
     const [rows, fileRows] = await Promise.all([
-      (user.role === "Administrador"
+      (user.role === "Administrador" || user.role === "Consulta global"
         ? db.select().from(invoiceRecords).where(and(
             gte(invoiceRecords.receivedAt, receivedSince),
             notLike(invoiceRecords.sourceKey, "pdf:%"),
@@ -41,14 +43,28 @@ export async function GET() {
         : user.role === "Aprobador"
           ? db.select().from(invoiceRecords).where(and(
               gte(invoiceRecords.receivedAt, receivedSince),
-              eq(invoiceRecords.currentRole, user.role),
               notLike(invoiceRecords.sourceKey, "pdf:%"),
               inArray(invoiceRecords.documentType, acceptedDocumentTypes),
-              sql`lower(${invoiceRecords.assignedTo}) = ${user.email.toLowerCase()}`,
+              or(
+                and(
+                  eq(invoiceRecords.currentRole, user.role),
+                  sql`lower(${invoiceRecords.assignedTo}) = ${user.email.toLowerCase()}`,
+                ),
+                and(
+                  eq(invoiceRecords.stage, "Archivada"),
+                  sql`${invoiceRecords.workflowState}->>'paymentProof' IS NOT NULL`,
+                  or(
+                    sql`${invoiceRecords.workflowState}->>'paymentApprovedByEmail' = ${user.email.toLowerCase()}`,
+                    sql`${invoiceRecords.workflowState}->'workflowVisits' @> ${JSON.stringify([{ role: "Aprobador", user: user.email.toLowerCase() }])}::jsonb`,
+                  ),
+                ),
+              ),
             ))
           : db.select().from(invoiceRecords).where(and(
               gte(invoiceRecords.receivedAt, receivedSince),
-              eq(invoiceRecords.currentRole, user.role),
+              globalArchiveRoles.includes(user.role as (typeof globalArchiveRoles)[number])
+                ? or(eq(invoiceRecords.currentRole, user.role), eq(invoiceRecords.stage, "Archivada"))
+                : eq(invoiceRecords.currentRole, user.role),
               notLike(invoiceRecords.sourceKey, "pdf:%"),
               inArray(invoiceRecords.documentType, acceptedDocumentTypes),
             )))
@@ -63,7 +79,18 @@ export async function GET() {
       filesByInvoice.set(file.invoiceId, files);
     }
 
-    const invoices = rows.map((row) => {
+    const visibleRows = user.role === "Aprobador"
+      ? rows.filter((row) => {
+          if (row.stage !== "Archivada") return true;
+          const paymentProofId = row.workflowState.paymentProof;
+          return getPaymentApproverEmail(row.workflowState) === user.email.toLowerCase() &&
+            typeof paymentProofId === "string" &&
+            filesByInvoice.get(row.id)?.some((file) =>
+              file.id === paymentProofId && file.fileKind === "payment_proof",
+            );
+        })
+      : rows;
+    const invoices = visibleRows.map((row) => {
       const files = filesByInvoice.get(row.id) ?? [];
       const sourceFiles = files.filter((file) => file.fileKind === "pdf" || file.fileKind === "xml");
       const supportFiles = files.filter((file) => file.fileKind === "support");
@@ -93,6 +120,7 @@ export async function GET() {
         recipientNit: row.recipientNit,
         stage: row.stage,
         currentRole: row.currentRole,
+        paymentApprovedByEmail: getPaymentApproverEmail(row.workflowState),
         assignedTo: row.assignedTo ?? undefined,
         internalNumber: row.internalNumber ?? undefined,
         paymentTerm: row.paymentTerm ?? undefined,

@@ -1,8 +1,11 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { downloadDocument } from "@/lib/document-storage";
+import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
+
+const globalArchiveRoles = new Set(["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"]);
 
 function safeHeaderFilename(filename: string) {
   return filename.replace(/[\r\n"\\]/g, "_");
@@ -23,11 +26,41 @@ export async function GET(
     if (!file) return Response.json({ error: "Archivo no encontrado." }, { status: 404 });
     const [invoice] = await db.select().from(invoiceRecords).where(eq(invoiceRecords.id, file.invoiceId)).limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
-    if (user.role !== "Administrador" && invoice.currentRole !== user.role) {
+    const canViewGlobalArchive = globalArchiveRoles.has(user.role) && invoice.stage === "Archivada";
+    const paymentProofId = invoice.workflowState.paymentProof;
+    const [paymentProof] = user.role === "Aprobador" && invoice.stage === "Archivada" && typeof paymentProofId === "string"
+      ? await db.select({ id: invoiceFiles.id })
+          .from(invoiceFiles)
+          .where(and(
+            eq(invoiceFiles.id, paymentProofId),
+            eq(invoiceFiles.invoiceId, invoice.id),
+            eq(invoiceFiles.fileKind, "payment_proof"),
+          ))
+          .limit(1)
+      : [];
+    const isOwnPaidInvoice = user.role === "Aprobador" &&
+      invoice.stage === "Archivada" &&
+      getPaymentApproverEmail(invoice.workflowState) === user.email.toLowerCase() &&
+      paymentProof?.id === paymentProofId;
+    if (
+      user.role !== "Administrador" &&
+      user.role !== "Consulta global" &&
+      invoice.currentRole !== user.role &&
+      !canViewGlobalArchive &&
+      !isOwnPaidInvoice
+    ) {
       return Response.json({ error: "Esta factura no está en tu bandeja." }, { status: 403 });
     }
-    if (user.role === "Aprobador" && invoice.assignedTo?.toLowerCase() !== user.email.toLowerCase()) {
+    if (
+      user.role === "Aprobador" &&
+      invoice.currentRole === "Aprobador" &&
+      invoice.assignedTo?.toLowerCase() !== user.email.toLowerCase() &&
+      !isOwnPaidInvoice
+    ) {
       return Response.json({ error: "Esta factura está asignada a otro aprobador." }, { status: 403 });
+    }
+    if (user.role === "Aprobador" && invoice.currentRole !== user.role && !isOwnPaidInvoice) {
+      return Response.json({ error: "Solo puedes descargar el comprobante de las facturas que aprobaste y fueron pagadas." }, { status: 403 });
     }
 
     const object = await downloadDocument(file.objectKey);

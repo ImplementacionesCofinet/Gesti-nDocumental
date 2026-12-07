@@ -56,6 +56,7 @@ type Role =
   | "Radicador"
   | "Aprobador"
   | "Contabilidad"
+  | "Consulta global"
   | "Aprobación de pago"
   | "Preparación de pago"
   | "Rechazos DIAN manuales"
@@ -106,6 +107,7 @@ type Invoice = {
   stage: Stage
   currentRole: Role
   assignedTo?: string
+  paymentApprovedByEmail?: string
   internalNumber?: string
   paymentTerm?: string
   documentType?: string
@@ -247,17 +249,23 @@ const roleConfig: Record<Role, { title: string; subtitle: string; icon: LucideIc
     icon: FileCheck2,
     nav: ["Por revisar", "Causadas", "Archivo"],
   },
+  "Consulta global": {
+    title: "Consulta global",
+    subtitle: "Consulta el estado, la bandeja responsable y los soportes de todos los documentos.",
+    icon: Search,
+    nav: ["Resumen", "Entrada automática", "Por aprobar", "Contabilidad", "Aprobación de pago", "Preparación de pago", "Legalizaciones", "Tesorería", "Rechazos manuales", "Archivo"],
+  },
   "Aprobación de pago": {
     title: "Aprobación de pago",
     subtitle: "Revisa las facturas y cuentas de cobro causadas, aprueba su pago o déjalas en espera.",
     icon: FileCheck2,
-    nav: ["Pendientes", "Todos"],
+    nav: ["Pendientes", "Archivadas"],
   },
   "Preparación de pago": {
     title: "Preparación de pago",
     subtitle: "Agrupa los documentos aprobados para pago en un lote con fecha y envíalos a Tesorería.",
     icon: WalletCards,
-    nav: ["Pendientes", "Todos"],
+    nav: ["Pendientes", "Archivadas"],
   },
   "Rechazos DIAN manuales": {
     title: "Rechazos DIAN manuales",
@@ -284,8 +292,9 @@ const tabsByRole: Record<Role, string[]> = {
   Radicador: ["Entrada automática", "Devueltas", "Todos", "Archivadas"],
   Aprobador: ["Pendientes", "Devueltas", "Todos", "Archivadas"],
   Contabilidad: ["Por revisar", "Causadas", "Todos", "Archivadas"],
-  "Aprobación de pago": ["Pendientes", "Todos"],
-  "Preparación de pago": ["Pendientes", "Todos"],
+  "Consulta global": ["Todos", "Entrada automática", "Por aprobar", "Contabilidad", "Aprobación de pago", "Preparación de pago", "Legalizaciones", "Tesorería", "Rechazos manuales", "Archivadas"],
+  "Aprobación de pago": ["Pendientes", "Todos", "Archivadas"],
+  "Preparación de pago": ["Pendientes", "Todos", "Archivadas"],
   "Rechazos DIAN manuales": ["Por rechazar", "Archivadas"],
   Tesorería: ["Por pagar", "Archivadas"],
   Legalizaciones: ["Por confirmar", "Archivadas"],
@@ -362,6 +371,7 @@ const roleStageLabels: Record<Role, string> = {
   Radicador: "Radicación",
   Aprobador: "Aprobación",
   Contabilidad: "Contabilidad",
+  "Consulta global": "Consulta global",
   "Aprobación de pago": "Aprobación de pago",
   "Preparación de pago": "Preparación de pago",
   "Rechazos DIAN manuales": "Rechazo manual DIAN",
@@ -431,31 +441,48 @@ function DueMark({ date, archived = false }: { date: string; archived?: boolean 
   return <span className="text-xs text-[#718089]">En plazo</span>
 }
 
-function getRoleInvoices(invoices: Invoice[], role: Role) {
-  if (role === "Administrador") return invoices
+const globalArchiveRoles = new Set<Role>(["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"])
+
+function getRoleInvoices(invoices: Invoice[], role: Role, email: string) {
+  if (role === "Administrador" || role === "Consulta global") return invoices
+  if (role === "Aprobador") {
+    return invoices.filter((invoice) =>
+      (invoice.currentRole === role && invoice.assignedTo?.toLowerCase() === email) ||
+      (invoice.stage === "Archivada" &&
+        Boolean(invoice.paymentProof) &&
+        invoice.paymentApprovedByEmail?.toLowerCase() === email),
+    )
+  }
+  if (globalArchiveRoles.has(role)) {
+    return invoices.filter((invoice) => invoice.currentRole === role || invoice.stage === "Archivada")
+  }
   return invoices.filter((invoice) => invoice.currentRole === role)
+}
+
+function hasGlobalInvoiceVisibility(role: Role) {
+  return role === "Administrador" || role === "Consulta global"
 }
 
 function matchesTab(invoice: Invoice, role: Role, tab: string) {
   if (tab === "Todos") return true
   if (tab === "Archivadas") return invoice.stage === "Archivada"
-  if (tab === "Entrada automática") return invoice.currentRole === "Radicador" && (role === "Administrador" ? invoice.stage !== "Archivada" : invoice.stage === "Nueva")
+  if (tab === "Entrada automática") return invoice.currentRole === "Radicador" && (hasGlobalInvoiceVisibility(role) ? invoice.stage !== "Archivada" : invoice.stage === "Nueva")
   if (tab === "Devueltas") return invoice.stage === "Devuelta"
-  if (role === "Administrador" && tab === "Por aprobar") return invoice.currentRole === "Aprobador" && invoice.stage !== "Archivada"
-  if (role === "Administrador" && tab === "Rechazos manuales") return invoice.currentRole === "Rechazos DIAN manuales" && invoice.stage !== "Archivada"
-  if (role === "Administrador" && tab === "Contabilidad") return invoice.currentRole === "Contabilidad" && invoice.stage !== "Archivada"
-  if (role === "Administrador" && tab === "Aprobación de pago") return invoice.currentRole === "Aprobación de pago" && invoice.stage !== "Archivada"
-  if (role === "Administrador" && tab === "Preparación de pago") return invoice.currentRole === "Preparación de pago" && invoice.stage !== "Archivada"
-  if (role === "Administrador" && tab === "Tesorería") return invoice.currentRole === "Tesorería" && invoice.stage !== "Archivada"
-  if (role === "Administrador" && tab === "Legalizaciones") return invoice.currentRole === "Legalizaciones" && invoice.stage !== "Archivada"
-  if (role === "Administrador" && tab === "Archivo") return invoice.stage === "Archivada"
+  if (hasGlobalInvoiceVisibility(role) && tab === "Por aprobar") return invoice.currentRole === "Aprobador" && invoice.stage !== "Archivada"
+  if (hasGlobalInvoiceVisibility(role) && tab === "Rechazos manuales") return invoice.currentRole === "Rechazos DIAN manuales" && invoice.stage !== "Archivada"
+  if (hasGlobalInvoiceVisibility(role) && tab === "Contabilidad") return invoice.currentRole === "Contabilidad" && invoice.stage !== "Archivada"
+  if (hasGlobalInvoiceVisibility(role) && tab === "Aprobación de pago") return invoice.currentRole === "Aprobación de pago" && invoice.stage !== "Archivada"
+  if (hasGlobalInvoiceVisibility(role) && tab === "Preparación de pago") return invoice.currentRole === "Preparación de pago" && invoice.stage !== "Archivada"
+  if (hasGlobalInvoiceVisibility(role) && tab === "Tesorería") return invoice.currentRole === "Tesorería" && invoice.stage !== "Archivada"
+  if (hasGlobalInvoiceVisibility(role) && tab === "Legalizaciones") return invoice.currentRole === "Legalizaciones" && invoice.stage !== "Archivada"
+  if (hasGlobalInvoiceVisibility(role) && tab === "Archivo") return invoice.stage === "Archivada"
   if (tab === "Pendientes") return invoice.stage !== "Archivada"
   if (tab === "Por revisar") return invoice.currentRole === "Contabilidad" && invoice.stage !== "Archivada"
   if (tab === "Causadas") return invoice.currentRole === "Contabilidad" && Boolean(invoice.causationDocument)
   if (tab === "Por pagar") return invoice.currentRole === "Tesorería" && invoice.stage === "En pago"
   if (tab === "Por rechazar") return invoice.currentRole === "Rechazos DIAN manuales" && invoice.stage === "Por rechazar"
   if (tab === "Por confirmar") return invoice.currentRole === "Legalizaciones" && invoice.stage !== "Archivada"
-  return role === "Administrador"
+  return role === "Administrador" || role === "Consulta global"
 }
 
 function navigationTab(label: string, role: Role) {
@@ -475,6 +502,21 @@ function navigationTab(label: string, role: Role) {
       Archivo: "Archivadas",
     }
     return adminTabs[label] ?? "Todos"
+  }
+  if (role === "Consulta global") {
+    const globalTabs: Record<string, string> = {
+      Resumen: "Todos",
+      "Entrada automática": "Entrada automática",
+      "Por aprobar": "Por aprobar",
+      Contabilidad: "Contabilidad",
+      "Aprobación de pago": "Aprobación de pago",
+      "Preparación de pago": "Preparación de pago",
+      Legalizaciones: "Legalizaciones",
+      Tesorería: "Tesorería",
+      "Rechazos manuales": "Rechazos manuales",
+      Archivo: "Archivadas",
+    }
+    return globalTabs[label] ?? "Todos"
   }
   if (label === "Mis tareas") return "Pendientes"
   if (label === "Archivo") return "Archivadas"
@@ -549,10 +591,10 @@ export default function Home() {
   const pageTitle = isTrackingView ? "Indicadores de gestión" : isConsultationView ? "Consulta de documentos" : config.title
   const activeApproverProfile = activeUserProfile
   const selected = invoices.find((invoice) => invoice.id === expandedId)
-  const roleInvoices = useMemo(() => {
-    const base = getRoleInvoices(invoices, role)
-    return role === "Aprobador" ? base.filter((invoice) => invoice.assignedTo?.toLowerCase() === activeUserEmail) : base
-  }, [activeUserEmail, invoices, role])
+  const roleInvoices = useMemo(
+    () => getRoleInvoices(invoices, role, activeUserEmail),
+    [activeUserEmail, invoices, role],
+  )
   const tabs = tabsByRole[role]
 
   const visibleInvoices = useMemo(() => {
@@ -1590,6 +1632,7 @@ export default function Home() {
       Radicador: "Radicación",
       Aprobador: "Aprobación",
       Contabilidad: "Contabilidad",
+      "Consulta global": "Consulta global",
       "Aprobación de pago": "Aprobación de pago",
       "Preparación de pago": "Preparación de pago",
       "Rechazos DIAN manuales": "Rechazo manual DIAN",
@@ -1985,7 +2028,22 @@ export default function Home() {
               <div className="mb-3 flex items-center gap-2"><FileDown className="size-4 text-[#147c70]" /><p className="text-sm font-semibold text-[#36525a]">5 · Documentos y soportes</p></div>
               {renderDocuments(invoice)}
               {renderPdfPreview(invoice)}
+              {invoice.paymentProof && invoice.paymentProofUrl && (
+                ((globalArchiveRoles.has(role) || role === "Aprobador") && invoice.stage === "Archivada" &&
+                  (role !== "Aprobador" || invoice.paymentApprovedByEmail?.toLowerCase() === activeUserEmail)) ||
+                role === "Administrador" ||
+                role === "Consulta global"
+              ) && (
+                <a
+                  href={`${invoice.paymentProofUrl}?download=1`}
+                  className="mt-3 inline-flex items-center gap-2 rounded-lg border border-[#cfc7eb] bg-[#faf8ff] px-3 py-2 text-xs font-semibold text-[#51458a] hover:bg-[#f3f0ff]"
+                >
+                  <Download className="size-3.5" />
+                  Descargar comprobante de pago
+                </a>
+              )}
               {invoice.supportFiles && invoice.supportFiles.length > 0 && <p className="mt-3 rounded-lg bg-[#eef8f5] px-3 py-2 text-xs font-medium text-[#147c70]">{invoice.supportFiles.length} soporte{invoice.supportFiles.length === 1 ? "" : "s"} adicional{invoice.supportFiles.length === 1 ? "" : "es"} guardado{invoice.supportFiles.length === 1 ? "" : "s"} en el expediente y disponible{invoice.supportFiles.length === 1 ? "" : "s"} para el siguiente rol.</p>}
+              {(role === "Administrador" || (isCurrentRole && invoice.stage !== "Archivada")) && (
               <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[#e8efef] pt-3">
                 <label htmlFor={"support-" + invoice.id} className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-[#c6d9d8] px-3 py-2 text-xs font-semibold text-[#147c70] hover:bg-[#f2f9f7]">
                   <Upload className="size-3.5" />
@@ -2007,6 +2065,7 @@ export default function Home() {
                   </>
                 )}
               </div>
+              )}
             </div>
 
             {(invoice.internalReturnReason || invoice.accountingReturnReason || invoice.treasuryReturnReason || invoice.rejectionReason) && <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#84959a]">Motivos registrados</p>}
@@ -2131,11 +2190,13 @@ export default function Home() {
               </div>
             )}
 
-            {isCurrentRole && role === "Aprobación de pago" && invoice.stage !== "Archivada" && (
+            {(role === "Aprobación de pago" || role === "Consulta global") &&
+              invoice.currentRole === "Aprobación de pago" &&
+              invoice.stage !== "Archivada" && (
               <div className="space-y-3 rounded-xl border border-[#dce7e7] bg-white p-4">
                 <div>
                   <p className="text-sm font-semibold text-[#36525a]">Aprobación de pago</p>
-                  <p className="mt-1 text-xs leading-5 text-[#84959a]">El documento ya está causado. Aprueba su pago para enviarlo a Preparación de pago, o déjalo en espera dentro de esta bandeja.</p>
+                  <p className="mt-1 text-xs leading-5 text-[#84959a]">{role === "Consulta global" ? "Puedes aprobar este pago para enviarlo a Preparación de pago." : "El documento ya está causado. Aprueba su pago para enviarlo a Preparación de pago, o déjalo en espera dentro de esta bandeja."}</p>
                 </div>
                 <div className="rounded-lg border border-[#e1ebeb] bg-[#f7fbfb] px-3 py-2.5">
                   <p className="text-xs text-[#84959a]">Documento de causación</p>
@@ -2144,7 +2205,7 @@ export default function Home() {
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <Button onClick={approvePayment} className="h-10 rounded-xl bg-[#147c70] text-sm text-white hover:bg-[#10685f]"><Check className="size-4" />Aprobar pago y enviar</Button>
-                  <Button onClick={deferPayment} variant="outline" className="h-10 rounded-xl border-[#d7e4e4] text-sm text-[#557079] shadow-none hover:bg-[#f7fbfb]"><Clock3 className="size-4" />Dejar en espera</Button>
+                  {role === "Aprobación de pago" && <Button onClick={deferPayment} variant="outline" className="h-10 rounded-xl border-[#d7e4e4] text-sm text-[#557079] shadow-none hover:bg-[#f7fbfb]"><Clock3 className="size-4" />Dejar en espera</Button>}
                 </div>
               </div>
             )}
@@ -2209,10 +2270,12 @@ export default function Home() {
 
             <div className="rounded-xl border border-[#dce7e7] bg-white p-4">
               <div className="flex items-center gap-2"><MessageSquare className="size-4 text-[#147c70]" /><p className="text-sm font-semibold text-[#36525a]">7 · Comentarios e historial</p></div>
-              <div className="mt-3 flex gap-2">
-                <Input value={commentDraft} onChange={(event) => setCommentDraft(event.target.value)} placeholder="Agregar un comentario opcional" className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm shadow-none focus-visible:ring-[#6ed1c2]/40" aria-label="Comentario" />
-                <Button onClick={addComment} className="h-10 rounded-xl bg-[#147c70] px-3 text-white hover:bg-[#10685f]" aria-label="Agregar comentario"><Send className="size-4" /></Button>
-              </div>
+              {role !== "Consulta global" && (role === "Administrador" || (isCurrentRole && invoice.stage !== "Archivada")) && (
+                <div className="mt-3 flex gap-2">
+                  <Input value={commentDraft} onChange={(event) => setCommentDraft(event.target.value)} placeholder="Agregar un comentario opcional" className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm shadow-none focus-visible:ring-[#6ed1c2]/40" aria-label="Comentario" />
+                  <Button onClick={addComment} className="h-10 rounded-xl bg-[#147c70] px-3 text-white hover:bg-[#10685f]" aria-label="Agregar comentario"><Send className="size-4" /></Button>
+                </div>
+              )}
               {invoice.comments.length > 0 ? (
                 <div className="mt-4 space-y-3">
                   {invoice.comments.map((comment) => (

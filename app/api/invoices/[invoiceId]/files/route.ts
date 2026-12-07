@@ -30,6 +30,9 @@ export async function POST(
 ) {
   const user = await requireApiUser(undefined, request);
   if (user instanceof Response) return user;
+  if (user.role === "Consulta global") {
+    return Response.json({ error: "El rol de Consulta global es de solo lectura." }, { status: 403 });
+  }
 
   try {
     const { invoiceId } = await params;
@@ -50,6 +53,9 @@ export async function POST(
     const db = getDb();
     const [invoice] = await db.select().from(invoiceRecords).where(eq(invoiceRecords.id, invoiceId)).limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
+    if (invoice.stage === "Archivada" && user.role !== "Administrador") {
+      return Response.json({ error: "No se pueden cargar documentos a una factura archivada." }, { status: 403 });
+    }
     if (user.role !== "Administrador" && invoice.currentRole !== user.role) {
       return Response.json({ error: "Esta factura no está en tu bandeja." }, { status: 403 });
     }
