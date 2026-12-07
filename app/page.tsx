@@ -107,6 +107,8 @@ type Invoice = {
   stage: Stage
   currentRole: Role
   assignedTo?: string
+  approverArea?: string
+  approverAssignmentMode?: "group" | "individual"
   paymentApprovedByEmail?: string
   internalNumber?: string
   paymentTerm?: string
@@ -443,11 +445,17 @@ function DueMark({ date, archived = false }: { date: string; archived?: boolean 
 
 const globalArchiveRoles = new Set<Role>(["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"])
 
-function getRoleInvoices(invoices: Invoice[], role: Role, email: string) {
+function getRoleInvoices(invoices: Invoice[], role: Role, email: string, area: string) {
   if (role === "Administrador" || role === "Consulta global") return invoices
   if (role === "Aprobador") {
     return invoices.filter((invoice) =>
-      (invoice.currentRole === role && invoice.assignedTo?.toLowerCase() === email) ||
+      (invoice.currentRole === role &&
+        (invoice.assignedTo?.toLowerCase() === email ||
+          Boolean(
+            area &&
+            invoice.approverAssignmentMode !== "individual" &&
+            invoice.approverArea?.trim().toLowerCase() === area.trim().toLowerCase(),
+          ))) ||
       (invoice.stage === "Archivada" &&
         Boolean(invoice.paymentProof) &&
         invoice.paymentApprovedByEmail?.toLowerCase() === email),
@@ -537,6 +545,7 @@ export default function Home() {
   const [search, setSearch] = useState("")
   const [sortAscending, setSortAscending] = useState(true)
   const [assignment, setAssignment] = useState("")
+  const [selectedApprover, setSelectedApprover] = useState("")
   const [selectedPaymentInvoiceIds, setSelectedPaymentInvoiceIds] = useState<string[]>([])
   const [paymentBatchDate, setPaymentBatchDate] = useState(todayInColombia)
   const [creatingPaymentBatch, setCreatingPaymentBatch] = useState(false)
@@ -592,9 +601,18 @@ export default function Home() {
   const activeApproverProfile = activeUserProfile
   const selected = invoices.find((invoice) => invoice.id === expandedId)
   const roleInvoices = useMemo(
-    () => getRoleInvoices(invoices, role, activeUserEmail),
-    [activeUserEmail, invoices, role],
+    () => getRoleInvoices(invoices, role, activeUserEmail, activeUserProfile.area),
+    [activeUserEmail, activeUserProfile.area, invoices, role],
   )
+  const approvalAreas = useMemo(
+    () => [...new Set(approvers.map((approver) => approver.area.trim()).filter(Boolean))]
+      .sort((left, right) => left.localeCompare(right)),
+    [approvers],
+  )
+  const selectedAreaApprovers = approvers.filter((approver) =>
+    approver.area.trim().toLowerCase() === assignment.trim().toLowerCase(),
+  )
+  const approverSelectValue = selectedApprover || "__all_approvers__"
   const tabs = tabsByRole[role]
 
   const visibleInvoices = useMemo(() => {
@@ -841,7 +859,6 @@ export default function Home() {
         const users = payload.users ?? []
         setApprovers(users)
         setActiveUserProfile(payload.profile ?? { area: "", costCenter: "" })
-        setAssignment((current) => current || users[0]?.email || "")
       })
       .catch(() => showToast("No fue posible cargar la configuración de usuarios."))
   }, [session?.user?.email, showToast])
@@ -1028,6 +1045,10 @@ export default function Home() {
 
   function loadInvoice(invoice: Invoice) {
     setExpandedId(invoice.id)
+    if (role === "Radicador" && invoice.currentRole === "Radicador") {
+      setAssignment("")
+      setSelectedApprover("")
+    }
     setCausationDraft(invoice.causationDocument ?? "")
     setRelatedDocumentDraft(invoice.relatedDocumentReference ?? "")
     setDocumentReasonDraft(invoice.documentReason ?? "")
@@ -1088,9 +1109,12 @@ export default function Home() {
       showToast("No se puede radicar: el NIT destinatario no coincide.")
       return
     }
+    const assignedTo = selectedApprover.trim().toLowerCase()
     updateSelected(
-      { currentRole: "Aprobador", stage: "En revisión", assignedTo: assignment },
-      "Factura validada y asignada a " + assignment + ".",
+      { currentRole: "Aprobador", stage: "En revisión", area: assignment, assignedTo },
+      assignedTo
+        ? `Factura validada y asignada a ${selectedApprover} del área ${assignment}.`
+        : "Factura validada y asignada al grupo del área " + assignment + ".",
     )
   }
 
@@ -2097,27 +2121,38 @@ export default function Home() {
             {isCurrentRole && role === "Radicador" && invoice.stage !== "Archivada" && (
               <div className="rounded-xl border border-[#dce7e7] bg-white p-4">
                 <p className="text-sm font-semibold text-[#36525a]">6 · Asignar al Aprobador</p>
-                <p className="mt-1 text-xs leading-5 text-[#84959a]">La asignación solo está disponible cuando el NIT del destinatario es válido.</p>
-                {approvers.length === 0 && <p role="status" className="mt-2 text-xs font-medium text-[#a34b18]">No hay usuarios activos con rol Aprobador. El administrador debe asignar ese rol en Usuarios y roles.</p>}
-                <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end">
-                  <div className="min-w-0 flex-1">
-                    <label htmlFor={"assignment-" + invoice.id} className="mb-1.5 block text-xs font-semibold text-[#557079]">Aprobador responsable <span className="text-[#b54d4d]">*</span></label>
-                    <Select value={assignment} onValueChange={setAssignment}>
-                      <SelectTrigger id={"assignment-" + invoice.id} disabled={approvers.length === 0} className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm text-[#36525a] shadow-none"><SelectValue placeholder="Selecciona un aprobador" /></SelectTrigger>
+                <p className="mt-1 text-xs leading-5 text-[#84959a]">Selecciona el área y, si conoces quién debe aprobar, selecciónalo. Si lo dejas sin seleccionar, todos los aprobadores del área recibirán la factura; la primera decisión la retirará de las demás bandejas.</p>
+                {approvalAreas.length === 0 && <p role="status" className="mt-2 text-xs font-medium text-[#a34b18]">No hay áreas con usuarios activos que tengan rol Aprobador. El administrador debe configurar el área y el rol en Usuarios y roles.</p>}
+                <div className="mt-3 grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
+                  <div className="min-w-0">
+                    <label htmlFor={"assignment-" + invoice.id} className="mb-1.5 block text-xs font-semibold text-[#557079]">Área responsable <span className="text-[#b54d4d]">*</span></label>
+                    <Select value={assignment} onValueChange={(area) => { setAssignment(area); setSelectedApprover("") }}>
+                      <SelectTrigger id={"assignment-" + invoice.id} disabled={approvalAreas.length === 0} className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm text-[#36525a] shadow-none"><SelectValue placeholder="Selecciona un área" /></SelectTrigger>
                       <SelectContent>
-                        {approvers.map((approver) => (
-                          <SelectItem key={approver.email} value={approver.email}>
-                            {approver.email}{approver.area ? ` · ${approver.area}` : ""}{approver.costCenter ? ` · ${approver.costCenter}` : ""}
-                          </SelectItem>
-                        ))}
+                        {approvalAreas.map((area) => <SelectItem key={area} value={area}>{area}</SelectItem>)}
                       </SelectContent>
                     </Select>
                   </div>
-                  <Button onClick={assignInvoice} disabled={!recipientOk || !assignment} className="h-10 rounded-xl bg-[#147c70] px-4 text-white hover:bg-[#10685f] disabled:cursor-not-allowed disabled:opacity-50">
+                  <div className="min-w-0">
+                    <label htmlFor={"approver-" + invoice.id} className="mb-1.5 block text-xs font-semibold text-[#557079]">Aprobador específico <span className="font-normal text-[#84959a]">(opcional)</span></label>
+                    <Select
+                      value={approverSelectValue}
+                      onValueChange={(value) => setSelectedApprover(value === "__all_approvers__" ? "" : value)}
+                      disabled={!assignment || selectedAreaApprovers.length === 0}
+                    >
+                      <SelectTrigger id={"approver-" + invoice.id} className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm text-[#36525a] shadow-none"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__all_approvers__">Enviar a todos los del área ({selectedAreaApprovers.length})</SelectItem>
+                        {selectedAreaApprovers.map((approver) => <SelectItem key={approver.email} value={approver.email}>{approver.email}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <Button onClick={assignInvoice} disabled={!recipientOk || !assignment || selectedAreaApprovers.length === 0 || Boolean(selectedApprover && !selectedAreaApprovers.some((approver) => approver.email.toLowerCase() === selectedApprover.toLowerCase()))} className="h-10 rounded-xl bg-[#147c70] px-4 text-white hover:bg-[#10685f] disabled:cursor-not-allowed disabled:opacity-50">
                     <Send className="size-4" />
                     Radicar y asignar
                   </Button>
                 </div>
+                {assignment && <p className="mt-2 text-xs text-[#84959a]">{selectedApprover ? `Recibirá la notificación ${selectedApprover}.` : `Recibirán la notificación todos los aprobadores del área: ${selectedAreaApprovers.map((approver) => approver.email).join(", ")}.`}</p>}
               </div>
             )}
 
@@ -2586,7 +2621,7 @@ export default function Home() {
                             <td className="w-16 px-4 py-4 text-center">{role === "Preparación de pago" ? <div className="flex items-center justify-center gap-2"><input type="checkbox" checked={selectedPaymentInvoiceIds.includes(invoice.id)} disabled={!isReadyForPaymentBatch(invoice)} onClick={(event) => event.stopPropagation()} onChange={() => togglePaymentInvoice(invoice.id)} aria-label={`Seleccionar documento ${invoice.number}`} className="size-4 accent-[#147c70] disabled:cursor-not-allowed disabled:opacity-40" /><span className="text-xs text-[#84959a]">{index + 1}</span></div> : <span className="inline-flex size-7 items-center justify-center rounded-full bg-[#eef4f4] text-xs font-semibold text-[#557079]">{index + 1}</span>}</td>
                             <td className="px-6 py-4"><div className="flex items-center gap-3"><span className={"flex size-9 items-center justify-center rounded-lg " + (isExpanded ? "bg-[#d7f0eb] text-[#147c70]" : "bg-[#eef4f4] text-[#6b8288]")}><FileText className="size-4" /></span><div><p className="text-sm font-semibold text-[#21414b]">{invoice.number}</p><p className="mt-0.5 text-xs text-[#84959a]">{invoice.documentType || "Factura electrónica"} · Recibida {invoice.received}</p></div></div></td>
                             <td className="max-w-[250px] px-4 py-4"><p className="truncate text-sm font-medium text-[#36525a]">{invoice.supplier}</p><p className="mt-0.5 text-xs text-[#84959a]">NIT {invoice.nit}</p></td>
-                            <td className="px-4 py-4"><span className="text-sm text-[#36525a]">{invoice.currentRole}</span>{invoice.assignedTo && <p className="mt-0.5 text-xs text-[#84959a]">{invoice.assignedTo}</p>}</td>
+                            <td className="px-4 py-4"><span className="text-sm text-[#36525a]">{invoice.currentRole}</span>{invoice.approverArea && invoice.currentRole === "Aprobador" ? <p className="mt-0.5 text-xs text-[#84959a]">Área: {invoice.approverArea}</p> : invoice.assignedTo && <p className="mt-0.5 text-xs text-[#84959a]">{invoice.assignedTo}</p>}</td>
                             <td className="px-4 py-4"><p className={"text-sm font-semibold " + (invoice.stage === "Archivada" ? "text-[#657b80]" : "text-[#147c70]")}>{invoice.stage === "Archivada" ? "Cerrada" : formatElapsedSince(invoice.stageEnteredAt)}</p><p className="mt-0.5 text-xs text-[#84959a]">{invoice.stage === "Archivada" ? "En Archivo" : `Desde ${formatDate(invoice.stageEnteredAt)}`}</p></td>
                             <td className="px-4 py-4"><p className="whitespace-nowrap text-sm font-semibold text-[#36525a]">{formatDate(invoice.dueDate)}</p><DueMark date={invoice.dueDate} archived={invoice.stage === "Archivada"} /></td>
                             <td className="px-4 py-4 text-sm font-semibold text-[#2e4e57]">{money.format(invoice.amount).replace(" ", " ")}</td>

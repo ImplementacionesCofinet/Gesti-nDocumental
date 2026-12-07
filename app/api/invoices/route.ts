@@ -4,6 +4,7 @@ import { requireApiUser } from "@/lib/api-auth";
 import { deleteDocument, isDocumentStorageConfigured, uploadDocument } from "@/lib/document-storage";
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
+import { areaForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 
 type InvoiceFileRow = typeof invoiceFiles.$inferSelect;
@@ -33,6 +34,7 @@ export async function GET() {
     const db = getDb();
     const visibleFrom = process.env.INVOICE_MAILBOX_START_DATE?.trim() || "2026-12-01";
     const receivedSince = `${visibleFrom}T00:00:00Z`;
+    const approverArea = user.role === "Aprobador" ? await areaForEmail(user.email) : "";
     const [rows, fileRows] = await Promise.all([
       (user.role === "Administrador" || user.role === "Consulta global"
         ? db.select().from(invoiceRecords).where(and(
@@ -48,7 +50,17 @@ export async function GET() {
               or(
                 and(
                   eq(invoiceRecords.currentRole, user.role),
-                  sql`lower(${invoiceRecords.assignedTo}) = ${user.email.toLowerCase()}`,
+                  or(
+                    sql`lower(${invoiceRecords.assignedTo}) = ${user.email.toLowerCase()}`,
+                    ...(approverArea
+                      ? [
+                          and(
+                            sql`lower(${invoiceRecords.workflowState}->>'approverArea') = ${approverArea.toLowerCase()}`,
+                            sql`${invoiceRecords.workflowState}->>'approverAssignmentMode' IS DISTINCT FROM 'individual'`,
+                          ),
+                        ]
+                      : []),
+                  ),
                 ),
                 and(
                   eq(invoiceRecords.stage, "Archivada"),
@@ -81,6 +93,7 @@ export async function GET() {
 
     const visibleRows = user.role === "Aprobador"
       ? rows.filter((row) => {
+          if (row.currentRole === "Aprobador" && isAssignedToApproverGroup(row.workflowState, approverArea)) return true;
           if (row.stage !== "Archivada") return true;
           const paymentProofId = row.workflowState.paymentProof;
           return getPaymentApproverEmail(row.workflowState) === user.email.toLowerCase() &&

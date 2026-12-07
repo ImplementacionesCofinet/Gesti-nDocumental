@@ -23,8 +23,10 @@ function toggleRole(current: string[], role: string) {
 export function AdminUserManagement() {
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [roleDrafts, setRoleDrafts] = useState<Record<string, string[]>>({});
+  const [areaDrafts, setAreaDrafts] = useState<Record<string, string>>({});
   const [newEmail, setNewEmail] = useState("");
   const [newRoles, setNewRoles] = useState<string[]>([]);
+  const [newArea, setNewArea] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState("");
   const [feedback, setFeedback] = useState("");
@@ -38,6 +40,7 @@ export function AdminUserManagement() {
       const loaded = payload.users ?? [];
       setUsers(loaded);
       setRoleDrafts(Object.fromEntries(loaded.map((user) => [user.email, user.roles])));
+      setAreaDrafts(Object.fromEntries(loaded.map((user) => [user.email, user.area])));
       setFeedback("");
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : "No fue posible consultar los usuarios.");
@@ -59,12 +62,13 @@ export function AdminUserManagement() {
       const response = await fetch("/api/users", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: newEmail, roles: newRoles }),
+        body: JSON.stringify({ email: newEmail, roles: newRoles, area: newArea }),
       });
       const payload = (await response.json()) as { error?: string };
       if (!response.ok) throw new Error(payload.error || "No fue posible crear el usuario.");
       setNewEmail("");
       setNewRoles([]);
+      setNewArea("");
       setFeedback("Usuario agregado.");
       await loadUsers();
     } catch (error) {
@@ -74,18 +78,23 @@ export function AdminUserManagement() {
     }
   }
 
-  async function updateUser(user: ManagedUser, changes: { roles?: string[]; active?: boolean }) {
+  async function updateUser(user: ManagedUser, changes: { roles?: string[]; active?: boolean; area?: string }) {
     if (saving || user.email === "automatizaciones.cofinet@cofinet.com.au") return;
     setSaving(user.email);
     try {
       const response = await fetch("/api/users", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: user.email, roles: roleDrafts[user.email] ?? user.roles, ...changes }),
+        body: JSON.stringify({
+          email: user.email,
+          roles: roleDrafts[user.email] ?? user.roles,
+          area: areaDrafts[user.email] ?? user.area,
+          ...changes,
+        }),
       });
       const payload = (await response.json()) as { error?: string };
       if (!response.ok) throw new Error(payload.error || "No fue posible actualizar el usuario.");
-      setFeedback(changes.active === undefined ? "Roles actualizados." : changes.active ? "Usuario activado." : "Usuario inactivado.");
+      setFeedback(changes.active === undefined ? "Usuario actualizado." : changes.active ? "Usuario activado." : "Usuario inactivado.");
       await loadUsers();
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : "No fue posible actualizar el usuario.");
@@ -129,9 +138,11 @@ export function AdminUserManagement() {
 
         <section className="mb-7 border-b border-[#dce7e7] pb-7" aria-labelledby="add-user-heading">
           <h2 id="add-user-heading" className="mb-4 text-base font-semibold text-[#21414b]">Agregar usuario</h2>
+          <p className="mb-4 text-sm leading-5 text-[#71858a]">Asigna el área a cada Aprobador. Los documentos enviados a un área aparecerán a todos sus aprobadores activos.</p>
           <form onSubmit={addUser} className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-[minmax(240px,1fr)_auto]">
+            <div className="grid gap-3 sm:grid-cols-[minmax(240px,1fr)_minmax(200px,0.7fr)_auto]">
               <Input type="email" required value={newEmail} onChange={(event) => setNewEmail(event.target.value)} placeholder="nombre@cofinet.com.au" aria-label="Correo del usuario" className="h-10 rounded-lg border-[#cbdada] bg-white" />
+              <Input value={newArea} onChange={(event) => setNewArea(event.target.value)} placeholder="Área (ej. Comercio exterior)" aria-label="Área del usuario" className="h-10 rounded-lg border-[#cbdada] bg-white" />
               <Button type="submit" disabled={saving === "new" || newRoles.length === 0} className="h-10 rounded-lg bg-[#147c70] text-white hover:bg-[#10685f] disabled:opacity-50">
                 {saving === "new" ? <LoaderCircle className="size-4 animate-spin" /> : <UserPlus className="size-4" />} Agregar usuario
               </Button>
@@ -152,17 +163,28 @@ export function AdminUserManagement() {
                 const protectedUser = user.email === "automatizaciones.cofinet@cofinet.com.au";
                 const draft = roleDrafts[user.email] ?? user.roles;
                 return (
-                  <article key={user.email} className={(user.active ? "" : "opacity-65") + " grid gap-4 py-5 lg:grid-cols-[minmax(190px,0.8fr)_minmax(420px,1.8fr)_auto] lg:items-center"}>
+                  <article key={user.email} className={(user.active ? "" : "opacity-65") + " grid gap-4 py-5 lg:grid-cols-[minmax(190px,0.8fr)_minmax(320px,1.3fr)_minmax(220px,0.8fr)_auto] lg:items-center"}>
                     <div className="min-w-0">
                       <p className="break-all text-sm font-semibold text-[#21414b]">{user.email}</p>
                       <p className="mt-1 text-xs text-[#71858a]">{protectedUser ? "Administrador principal protegido" : user.active ? "Activo" : "Inactivo"}</p>
                     </div>
                     <div>{protectedUser ? <span className="text-sm font-medium text-[#147c70]">Administrador</span> : roleOptions(draft, (next) => setRoleDrafts((current) => ({ ...current, [user.email]: next })))}</div>
+                    <div>
+                      <label htmlFor={`area-${user.email}`} className="mb-1.5 block text-xs font-semibold text-[#557079]">Área del usuario</label>
+                      <Input
+                        id={`area-${user.email}`}
+                        value={areaDrafts[user.email] ?? user.area}
+                        onChange={(event) => setAreaDrafts((current) => ({ ...current, [user.email]: event.target.value }))}
+                        disabled={protectedUser}
+                        placeholder="Ej. Comercio exterior"
+                        className="h-9 rounded-lg border-[#cbdada] bg-white text-sm"
+                      />
+                    </div>
                     <div className="flex flex-wrap gap-2 lg:justify-end">
                       {!protectedUser && (
                         <>
-                          <Button type="button" variant="outline" disabled={Boolean(saving)} onClick={() => void updateUser(user, { roles: draft })} className="h-9 rounded-lg border-[#cbdada] text-xs text-[#36525a]">
-                            {saving === user.email ? <LoaderCircle className="size-4 animate-spin" /> : <Check className="size-4" />} Guardar roles
+                          <Button type="button" variant="outline" disabled={Boolean(saving)} onClick={() => void updateUser(user, { roles: draft, area: areaDrafts[user.email] ?? user.area })} className="h-9 rounded-lg border-[#cbdada] text-xs text-[#36525a]">
+                            {saving === user.email ? <LoaderCircle className="size-4 animate-spin" /> : <Check className="size-4" />} Guardar cambios
                           </Button>
                           <Button type="button" variant="outline" disabled={Boolean(saving)} onClick={() => void updateUser(user, { active: !user.active })} className="h-9 rounded-lg border-[#cbdada] text-xs text-[#36525a]">
                             {user.active ? "Inactivar" : "Activar"}

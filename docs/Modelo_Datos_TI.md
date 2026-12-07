@@ -48,6 +48,7 @@ erDiagram
 
 - `app_users`: personas que interactúan con el aplicativo.
 - `app_roles`: Radicador, Aprobador, Contabilidad, Consulta global, Aprobación de pago, Preparación de pago, Rechazos DIAN manuales, Tesorería, Legalizaciones y Administrador. Consulta global puede leer todas las bandejas y aprobar pagos, sin permisos para otros movimientos.
+- El área del perfil de usuario determina el grupo de Aprobadores: el Radicador puede asignar a un Aprobador individual del área o enviar a todos sus Aprobadores activos. Si se envía al grupo, la primera decisión retira la factura para todos.
 - `user_roles`: relación muchos a muchos entre usuarios y roles.
 - `areas`: TIC, Compras, Contabilidad, Gestión documental, Tesorería, etc.
 - `cost_centers`: opciones seleccionables por el Aprobador.

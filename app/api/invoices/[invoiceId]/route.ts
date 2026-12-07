@@ -1,7 +1,7 @@
 import { and, eq, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
-import { rolesForEmail } from "@/lib/app-users";
+import { approverEmailsForArea, areaForEmail, isAssignedToApproverGroup, rolesForEmail } from "@/lib/app-users";
 import type { AppRole } from "@/lib/api-auth";
 import { invoiceFiles, invoiceRecords, paymentBatchItems, workflowNotifications } from "@/db/schema";
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
@@ -17,7 +17,7 @@ const workflowFieldsByRole: Record<AppRole, Set<string>> = {
     "returnReasonCategory", "comments", "lastMovement",
   ]),
   Radicador: new Set([
-    "stage", "currentRole", "assignedTo", "internalReturnReason", "returnReasonCategory", "comments",
+    "stage", "currentRole", "assignedTo", "area", "internalReturnReason", "returnReasonCategory", "comments",
     "lastMovement",
   ]),
   Aprobador: new Set([
@@ -156,7 +156,12 @@ export async function PATCH(
     if (user.role !== "Administrador" && invoice.currentRole !== user.role && !isGlobalPaymentApproval) {
       return Response.json({ error: "Esta factura no está en tu bandeja." }, { status: 403 });
     }
-    if (user.role === "Aprobador" && invoice.assignedTo?.toLowerCase() !== user.email.toLowerCase()) {
+    const approverArea = user.role === "Aprobador" ? await areaForEmail(user.email) : "";
+    if (
+      user.role === "Aprobador" &&
+      invoice.assignedTo?.toLowerCase() !== user.email.toLowerCase() &&
+      !isAssignedToApproverGroup(invoice.workflowState, approverArea)
+    ) {
       return Response.json({ error: "Esta factura está asignada a otro aprobador." }, { status: 403 });
     }
 
@@ -311,6 +316,16 @@ export async function PATCH(
       stateUpdates.causationDocument = causationDocument;
     }
     const requestedAssignee = typeof updates.assignedTo === "string" ? updates.assignedTo.trim().toLowerCase() : "";
+    const requestedApproverArea = typeof updates.area === "string" ? updates.area.trim() : "";
+    const existingApproverArea = typeof invoice.workflowState.approverArea === "string"
+      ? invoice.workflowState.approverArea
+      : "";
+    const existingApproverMode = invoice.workflowState.approverAssignmentMode === "individual"
+      ? "individual"
+      : existingApproverArea ? "group" : "";
+    let targetApproverArea = "";
+    let targetApproverMode: "group" | "individual" | "" = "";
+    let targetAreaApprovers: string[] = [];
     const priorVisits = Array.isArray(invoice.workflowState.workflowVisits)
       ? invoice.workflowState.workflowVisits.filter((visit): visit is Record<string, unknown> => Boolean(visit) && typeof visit === "object")
       : [];
@@ -320,21 +335,57 @@ export async function PATCH(
     if (targetRole !== invoice.currentRole) {
       assignedTo = null;
       if (targetRole === "Aprobador") {
-        const approverEmail = requestedAssignee || previousApproverEmail;
-        if (!(await rolesForEmail(approverEmail)).includes("Aprobador")) {
-          return Response.json({ error: "Selecciona un aprobador corporativo configurado." }, { status: 400 });
+        const useAreaRouting = user.role === "Radicador" ||
+          Boolean(requestedApproverArea) ||
+          Boolean(existingApproverArea);
+        if (useAreaRouting) {
+          targetApproverArea = requestedApproverArea || existingApproverArea;
+          targetAreaApprovers = await approverEmailsForArea(targetApproverArea);
+          if (targetAreaApprovers.length === 0) {
+            return Response.json({ error: "El área seleccionada no tiene aprobadores activos asignados." }, { status: 400 });
+          }
+          const returningToIndividualApprover = user.role !== "Radicador" &&
+            !requestedApproverArea &&
+            existingApproverMode === "individual";
+          const individualEmail = requestedAssignee || (returningToIndividualApprover ? previousApproverEmail : "");
+          if (individualEmail) {
+            if (!targetAreaApprovers.includes(individualEmail)) {
+              return Response.json({ error: "El aprobador seleccionado no pertenece al área asignada." }, { status: 400 });
+            }
+            assignedTo = individualEmail;
+            targetApproverMode = "individual";
+          } else {
+            targetApproverMode = "group";
+          }
+        } else {
+          const approverEmail = requestedAssignee || previousApproverEmail;
+          if (!(await rolesForEmail(approverEmail)).includes("Aprobador")) {
+            return Response.json({ error: "Selecciona un aprobador corporativo configurado." }, { status: 400 });
+          }
+          assignedTo = approverEmail;
+          targetApproverMode = "individual";
         }
-        assignedTo = approverEmail;
       }
     }
-    if (user.role === "Administrador" && targetRole === "Aprobador" && requestedAssignee) {
-      if (!(await rolesForEmail(requestedAssignee)).includes("Aprobador")) {
+    if (targetRole === "Aprobador" && requestedAssignee) {
+      if (targetApproverArea) {
+        if (!targetAreaApprovers.includes(requestedAssignee)) {
+          return Response.json({ error: "El aprobador seleccionado no pertenece al área asignada." }, { status: 400 });
+        }
+      } else if (!(await rolesForEmail(requestedAssignee)).includes("Aprobador")) {
         return Response.json({ error: "La asignación debe corresponder a un aprobador configurado." }, { status: 400 });
       }
       assignedTo = requestedAssignee;
+      targetApproverMode = "individual";
     }
     if (updates.assignedTo !== undefined && targetRole !== "Aprobador" && targetRole === invoice.currentRole) {
       return Response.json({ error: "La asignación solo puede cambiar al asignar un Aprobador." }, { status: 400 });
+    }
+    if (user.role === "Radicador" && targetRole === "Aprobador" && !requestedApproverArea) {
+      return Response.json({ error: "Selecciona el área responsable para asignar la factura a sus aprobadores." }, { status: 400 });
+    }
+    if (user.role === "Radicador" && updates.area !== undefined && targetRole !== "Aprobador") {
+      return Response.json({ error: "Solo puedes definir el área al asignar la factura a Aprobación." }, { status: 400 });
     }
     const targetRecipientNit = documentUpdates.recipientNit ?? invoice.recipientNit;
     if (invoice.currentRole === "Radicador" && targetRole === "Aprobador" && targetRecipientNit.replace(/\D/g, "").slice(0, 9) !== "901373083") {
@@ -343,6 +394,12 @@ export async function PATCH(
 
     const previousState = invoice.workflowState;
     const workflowState = { ...previousState, ...stateUpdates };
+    if (targetApproverArea) {
+      workflowState.approverArea = targetApproverArea;
+      workflowState.approverAssignmentMode = targetApproverMode || "group";
+    } else if (targetApproverMode) {
+      workflowState.approverAssignmentMode = targetApproverMode;
+    }
     if (user.role === "Aprobador" && invoice.currentRole === "Aprobador" && targetRole === "Contabilidad") {
       workflowState.paymentApprovedByEmail = user.email.toLowerCase();
     }
@@ -379,7 +436,11 @@ export async function PATCH(
       if (targetStage !== "Archivada") {
         visits.push({
           role: targetRole,
-          user: targetRole === "Aprobador" ? assignedTo ?? "Sin asignar" : "Sin asignar",
+          user: targetRole === "Aprobador"
+            ? targetApproverMode === "group" && targetApproverArea
+              ? `Área: ${targetApproverArea}`
+              : assignedTo ?? "Sin asignar"
+            : "Sin asignar",
           startedAt: now,
         });
       }
@@ -491,7 +552,7 @@ export async function PATCH(
         stage: targetStage,
         currentRole: targetRole,
         assignedTo,
-        area: typeof updates.area === "string" ? updates.area : invoice.area,
+        area: targetApproverArea || (typeof updates.area === "string" ? updates.area : invoice.area),
         costCenter: typeof updates.costCenter === "string" ? updates.costCenter : invoice.costCenter,
         relatedDocumentReference: typeof updates.relatedDocumentReference === "string" ? updates.relatedDocumentReference : invoice.relatedDocumentReference,
         documentReason: typeof updates.documentReason === "string" ? updates.documentReason : invoice.documentReason,
@@ -520,36 +581,58 @@ export async function PATCH(
 
     const assignmentChanged =
       targetRole === "Aprobador" &&
-      Boolean(assignedTo) &&
-      (invoice.currentRole !== "Aprobador" || invoice.assignedTo?.toLowerCase() !== assignedTo?.toLowerCase());
+      (invoice.currentRole !== "Aprobador" ||
+        invoice.assignedTo?.toLowerCase() !== assignedTo?.toLowerCase() ||
+      (targetApproverArea && targetApproverArea.toLowerCase() !== existingApproverArea.toLowerCase()) ||
+      (targetApproverMode && targetApproverMode !== existingApproverMode));
     const warnings: string[] = [];
     if (assignmentChanged) {
+      const recipients = targetApproverMode === "individual" && assignedTo
+        ? [assignedTo]
+        : targetApproverArea
+        ? targetAreaApprovers
+        : assignedTo ? [assignedTo] : [];
       try {
-        await db.insert(workflowNotifications).values({
-          recipientEmail: assignedTo!,
+        await db.insert(workflowNotifications).values(recipients.map((recipientEmail) => ({
+          recipientEmail,
           invoiceId: invoice.id,
           title: "Factura asignada para aprobación",
-          message: `La factura ${invoice.number} fue asignada a tu bandeja por ${user.name}.`,
+          message: targetApproverArea
+            ? `La factura ${invoice.number} fue asignada al área ${targetApproverArea} por ${user.name}.`
+            : `La factura ${invoice.number} fue asignada a tu bandeja por ${user.name}.`,
           createdAt: now,
-        });
+        })));
       } catch (notificationError) {
         console.error("No fue posible guardar la notificación interna:", notificationError);
-        warnings.push("La factura se asignó, pero falta aplicar la migración de notificaciones en la base de datos.");
+        warnings.push("La factura se asignó, pero no se pudieron guardar todas las notificaciones internas.");
       }
-      try {
-        await sendMicrosoftGraphMail({
-          to: assignedTo!,
+      const emailResults = await Promise.allSettled(recipients.map((recipientEmail) =>
+        sendMicrosoftGraphMail({
+          to: recipientEmail,
           subject: `Factura ${invoice.number} asignada para aprobación`,
           htmlBody: `
             <p>Hola,</p>
-            <p>La factura <strong>${escapeHtml(invoice.number)}</strong> fue asignada a tu bandeja para aprobación.</p>
+            <p>La factura <strong>${escapeHtml(invoice.number)}</strong> fue asignada ${targetApproverArea ? `al área <strong>${escapeHtml(targetApproverArea)}</strong>` : "a tu bandeja"} para aprobación.</p>
             <p>Asignó: ${escapeHtml(user.name)} (${escapeHtml(user.role)}).</p>
             <p>Ingresa al sistema de Gestión Documental para revisarla.</p>
           `,
+        }),
+      ));
+      if (emailResults.some((result) => result.status === "rejected")) {
+        emailResults.forEach((result) => {
+          if (result.status === "rejected") console.error("No fue posible enviar la notificación por correo:", result.reason);
         });
-      } catch (emailError) {
-        console.error("No fue posible enviar la notificación por correo:", emailError);
-        warnings.push("La factura se asignó, pero no se pudo enviar el correo de notificación.");
+        warnings.push("La factura se asignó, pero no se pudo enviar el correo a todos los aprobadores.");
+      }
+    }
+    if (invoice.currentRole === "Aprobador" && targetRole !== "Aprobador") {
+      try {
+        await db.update(workflowNotifications)
+          .set({ read: true })
+          .where(eq(workflowNotifications.invoiceId, invoice.id));
+      } catch (notificationError) {
+        console.error("No fue posible cerrar las notificaciones del grupo aprobador:", notificationError);
+        warnings.push("La factura salió de la bandeja del área, pero alguna notificación puede continuar como no leída.");
       }
     }
 

@@ -3,6 +3,7 @@ import { getDb } from "@/db";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { deleteDocument, uploadDocument } from "@/lib/document-storage";
+import { areaForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 
 const maxFileSize = 4 * 1024 * 1024;
 
@@ -59,7 +60,12 @@ export async function POST(
     if (user.role !== "Administrador" && invoice.currentRole !== user.role) {
       return Response.json({ error: "Esta factura no está en tu bandeja." }, { status: 403 });
     }
-    if (user.role === "Aprobador" && invoice.assignedTo?.toLowerCase() !== user.email.toLowerCase()) {
+    const approverArea = user.role === "Aprobador" ? await areaForEmail(user.email) : "";
+    if (
+      user.role === "Aprobador" &&
+      invoice.assignedTo?.toLowerCase() !== user.email.toLowerCase() &&
+      !isAssignedToApproverGroup(invoice.workflowState, approverArea)
+    ) {
       return Response.json({ error: "Esta factura está asignada a otro aprobador." }, { status: 403 });
     }
     if (kind === "support") {

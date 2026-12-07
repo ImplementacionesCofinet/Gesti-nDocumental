@@ -3,6 +3,7 @@ import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { downloadDocument } from "@/lib/document-storage";
 import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
+import { areaForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 
 const globalArchiveRoles = new Set(["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"]);
@@ -27,6 +28,9 @@ export async function GET(
     const [invoice] = await db.select().from(invoiceRecords).where(eq(invoiceRecords.id, file.invoiceId)).limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
     const canViewGlobalArchive = globalArchiveRoles.has(user.role) && invoice.stage === "Archivada";
+    const approverArea = user.role === "Aprobador" ? await areaForEmail(user.email) : "";
+    const isCurrentAreaApprover = user.role === "Aprobador" &&
+      isAssignedToApproverGroup(invoice.workflowState, approverArea);
     const paymentProofId = invoice.workflowState.paymentProof;
     const [paymentProof] = user.role === "Aprobador" && invoice.stage === "Archivada" && typeof paymentProofId === "string"
       ? await db.select({ id: invoiceFiles.id })
@@ -41,12 +45,15 @@ export async function GET(
     const isOwnPaidInvoice = user.role === "Aprobador" &&
       invoice.stage === "Archivada" &&
       getPaymentApproverEmail(invoice.workflowState) === user.email.toLowerCase() &&
+      file.id === paymentProofId &&
+      file.fileKind === "payment_proof" &&
       paymentProof?.id === paymentProofId;
     if (
       user.role !== "Administrador" &&
       user.role !== "Consulta global" &&
       invoice.currentRole !== user.role &&
       !canViewGlobalArchive &&
+      !isCurrentAreaApprover &&
       !isOwnPaidInvoice
     ) {
       return Response.json({ error: "Esta factura no está en tu bandeja." }, { status: 403 });
@@ -55,6 +62,7 @@ export async function GET(
       user.role === "Aprobador" &&
       invoice.currentRole === "Aprobador" &&
       invoice.assignedTo?.toLowerCase() !== user.email.toLowerCase() &&
+      !isCurrentAreaApprover &&
       !isOwnPaidInvoice
     ) {
       return Response.json({ error: "Esta factura está asignada a otro aprobador." }, { status: 403 });

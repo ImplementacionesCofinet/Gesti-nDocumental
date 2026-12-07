@@ -1,28 +1,13 @@
 import NextAuth from "next-auth";
 import MicrosoftEntraID from "next-auth/providers/microsoft-entra-id";
-import { environmentRoleAssignments, rolesForEmail } from "@/lib/app-users";
+import { environmentRoleAssignments, environmentUserProfiles, rolesForEmail } from "@/lib/app-users";
 
 export function roleAssignments(): Record<string, string[]> {
   return environmentRoleAssignments();
 }
 
 export function userProfiles(): Record<string, { area: string; costCenter: string }> {
-  try {
-    const value = JSON.parse(process.env.APP_USER_PROFILES ?? "{}");
-    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-    const profiles: Record<string, { area: string; costCenter: string }> = {};
-    for (const [email, profile] of Object.entries(value as Record<string, unknown>)) {
-      if (!email.includes("@") || !profile || typeof profile !== "object" || Array.isArray(profile)) continue;
-      const fields = profile as Record<string, unknown>;
-      profiles[email.trim().toLowerCase()] = {
-        area: typeof fields.area === "string" ? fields.area.trim().slice(0, 120) : "",
-        costCenter: typeof fields.costCenter === "string" ? fields.costCenter.trim().slice(0, 120) : "",
-      };
-    }
-    return profiles;
-  } catch {
-    return {};
-  }
+  return environmentUserProfiles();
 }
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
