@@ -58,6 +58,10 @@ type ParsedInvoice = {
   cufe: string | null;
 };
 
+type IngestionResult =
+  | { status: "processed"; invoiceId: string }
+  | { status: "rejected"; reason: string };
+
 function configuration() {
   return {
     mailbox: process.env.INVOICE_MAILBOX_ADDRESS?.trim() || "",
@@ -75,10 +79,6 @@ function isCronRequest(request: Request) {
 
 function normalizeNit(value: string) {
   return value.replace(/\D/g, "").slice(0, 9);
-}
-
-function matchesRecipientNit(value: string) {
-  return normalizeNit(value) === expectedRecipientNit;
 }
 
 function decodeXmlEntities(value: string) {
@@ -283,7 +283,7 @@ async function ingestZip(
   attachment: GraphAttachment,
   message: GraphMessage,
   mailbox: string,
-) {
+): Promise<IngestionResult> {
   const entries = unzipSync(bytes);
   const files = Object.entries(entries)
     .filter(([name, content]) => !name.endsWith("/") && content.byteLength > 0)
@@ -295,10 +295,6 @@ async function ingestZip(
   if (!xmlFile || !pdfFile) throw new Error("El ZIP de una factura electrónica debe contener al menos un PDF y un XML.");
 
   const parsed = parseInvoice(strFromU8(xmlFile.content));
-  if (!matchesRecipientNit(parsed.recipientNit)) {
-    await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo.zip", "rejected", `NIT receptor no coincide con ${expectedRecipientNit}.`, null);
-    return { status: "rejected", reason: "NIT receptor no coincide" };
-  }
 
   const db = getDb();
   const sourceKey = sourceKeyFor(parsed);
@@ -317,7 +313,7 @@ async function ingestZip(
       "Documento recibido automáticamente desde el correo",
       `Buzón de origen: ${mailbox}`,
       `Archivo recibido: ${attachment.name || "archivo.zip"}`,
-      `NIT destinatario validado: ${expectedRecipientNit}`,
+      `NIT destinatario leído desde el XML: ${parsed.recipientNit || "No informado"}`,
       parsed.dueDate ? "Fecha de vencimiento leída del XML" : "El XML no registra fecha de vencimiento",
     ];
     await db.insert(invoiceRecords).values({
@@ -385,7 +381,7 @@ async function ingestSupport(
   message: GraphMessage,
   mailbox: string,
   metadata: SupportMetadata,
-) {
+): Promise<IngestionResult> {
   const pdfFile = files.find((file) => file.kind === "pdf");
   if (!pdfFile || files.length !== 1) throw new Error("La cuenta de cobro debe recibirse como un único PDF.");
   if (metadata.recipientNit !== expectedRecipientNit) {
@@ -568,8 +564,14 @@ export async function POST(request: Request) {
         const isPdf = attachmentName.endsWith(".pdf");
         if (!isZip && !isPdf) continue;
         const previous = await getExistingMessage(message.id, attachment.id);
-        if (previous?.status === "processed" || previous?.status === "rejected") {
+        if (previous?.status === "processed") {
           skipped += 1;
+          continue;
+        }
+        const retryRecipientMismatch = previous?.status === "rejected" &&
+          previous.errorMessage?.startsWith("NIT receptor no coincide con ");
+        if (previous?.status === "rejected" && !retryRecipientMismatch) {
+          rejected += 1;
           continue;
         }
         if (isPdf && !supportMetadata) {
@@ -593,7 +595,7 @@ export async function POST(request: Request) {
           );
           if (!fullAttachment.contentBytes) throw new Error("Microsoft Graph no entregó el contenido del archivo adjunto.");
           const bytes = decodeBase64(fullAttachment.contentBytes);
-          let result: Awaited<ReturnType<typeof ingestZip>>;
+          let result: IngestionResult;
           if (isZip) {
             result = await ingestZip(bytes, attachment, message, mailbox);
           } else if (supportMetadata) {
