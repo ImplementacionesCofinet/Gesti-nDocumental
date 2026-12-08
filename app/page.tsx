@@ -581,6 +581,8 @@ export default function Home() {
   const [switchingRole, setSwitchingRole] = useState(false)
   const [dianLoading, setDianLoading] = useState(false)
   const [dianResult, setDianResult] = useState<DianConciliationResult | null>(null)
+  const [dianBulkLoading, setDianBulkLoading] = useState(false)
+  const [dianBulkSummary, setDianBulkSummary] = useState("")
   const [invoiceEditor, setInvoiceEditor] = useState<{
     mode: "create" | "edit"
     invoice?: Invoice
@@ -905,6 +907,129 @@ export default function Home() {
     }
   }
 
+  async function handleDianBulkPdfUpload(files: FileList | null) {
+    if (!files?.length || !dianResult || dianBulkLoading) return
+    const selectedFiles = Array.from(files)
+    setDianBulkLoading(true)
+    setDianBulkSummary("")
+
+    try {
+      const normalizeKey = (value: string) => value
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^a-zA-Z0-9]/g, "")
+        .toUpperCase()
+      const normalizeSupplierNit = (value: string) => value.replace(/\D/g, "").slice(0, 9)
+      const matches = selectedFiles.map((file) => {
+        const stem = file.name.replace(/\.pdf$/i, "")
+        const cufeMatches = dianResult.missing.filter((row) => row.cufe && normalizeKey(row.cufe) === normalizeKey(stem))
+        if (cufeMatches.length) return { file, rows: cufeMatches }
+
+        const parts = stem.split(/[_-]+/).filter(Boolean)
+        if (parts.length < 3) return { file, rows: [] as DianRowSummary[] }
+        const supplierNit = normalizeSupplierNit(parts[0])
+        const folio = normalizeKey(parts.at(-1) || "")
+        const prefix = normalizeKey(parts.slice(1, -1).join(""))
+        const normalizedPrefix = prefix === "SINPREFIJO" ? "" : prefix
+        const rows = dianResult.missing.filter((row) =>
+          normalizeSupplierNit(row.supplierNit) === supplierNit &&
+          normalizeKey(row.folio) === folio &&
+          normalizeKey(row.prefix) === normalizedPrefix,
+        )
+        return { file, rows }
+      })
+
+      const byRow = new Map<number, typeof matches>()
+      for (const match of matches) {
+        if (match.rows.length !== 1) continue
+        const rowNumber = match.rows[0].rowNumber
+        byRow.set(rowNumber, [...(byRow.get(rowNumber) ?? []), match])
+      }
+
+      const assignments: Array<{ file: File; row: DianRowSummary }> = []
+      const issues: string[] = []
+      for (const match of matches) {
+        if (!match.file.name.toLowerCase().endsWith(".pdf")) {
+          issues.push(`${match.file.name}: no es PDF`)
+        } else if (match.rows.length !== 1) {
+          issues.push(`${match.file.name}: ${match.rows.length ? "coincide con más de un faltante" : "no coincide con ningún faltante"}`)
+        } else if ((byRow.get(match.rows[0].rowNumber)?.length ?? 0) > 1) {
+          issues.push(`${match.file.name}: hay más de un PDF para el mismo faltante`)
+        } else {
+          assignments.push({ file: match.file, row: match.rows[0] })
+        }
+      }
+
+      let registered = 0
+      const registeredRows = new Set<number>()
+      for (const { file, row } of assignments) {
+        const isoDate = row.issueDate.match(/^(\d{4})-(\d{2})-(\d{2})/)
+        const localDate = row.issueDate.match(/^(\d{2})[-/](\d{2})[-/](\d{4})/)
+        const issueDate = isoDate
+          ? `${isoDate[1]}-${isoDate[2]}-${isoDate[3]}`
+          : localDate
+            ? `${localDate[3]}-${localDate[2]}-${localDate[1]}`
+            : ""
+        if (!issueDate) {
+          issues.push(`${file.name}: la fecha de emisión del Excel no tiene un formato reconocido`)
+          continue
+        }
+
+        const documentType = row.documentType.toLowerCase().includes("nota crédito")
+          ? "Nota crédito"
+          : row.documentType.toLowerCase().includes("nota débito")
+            ? "Nota débito"
+            : row.documentType.toLowerCase().includes("equivalente")
+              ? "Documento equivalente"
+              : "Factura electrónica"
+        const form = new FormData()
+        form.set("number", row.prefix ? `${row.prefix}-${row.folio}` : row.folio)
+        form.set("prefix", row.prefix)
+        form.set("folio", row.folio)
+        form.set("supplier", row.supplierName)
+        form.set("supplierNit", row.supplierNit)
+        form.set("amount", String(Math.round(row.total)))
+        form.set("recipientName", row.recipientName)
+        form.set("recipientNit", row.recipientNit)
+        form.set("documentType", documentType)
+        form.set("description", "Documento identificado en la conciliación con el listado DIAN.")
+        form.set("cufe", row.cufe)
+        form.set("issueDate", issueDate)
+        form.set("file", file)
+
+        try {
+          const response = await fetch("/api/invoices", { method: "POST", body: form, cache: "no-store" })
+          const payload = await response.json() as { error?: string }
+          if (!response.ok) throw new Error(payload.error || "No fue posible registrar el PDF.")
+          registered += 1
+          registeredRows.add(row.rowNumber)
+        } catch (error) {
+          issues.push(`${file.name}: ${error instanceof Error ? error.message : "falló el registro"}`)
+        }
+      }
+
+      if (registeredRows.size) {
+        setDianResult((current) => current ? {
+          ...current,
+          missing: current.missing.filter((row) => !registeredRows.has(row.rowNumber)),
+          missingDocuments: Math.max(0, current.missingDocuments - registeredRows.size),
+          alreadyRadicated: current.alreadyRadicated + registeredRows.size,
+        } : current)
+        await hydratePersistedInvoices()
+      }
+      setDianBulkSummary(
+        `Se registraron ${registered} de ${selectedFiles.length} PDF.` +
+        (issues.length ? ` Revisa: ${issues.slice(0, 5).join(" · ")}${issues.length > 5 ? ` · y ${issues.length - 5} más` : ""}` : ""),
+      )
+    } catch (error) {
+      setDianBulkSummary(error instanceof Error ? `La carga se interrumpió: ${error.message}` : "La carga se interrumpió por un error inesperado.")
+    } finally {
+      setDianBulkLoading(false)
+      const input = document.getElementById("dian-bulk-pdf-upload") as HTMLInputElement | null
+      if (input) input.value = ""
+    }
+  }
+
   async function saveInvoiceDraft(draft: InvoiceDraft, file?: File) {
     if (invoiceEditor?.mode === "create") {
       if (!file) throw new Error("Adjunta el PDF de la factura.")
@@ -952,7 +1077,7 @@ export default function Home() {
     return (
       <div className="mt-3">
         <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#a34b18]">Faltantes identificados</p>
-        <p className="mt-1 text-xs leading-5 text-[#84959a]">El Excel de la DIAN no incluye el PDF. Si el documento no llegó por el buzón, puedes registrarlo manualmente con el PDF recibido.</p>
+        <p className="mt-1 text-xs leading-5 text-[#84959a]">El Excel de la DIAN no incluye el PDF. Puedes cargar los faltantes en lote o registrar cada documento manualmente.</p>
         <div className="mt-2 space-y-2">
           {dianResult.missing.slice(0, 6).map((row) => {
             const documentType = row.documentType.toLowerCase().includes("nota crédito")
@@ -1002,7 +1127,7 @@ export default function Home() {
             )
           })}
         </div>
-        {dianResult.missing.length > 6 && <p className="mt-2 text-xs text-[#84959a]">Se muestran 6 faltantes. Descarga el informe para verlos todos o procesa los demás en otra revisión.</p>}
+        {dianResult.missing.length > 6 && <p className="mt-2 text-xs text-[#84959a]">Este detalle muestra 6 faltantes; la carga en lote de arriba permite procesar los {dianResult.missing.length} identificados.</p>}
       </div>
     )
   }
@@ -2505,7 +2630,7 @@ export default function Home() {
                     ["1", "Comparar", "Cruce principal por CUFE/CUDE."],
                     ["2", "Validar", `NIT receptor ${expectedRecipientNit}.`],
                     ["3", "Identificar", "Revisar los faltantes por CUFE."],
-                    ["4", "Incorporar", "Sincronizar el ZIP o registrar el PDF manualmente."],
+                    ["4", "Incorporar", "Sincronizar el buzón o cargar los PDF pendientes en lote."],
                   ].map(([number, title, detail]) => (
                     <div key={number} className="min-w-0 rounded-xl bg-[#faf8ff] px-3 py-2.5">
                       <div className="flex items-center gap-2"><span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-[#62529b] text-[11px] font-bold text-white">{number}</span><p className="text-xs font-semibold text-[#36525a]">{title}</p></div>
@@ -2531,11 +2656,42 @@ export default function Home() {
                         {dianResult.radicatedNow ? (
                           <p className="mt-1 text-xs font-semibold text-[#147c70]">Se radicaron automáticamente {dianResult.radicatedNow} documento{dianResult.radicatedNow === 1 ? "" : "s"} encontrado{dianResult.radicatedNow === 1 ? "" : "s"} en el buzón.</p>
                         ) : dianResult.missingDocuments > 0 ? (
-                          <p className="mt-1 text-xs font-semibold text-[#a34b18]">Revisa el PDF de cada faltante y usa “Registrar con PDF” para ingresarlo manualmente, o sincroniza el buzón.</p>
+                          <p className="mt-1 text-xs font-semibold text-[#a34b18]">Puedes cargar varios PDF pendientes a la vez con nombres basados en NIT, prefijo y folio.</p>
                         ) : null}
                       </div>
                       <p className="shrink-0 text-xs text-[#84959a]">{dianResult.fileName}</p>
                     </div>
+                    {dianResult.missing.length > 0 && (role === "Radicador" || role === "Contabilidad") && (
+                      <div className="mt-3 rounded-xl border border-[#d8d6ea] bg-[#faf8ff] px-3 py-3">
+                        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-[#36525a]">Cargar PDF de faltantes en lote</p>
+                            <p className="mt-1 text-xs leading-5 text-[#84959a]">
+                              Selecciona los PDF de los {dianResult.missing.length} faltantes. Nómbralos como NIT_PREFIJO_FOLIO.pdf (ej. 890900285_FE_12345.pdf); si no tienen prefijo, usa NIT_SIN_PREFIJO_FOLIO.pdf. También puedes usar el CUFE como nombre del archivo. Se registran solo las coincidencias únicas.
+                            </p>
+                          </div>
+                          <div className="shrink-0">
+                            <input
+                              id="dian-bulk-pdf-upload"
+                              type="file"
+                              accept=".pdf,application/pdf"
+                              multiple
+                              className="sr-only"
+                              disabled={dianBulkLoading}
+                              onChange={(event) => void handleDianBulkPdfUpload(event.target.files)}
+                            />
+                            <label
+                              htmlFor="dian-bulk-pdf-upload"
+                              className={"inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl border border-[#d8d6ea] bg-white px-3.5 text-sm font-medium text-[#62529b] transition hover:bg-[#f3f0ff] " + (dianBulkLoading ? "pointer-events-none opacity-60" : "")}
+                            >
+                              <Upload className="size-4" />
+                              {dianBulkLoading ? "Registrando PDF…" : "Seleccionar PDF"}
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    {dianBulkSummary && <p role="status" className="mt-3 text-xs leading-5 text-[#62529b]">{dianBulkSummary}</p>}
                     {renderDianMissingRows()}
                     {renderDianInvalidRows()}
                     {dianResult.notRadicable > 0 && <p className="mt-3 text-xs leading-5 text-[#84959a]">Estos registros no corresponden a un tipo documental reconocido por el conciliador. Las notas crédito y los documentos equivalentes sí continúan por el flujo normal.</p>}
