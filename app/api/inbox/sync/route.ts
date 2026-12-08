@@ -115,6 +115,14 @@ function extractBlock(scope: string, tag: string) {
   return match?.[0] ?? "";
 }
 
+function extractPartyBlock(scope: string, tag: string) {
+  const pattern = new RegExp(`<(?:(?:[A-Za-z_][\\w.-]*):)?${tag}\\b[\\s\\S]*?<\\/(?:(?:[A-Za-z_][\\w.-]*):)?${tag}>`, "gi");
+  const blocks = [...scope.matchAll(pattern)].map((match) => match[0]);
+  return blocks.find((block) => extractTag(block, "RegistrationName") && extractTag(block, "CompanyID")) ??
+    blocks.at(-1) ??
+    "";
+}
+
 function extractInvoiceXml(rawXml: string) {
   const document = rawXml.match(new RegExp(`<(?:(?:[A-Za-z_][\\w.-]*):)?(?:Invoice|CreditNote|DebitNote)\\b[\\s\\S]*?<\\/(?:(?:[A-Za-z_][\\w.-]*):)?(?:Invoice|CreditNote|DebitNote)>`, "i"));
   return document?.[0] ?? rawXml;
@@ -128,8 +136,8 @@ function parseAmount(value: string) {
 
 function parseInvoice(rawXml: string): ParsedInvoice {
   const xml = extractInvoiceXml(rawXml);
-  const supplierBlock = extractBlock(xml, "AccountingSupplierParty");
-  const customerBlock = extractBlock(xml, "AccountingCustomerParty");
+  const supplierBlock = extractPartyBlock(xml, "AccountingSupplierParty");
+  const customerBlock = extractPartyBlock(xml, "AccountingCustomerParty");
   const numberValue = extractTag(xml, "ID");
   const prefixFromXml = extractTag(xml, "Prefix");
   const fallbackNumber = extractTag(rawXml, "ParentDocumentID");
@@ -247,6 +255,25 @@ async function getExistingMessage(messageId: string, attachmentId: string) {
   return row;
 }
 
+async function needsInvoiceMetadataRefresh(invoiceId: string) {
+  const [invoice] = await getDb()
+    .select({
+      supplier: invoiceRecords.supplier,
+      supplierNit: invoiceRecords.supplierNit,
+      stage: invoiceRecords.stage,
+      currentRole: invoiceRecords.currentRole,
+    })
+    .from(invoiceRecords)
+    .where(eq(invoiceRecords.id, invoiceId))
+    .limit(1);
+  return Boolean(
+    invoice &&
+      invoice.stage === "Nueva" &&
+      invoice.currentRole === "Radicador" &&
+      (invoice.supplier === "Proveedor no identificado" || !invoice.supplierNit),
+  );
+}
+
 async function markMessage(
   messageId: string,
   attachmentId: string,
@@ -343,6 +370,19 @@ async function ingestZip(
       sourceMessageId: message.id,
       sourceAttachmentId: attachment.id,
     });
+  } else if (
+    existing.stage === "Nueva" &&
+    existing.currentRole === "Radicador" &&
+    (existing.supplier === "Proveedor no identificado" || !existing.supplierNit)
+  ) {
+    await db.update(invoiceRecords)
+      .set({
+        supplier: parsed.supplier,
+        supplierNit: parsed.supplierNit,
+        recipientName: parsed.recipientName,
+        recipientNit: parsed.recipientNit,
+      })
+      .where(eq(invoiceRecords.id, existing.id));
   }
 
   if (!isDocumentStorageConfigured()) throw new Error("El almacenamiento de documentos no está configurado.");
@@ -564,7 +604,11 @@ export async function POST(request: Request) {
         const isPdf = attachmentName.endsWith(".pdf");
         if (!isZip && !isPdf) continue;
         const previous = await getExistingMessage(message.id, attachment.id);
-        if (previous?.status === "processed") {
+        const refreshProcessedInvoice = previous?.status === "processed" &&
+          previous.invoiceId &&
+          isZip &&
+          await needsInvoiceMetadataRefresh(previous.invoiceId);
+        if (previous?.status === "processed" && !refreshProcessedInvoice) {
           skipped += 1;
           continue;
         }
