@@ -57,7 +57,7 @@ erDiagram
 ### Documento y archivos
 
 - `invoices`: ficha única del documento, CUFE/CUDE, proveedor, valor, vencimiento, NIT receptor, bandeja y asignación actual.
-- `document_files`: PDF, XML, soportes, certificados de rechazo, documentos de causación y comprobantes de pago. El archivo físico vive en R2, S3, Azure Blob o el gestor corporativo; la base guarda metadatos y la ruta segura.
+- `document_files`: PDF, XML, soportes, nota crédito para rechazo manual, certificados de rechazo, documentos de causación y comprobantes de pago. El archivo físico vive en R2, S3, Azure Blob o el gestor corporativo; la base guarda metadatos y la ruta segura.
 - `document_comments`: comentarios opcionales realizados por cualquier rol autorizado.
 - `invoice_relations`: relación de notas crédito o débito con la factura original.
 
@@ -70,7 +70,7 @@ erDiagram
 ### Procesos especiales
 
 - `accounting_records`: documento de causación diligenciado por Contabilidad.
-- `payment_batches`: lote creado por Preparación de pago, con fecha de pago y los documentos que se enviaron a Tesorería.
+- `payment_batches`: lote creado por Preparación de pago, con fecha de pago y los documentos enviados a Aprobación de pago antes de pasar a Tesorería.
 - `payments`: fecha, referencia y usuario que registra el pago. El comprobante se guarda como `document_files` con tipo `PAYMENT_PROOF`.
 - `legalizations`: documento de legalización para soportes pagados de contado que no generan CxP.
 - `rejection_cases`: gestión manual ante DIAN, certificado adjunto y archivo posterior.
@@ -85,11 +85,11 @@ erDiagram
 2. Un CUFE/CUDE no puede crear dos fichas de factura.
 3. La combinación proveedor + prefijo + folio debe controlar duplicados cuando todavía no exista CUFE.
 4. Cada cambio de bandeja debe cerrar la permanencia abierta y crear una nueva. No se deben sobrescribir los tiempos históricos.
-5. Contabilidad debe registrar una causación antes de enviar facturas y cuentas de cobro a Aprobación de pago.
-6. Aprobación de pago puede aprobar el pago o dejar el documento en espera en su bandeja. Solo los aprobados pasan a Preparación de pago.
-7. Preparación de pago registra un lote y su fecha, y selecciona los documentos que mueve a Tesorería.
+5. Contabilidad debe registrar una causación antes de enviar facturas y cuentas de cobro a Preparación de pago.
+6. Preparación de pago registra un lote y su fecha, y envía los documentos a Aprobación de pago.
+7. Aprobación de pago puede aprobar el pago o dejar el documento en espera en su bandeja. Solo los aprobados pasan a Tesorería.
 8. Tesorería permanece responsable hasta que registre el comprobante de pago y cierre el expediente.
-9. La devolución exige categoría y comentario. El rechazo manual exige motivo y certificado antes de archivar.
+9. La devolución exige categoría y comentario. El rechazo manual exige que el Aprobador adjunte la nota crédito en PDF; el rol de Rechazos DIAN manuales requiere motivo y certificado antes de archivar.
 10. El PDF y el XML deben permanecer descargables según permisos; el PDF puede mostrarse en línea.
 11. Un archivo recibido debe identificarse por `message_id + attachment_id` para evitar reprocesamiento.
 12. Los secretos de Microsoft Graph, DIAN y almacenamiento no deben estar en el repositorio; deben vivir en el administrador de secretos o variables protegidas del entorno.

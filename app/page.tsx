@@ -138,6 +138,8 @@ type Invoice = {
   treasuryReturnReason?: string
   rejectionReason?: string
   returnReasonCategory?: string
+  rejectionCreditNote?: string
+  rejectionCreditNoteUrl?: string
   rejectionCertificate?: string
   rejectionCertificateUrl?: string
   paymentProof?: string
@@ -335,7 +337,6 @@ function normalizeCausationDocument(value: string) {
 function isReadyForPaymentBatch(invoice: Invoice) {
   return invoice.currentRole === "Preparación de pago" &&
     invoice.stage === "En revisión" &&
-    invoice.paymentApprovalStatus === "Aprobada" &&
     Boolean(normalizeCausationDocument(invoice.causationDocument ?? ""))
 }
 
@@ -559,6 +560,8 @@ export default function Home() {
   const [pdfZoom, setPdfZoom] = useState(1)
   const [rejectionCertificateDraft, setRejectionCertificateDraft] = useState("")
   const [rejectionCertificateUpload, setRejectionCertificateUpload] = useState<File | null>(null)
+  const [rejectionCreditNoteDraft, setRejectionCreditNoteDraft] = useState("")
+  const [rejectionCreditNoteUpload, setRejectionCreditNoteUpload] = useState<File | null>(null)
   const [paymentProofDraft, setPaymentProofDraft] = useState("")
   const [paymentProofUpload, setPaymentProofUpload] = useState<File | null>(null)
   const [savingFile, setSavingFile] = useState(false)
@@ -1184,6 +1187,8 @@ export default function Home() {
     setPdfZoom(1)
     setRejectionCertificateDraft(invoice.rejectionCertificate ?? "")
     setRejectionCertificateUpload(null)
+    setRejectionCreditNoteDraft("")
+    setRejectionCreditNoteUpload(null)
     setPaymentProofDraft(invoice.paymentProof ?? "")
     setPaymentProofUpload(null)
     setDecisionMode(null)
@@ -1276,10 +1281,29 @@ export default function Home() {
     setApprovalObservationDraft("")
   }
 
-  function submitDecision() {
+  async function submitDecision() {
     if (!decisionMode || !decisionReasonCategory || !decisionReason.trim()) {
       showToast("Selecciona una categoría y escribe el motivo para continuar.")
       return
+    }
+    if (decisionMode === "rejection") {
+      if (!selected || (!selected.rejectionCreditNote && !rejectionCreditNoteUpload)) {
+        showToast("Adjunta la nota crédito en PDF antes de enviar a rechazo manual.")
+        return
+      }
+      if (rejectionCreditNoteUpload) {
+        setSavingFile(true)
+        try {
+          await uploadInvoiceFile(selected.id, rejectionCreditNoteUpload, "rejection_credit_note")
+          setRejectionCreditNoteDraft("")
+          setRejectionCreditNoteUpload(null)
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : "No fue posible guardar la nota crédito.")
+          return
+        } finally {
+          setSavingFile(false)
+        }
+      }
     }
     if (decisionMode === "return") {
       updateSelected(
@@ -1322,7 +1346,7 @@ export default function Home() {
           rejectionReason: decisionReason.trim(),
           returnReasonCategory: decisionReasonCategory,
         },
-        "Factura enviada a la bandeja de rechazos DIAN manuales. Motivo: " + decisionReason.trim(),
+        "Factura y nota crédito enviadas a la bandeja de rechazos DIAN manuales. Motivo: " + decisionReason.trim(),
       )
     }
     setDecisionMode(null)
@@ -1342,22 +1366,31 @@ export default function Home() {
     )
   }
 
-  function sendToPaymentApproval() {
+  function sendToPaymentPreparation() {
     if (!selected?.causationDocument || !normalizeCausationDocument(selected.causationDocument)) {
       showToast("Guarda el documento de causación con formato prefijo-número antes de enviar.")
       return
     }
     updateSelected(
-      { currentRole: "Aprobación de pago", stage: "En revisión" },
-      "Documento causado y enviado a Aprobación de pago.",
+      { currentRole: "Preparación de pago", stage: "En revisión" },
+      "Documento causado y enviado a Preparación de pago.",
     )
     setExpandedId(null)
   }
 
   function approvePayment() {
+    if (!selected) return
+    if (!selected.paymentBatchId) {
+      updateSelected(
+        { currentRole: "Preparación de pago", stage: "En revisión", paymentApprovalStatus: "Pendiente" },
+        "Documento pendiente de lote enviado a Preparación de pago.",
+      )
+      setExpandedId(null)
+      return
+    }
     updateSelected(
-      { currentRole: "Preparación de pago", stage: "En revisión", paymentApprovalStatus: "Aprobada" },
-      "Pago aprobado y enviado a Preparación de pago.",
+      { currentRole: "Tesorería", stage: "En pago", paymentApprovalStatus: "Aprobada" },
+      "Pago aprobado y enviado a Tesorería.",
     )
     setExpandedId(null)
   }
@@ -1388,7 +1421,7 @@ export default function Home() {
   async function createPaymentBatch() {
     const invoiceIds = selectedPaymentInvoices.map((invoice) => invoice.id)
     if (invoiceIds.length === 0 || invoiceIds.length > 500) {
-      showToast("Selecciona entre 1 y 500 documentos aprobados para preparar el lote.")
+      showToast("Selecciona entre 1 y 500 documentos de Preparación de pago para crear el lote.")
       return
     }
     if (!paymentBatchDate) {
@@ -1407,7 +1440,7 @@ export default function Home() {
       setSelectedPaymentInvoiceIds([])
       setExpandedId(null)
       await hydratePersistedInvoices()
-      showToast(`Lote ${payload.batchId} creado para ${formatDate(paymentBatchDate)}. ${payload.invoiceCount ?? invoiceIds.length} documentos enviados a Tesorería.`)
+      showToast(`Lote ${payload.batchId} creado para ${formatDate(paymentBatchDate)}. ${payload.invoiceCount ?? invoiceIds.length} documentos enviados a Aprobación de pago.`)
     } catch (error) {
       showToast(error instanceof Error ? error.message : "No fue posible crear el lote de pago.")
     } finally {
@@ -1929,6 +1962,12 @@ export default function Home() {
           label: "Soporte adicional recibido",
           kind: "support",
         })),
+      ...(invoice.rejectionCreditNote ? [{
+        name: invoice.rejectionCreditNote,
+        url: invoice.rejectionCreditNoteUrl,
+        label: "Nota crédito adjunta para rechazo manual",
+        kind: "pdf",
+      }] : []),
     ]
     return (
       <div className="space-y-2">
@@ -2035,12 +2074,24 @@ export default function Home() {
           className="mt-2 h-10 rounded-xl border-[#e6cdbb] bg-white text-sm shadow-none focus-visible:ring-[#efb47f]/50"
           aria-label={title}
         />
+        {decisionMode === "rejection" && selected && (
+          <div className="mt-3 rounded-xl border border-[#e2bebe] bg-white p-3">
+            <p className="text-xs font-semibold text-[#7f3f3f]">Nota crédito en PDF <span className="text-[#b54d4d">*</span></p>
+            <p className="mt-1 text-xs leading-5 text-[#9a5b5b]">Adjunta la nota crédito. La factura no saldrá de tu bandeja hasta que el archivo se haya guardado.</p>
+            <label htmlFor={"rejection-credit-note-" + selected.id} className="mt-2 flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-dashed border-[#e2bebe] px-3 py-2.5 text-sm text-[#7f3f3f]">
+              <span className="flex min-w-0 items-center gap-2"><Upload className="size-4 shrink-0" /><span className="truncate">{rejectionCreditNoteDraft || selected.rejectionCreditNote || "Seleccionar nota crédito PDF"}</span></span>
+              <span className="text-xs font-semibold text-[#b54d4d]">Examinar</span>
+            </label>
+            <input id={"rejection-credit-note-" + selected.id} type="file" accept=".pdf,application/pdf" className="sr-only" onChange={(event) => { const file = event.target.files?.[0] ?? null; setRejectionCreditNoteUpload(file); setRejectionCreditNoteDraft(file?.name ?? "") }} />
+            {selected.rejectionCreditNote && !rejectionCreditNoteUpload && <p className="mt-2 text-xs text-[#7f3f3f]">Nota guardada: <a href={selected.rejectionCreditNoteUrl} target="_blank" rel="noreferrer" className="underline">{selected.rejectionCreditNote}</a></p>}
+          </div>
+        )}
         <div className="mt-3 flex flex-wrap justify-end gap-2">
           <Button type="button" variant="ghost" onClick={() => setDecisionMode(null)} className="h-9 rounded-xl text-sm text-[#6d7475]">
             Cancelar
           </Button>
-          <Button type="button" onClick={submitDecision} className="h-9 rounded-xl bg-[#a34b18] text-sm text-white hover:bg-[#873d13]">
-            {action}
+          <Button type="button" onClick={() => void submitDecision()} disabled={savingFile || (decisionMode === "rejection" && !selected?.rejectionCreditNote && !rejectionCreditNoteUpload)} className="h-9 rounded-xl bg-[#a34b18] text-sm text-white hover:bg-[#873d13] disabled:cursor-not-allowed disabled:opacity-50">
+            {savingFile ? "Guardando nota crédito…" : action}
           </Button>
         </div>
       </div>
@@ -2287,7 +2338,7 @@ export default function Home() {
               <div className="space-y-3 rounded-xl border border-[#dce7e7] bg-white p-4">
                 <div>
                   <p className="text-sm font-semibold text-[#36525a]">6 · Decisión del Aprobador</p>
-                  <p className="mt-1 text-xs leading-5 text-[#84959a]">Deja una observación obligatoria para Contabilidad. El centro de costos se definirá en esa área.</p>
+                  <p className="mt-1 text-xs leading-5 text-[#84959a]">En la observación explica qué se compró y para qué se compró. Esta información permite a Contabilidad entender y validar la finalidad del gasto. El centro de costos se definirá en esa área.</p>
                 </div>
                 <div className="rounded-xl border border-[#d7e4e4] bg-[#f7fbfb] px-3 py-2.5">
                   <p className="text-xs text-[#84959a]">Área del Aprobador</p>
@@ -2321,7 +2372,7 @@ export default function Home() {
                     maxLength={5000}
                     value={approvalObservationDraft}
                     onChange={(event) => setApprovalObservationDraft(event.target.value)}
-                    placeholder="Describe la revisión y cualquier contexto que deba conocer Contabilidad."
+                    placeholder="Indica qué se compró y para qué se compró. Ejemplo: insumos de oficina para el área administrativa."
                     className="min-h-20 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm shadow-none focus-visible:ring-[#6ed1c2]/40"
                   />
                 </div>
@@ -2344,7 +2395,7 @@ export default function Home() {
                 <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                   <Button onClick={() => setDecisionMode("returnToApprover")} variant="outline" className="h-10 rounded-xl border-[#d8e4e4] text-sm text-[#4d6870] shadow-none hover:bg-[#f7fbfb]"><RotateCcw className="size-4" />Devolver al Aprobador</Button>
                   <Button onClick={saveCausation} variant="outline" className="h-10 rounded-xl border-[#d7e4e4] text-sm text-[#36525a] shadow-none hover:bg-[#f7fbfb]"><Check className="size-4" />Guardar causación</Button>
-                  <Button onClick={sendToPaymentApproval} disabled={!normalizeCausationDocument(invoice.causationDocument ?? "")} className="h-10 rounded-xl bg-[#147c70] text-white hover:bg-[#10685f] disabled:cursor-not-allowed disabled:opacity-50"><Send className="size-4" />Enviar a Aprobación de pago</Button>
+                  <Button onClick={sendToPaymentPreparation} disabled={!normalizeCausationDocument(invoice.causationDocument ?? "")} className="h-10 rounded-xl bg-[#147c70] text-white hover:bg-[#10685f] disabled:cursor-not-allowed disabled:opacity-50"><Send className="size-4" />Enviar a Preparación de pago</Button>
                   <Button onClick={sendToLegalizations} variant="outline" className="h-10 rounded-xl border-[#cce7e1] text-sm text-[#147c70] shadow-none hover:bg-[#f0faf7]"><Archive className="size-4" />Enviar a Legalizaciones</Button>
                 </div>
                 {invoice.causationDocument && <p className="text-xs font-medium text-[#147c70]">Causación guardada: {invoice.causationDocument}</p>}
@@ -2358,15 +2409,23 @@ export default function Home() {
               <div className="space-y-3 rounded-xl border border-[#dce7e7] bg-white p-4">
                 <div>
                   <p className="text-sm font-semibold text-[#36525a]">Aprobación de pago</p>
-                  <p className="mt-1 text-xs leading-5 text-[#84959a]">{role === "Consulta global" ? "Puedes aprobar este pago para enviarlo a Preparación de pago." : "El documento ya está causado. Aprueba su pago para enviarlo a Preparación de pago, o déjalo en espera dentro de esta bandeja."}</p>
+                  <p className="mt-1 text-xs leading-5 text-[#84959a]">
+                    {invoice.paymentBatchId
+                      ? "Revisa el lote preparado y aprueba el pago para enviarlo a Tesorería."
+                      : "Este documento aún no tiene lote de pago. Envíalo a Preparación de pago para que lo incluyan en un lote; después volverá a esta bandeja para su aprobación final."}
+                  </p>
                 </div>
                 <div className="rounded-lg border border-[#e1ebeb] bg-[#f7fbfb] px-3 py-2.5">
                   <p className="text-xs text-[#84959a]">Documento de causación</p>
                   <p className="mt-1 break-all text-sm font-semibold text-[#36525a]">{invoice.causationDocument || "Pendiente"}</p>
                   <p className="mt-2 text-xs text-[#84959a]">Estado de decisión: <span className="font-semibold text-[#36525a]">{invoice.paymentApprovalStatus || "Pendiente"}</span></p>
+                  {invoice.paymentBatchId && <p className="mt-1 text-xs text-[#84959a]">Lote {invoice.paymentBatchId} · Fecha de pago {formatDate(invoice.paymentDate)}</p>}
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <Button onClick={approvePayment} className="h-10 rounded-xl bg-[#147c70] text-sm text-white hover:bg-[#10685f]"><Check className="size-4" />Aprobar pago y enviar</Button>
+                  <Button onClick={approvePayment} className="h-10 rounded-xl bg-[#147c70] text-sm text-white hover:bg-[#10685f]">
+                    {invoice.paymentBatchId ? <Check className="size-4" /> : <Send className="size-4" />}
+                    {invoice.paymentBatchId ? "Aprobar y enviar a Tesorería" : "Enviar a Preparación de pago"}
+                  </Button>
                   {role === "Aprobación de pago" && <Button onClick={deferPayment} variant="outline" className="h-10 rounded-xl border-[#d7e4e4] text-sm text-[#557079] shadow-none hover:bg-[#f7fbfb]"><Clock3 className="size-4" />Dejar en espera</Button>}
                 </div>
               </div>
@@ -2749,7 +2808,7 @@ export default function Home() {
                 <div className="flex flex-col gap-4 border-b border-[#e5eeee] bg-[#f7fbfb] px-5 py-4 sm:flex-row sm:items-end sm:justify-between sm:px-6">
                   <div>
                     <p className="text-sm font-semibold text-[#36525a]">Preparar lote de pago</p>
-                    <p className="mt-1 text-xs text-[#84959a]">Selecciona documentos aprobados y asigna la fecha en que se enviarán a Tesorería.</p>
+                    <p className="mt-1 text-xs text-[#84959a]">Selecciona documentos con causación y asigna la fecha de pago para enviarlos a Aprobación de pago.</p>
                     <p className="mt-2 text-xs font-medium text-[#147c70]">{selectedPaymentInvoices.length} seleccionados · {money.format(selectedPaymentInvoices.reduce((sum, invoice) => sum + invoice.amount, 0)).replace(" ", " ")}</p>
                   </div>
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
@@ -2759,7 +2818,7 @@ export default function Home() {
                     </div>
                     <Button type="button" onClick={createPaymentBatch} disabled={creatingPaymentBatch || selectedPaymentInvoices.length === 0 || selectedPaymentInvoices.length > 500 || !paymentBatchDate} className="h-10 rounded-xl bg-[#147c70] text-sm text-white hover:bg-[#10685f] disabled:cursor-not-allowed disabled:opacity-50">
                       {creatingPaymentBatch ? <RotateCcw className="size-4 animate-spin" /> : <Send className="size-4" />}
-                      {creatingPaymentBatch ? "Preparando lote…" : "Enviar lote a Tesorería"}
+                      {creatingPaymentBatch ? "Preparando lote…" : "Enviar lote a Aprobación de pago"}
                     </Button>
                   </div>
                 </div>

@@ -109,6 +109,9 @@ export async function GET() {
       const supportFiles = files.filter((file) => file.fileKind === "support");
       const sourceFileUrls = Object.fromEntries(sourceFiles.map((file) => [file.filename, `/api/inbox/files/${file.id}`]));
       const supportFileUrls = Object.fromEntries(supportFiles.map((file) => [file.filename, `/api/inbox/files/${file.id}`]));
+      const rejectionCreditNoteFile = files.find((file) =>
+        file.fileKind === "rejection_credit_note" && file.id === row.workflowState.rejectionCreditNote,
+      );
       const rejectionCertificateFile = files.find((file) => file.fileKind === "rejection_certificate" && file.id === row.workflowState.rejectionCertificate);
       const paymentProofFile = files.find((file) => file.fileKind === "payment_proof" && file.id === row.workflowState.paymentProof);
       const pdfFile = sourceFiles.find((file) => file.fileKind === "pdf");
@@ -154,6 +157,8 @@ export async function GET() {
         supportFiles: supportFiles.map((file) => file.filename),
         sourceFileUrls,
         supportFileUrls,
+        rejectionCreditNote: rejectionCreditNoteFile?.filename,
+        rejectionCreditNoteUrl: rejectionCreditNoteFile ? `/api/inbox/files/${rejectionCreditNoteFile.id}` : undefined,
         pdfUrl: pdfFile ? `/api/inbox/files/${pdfFile.id}` : undefined,
         xmlUrl: xmlFile ? `/api/inbox/files/${xmlFile.id}` : undefined,
         rejectionCertificate: rejectionCertificateFile?.filename,

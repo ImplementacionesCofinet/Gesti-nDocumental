@@ -67,9 +67,9 @@ const allowedTransitions: Record<AppRole, Set<AppRole>> = {
   Administrador: new Set(validRoles),
   Radicador: new Set(["Aprobador"]),
   Aprobador: new Set(["Radicador", "Contabilidad", "Rechazos DIAN manuales"]),
-  Contabilidad: new Set(["Aprobador", "Aprobación de pago", "Legalizaciones"]),
-  "Consulta global": new Set(["Preparación de pago"]),
-  "Aprobación de pago": new Set(["Preparación de pago"]),
+  Contabilidad: new Set(["Aprobador", "Preparación de pago", "Legalizaciones"]),
+  "Consulta global": new Set(["Preparación de pago", "Tesorería"]),
+  "Aprobación de pago": new Set(["Preparación de pago", "Tesorería"]),
   "Preparación de pago": new Set(),
   Tesorería: new Set(["Contabilidad"]),
   Legalizaciones: new Set(),
@@ -126,16 +126,29 @@ export async function PATCH(
     const db = getDb();
     const [invoice] = await db.select().from(invoiceRecords).where(eq(invoiceRecords.id, invoiceId)).limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
+    const hasPaymentBatch = typeof invoice.workflowState.paymentBatchId === "string" &&
+      Boolean(invoice.workflowState.paymentBatchId.trim());
     if (invoice.stage === "Archivada" && user.role !== "Administrador") {
       return Response.json({ error: "Las facturas archivadas son de solo lectura." }, { status: 403 });
     }
     const isGlobalPaymentApproval = user.role === "Consulta global" &&
       invoice.currentRole === "Aprobación de pago" &&
-      updates.currentRole === "Preparación de pago" &&
-      updates.stage === invoice.stage &&
-      updates.paymentApprovalStatus === "Aprobada" &&
       Object.keys(updates).every((field) =>
         ["currentRole", "stage", "paymentApprovalStatus", "lastMovement"].includes(field)
+      ) &&
+      (
+        (
+          updates.currentRole === "Tesorería" &&
+          updates.stage === "En pago" &&
+          updates.paymentApprovalStatus === "Aprobada" &&
+          hasPaymentBatch
+        ) ||
+        (
+          updates.currentRole === "Preparación de pago" &&
+          updates.stage === invoice.stage &&
+          updates.paymentApprovalStatus === "Pendiente" &&
+          !hasPaymentBatch
+        )
       );
     if (user.role === "Consulta global" && !isGlobalPaymentApproval) {
       return Response.json({ error: "Consulta global solo puede aprobar pagos desde esa bandeja." }, { status: 403 });
@@ -264,20 +277,32 @@ export async function PATCH(
     if (
       user.role === "Contabilidad" &&
       invoice.currentRole === "Contabilidad" &&
-      targetRole === "Aprobación de pago" &&
+      targetRole === "Preparación de pago" &&
       !causationDocumentPattern.test(String(updates.causationDocument ?? invoice.workflowState.causationDocument ?? "").trim().toUpperCase())
     ) {
-      return Response.json({ error: "Registra una causación válida antes de enviar a Aprobación de pago." }, { status: 400 });
+      return Response.json({ error: "Registra una causación válida antes de enviar a Preparación de pago." }, { status: 400 });
     }
-    if ((user.role === "Aprobación de pago" || user.role === "Consulta global") &&
-      targetRole === "Preparación de pago" && updates.paymentApprovalStatus !== "Aprobada") {
-      return Response.json({ error: "Aprueba el pago antes de enviar el documento a Preparación de pago." }, { status: 400 });
+    if (
+      user.role === "Aprobación de pago" &&
+      invoice.currentRole === "Aprobación de pago" &&
+      targetRole === "Preparación de pago" &&
+      hasPaymentBatch
+    ) {
+      return Response.json({ error: "Este documento ya fue preparado. Aprueba el lote para enviarlo a Tesorería." }, { status: 400 });
+    }
+    if (
+      (user.role === "Aprobación de pago" || user.role === "Consulta global") &&
+      targetRole === "Tesorería" &&
+      (updates.paymentApprovalStatus !== "Aprobada" || !hasPaymentBatch)
+    ) {
+      return Response.json({ error: "Solo puedes enviar a Tesorería un pago aprobado que ya tenga un lote de preparación." }, { status: 400 });
     }
     if (
       (user.role === "Aprobación de pago" || user.role === "Consulta global") &&
       updates.paymentApprovalStatus !== undefined &&
       updates.paymentApprovalStatus !== "Aprobada" &&
-      updates.paymentApprovalStatus !== "En espera"
+      updates.paymentApprovalStatus !== "En espera" &&
+      updates.paymentApprovalStatus !== "Pendiente"
     ) {
       return Response.json({ error: "El estado de aprobación de pago no es válido." }, { status: 400 });
     }
@@ -292,6 +317,19 @@ export async function PATCH(
         );
       if (!hasObservation) {
         return Response.json({ error: "Escribe una observación antes de enviar a Contabilidad." }, { status: 400 });
+      }
+    }
+    if (user.role === "Aprobador" && invoice.currentRole === "Aprobador" && targetRole === "Rechazos DIAN manuales") {
+      const creditNoteId = invoice.workflowState.rejectionCreditNote;
+      const [creditNote] = typeof creditNoteId === "string"
+        ? await db.select({ id: invoiceFiles.id }).from(invoiceFiles).where(and(
+            eq(invoiceFiles.id, creditNoteId),
+            eq(invoiceFiles.invoiceId, invoice.id),
+            eq(invoiceFiles.fileKind, "rejection_credit_note"),
+          )).limit(1)
+        : [];
+      if (!creditNote) {
+        return Response.json({ error: "Adjunta la nota crédito en PDF antes de enviar el expediente a rechazo manual." }, { status: 400 });
       }
     }
 
@@ -403,11 +441,14 @@ export async function PATCH(
     if (user.role === "Aprobador" && invoice.currentRole === "Aprobador" && targetRole === "Contabilidad") {
       workflowState.paymentApprovedByEmail = user.email.toLowerCase();
     }
-    if (invoice.currentRole === "Contabilidad" && targetRole === "Aprobación de pago") {
+    if (invoice.currentRole === "Contabilidad" && targetRole === "Preparación de pago") {
+      workflowState.paymentApprovalStatus = "Pendiente";
+    }
+    if (invoice.currentRole === "Aprobación de pago" && targetRole === "Preparación de pago") {
       workflowState.paymentApprovalStatus = "Pendiente";
     }
     if ((user.role === "Aprobación de pago" || user.role === "Consulta global") &&
-      targetRole === "Preparación de pago") {
+      targetRole === "Tesorería") {
       workflowState.paymentApprovalStatus = "Aprobada";
     }
     const movement = typeof requestedMovement === "string" ? requestedMovement.trim().slice(0, 1000) : "Actualización del expediente";

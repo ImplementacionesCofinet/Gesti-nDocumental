@@ -9,6 +9,7 @@ const maxFileSize = 4 * 1024 * 1024;
 
 const fileKinds = {
   support: { roles: null, contentTypes: ["application/pdf", "image/jpeg", "image/png"] },
+  rejection_credit_note: { roles: ["Aprobador"], contentTypes: ["application/pdf"] },
   rejection_certificate: { roles: ["Rechazos DIAN manuales"], contentTypes: ["application/pdf", "image/jpeg", "image/png"] },
   payment_proof: { roles: ["Tesorería"], contentTypes: ["application/pdf", "image/jpeg", "image/png"] },
 } as const;
@@ -102,8 +103,12 @@ export async function POST(
         size: bytes.byteLength,
       }).returning({ id: invoiceFiles.id, filename: invoiceFiles.filename });
 
-      if (kind === "rejection_certificate" || kind === "payment_proof") {
-        const stateField = kind === "rejection_certificate" ? "rejectionCertificate" : "paymentProof";
+      if (kind === "rejection_credit_note" || kind === "rejection_certificate" || kind === "payment_proof") {
+        const stateField = kind === "rejection_credit_note"
+          ? "rejectionCreditNote"
+          : kind === "rejection_certificate"
+            ? "rejectionCertificate"
+            : "paymentProof";
         await db.update(invoiceRecords)
           .set({
             workflowState: { ...invoice.workflowState, [stateField]: fileId },

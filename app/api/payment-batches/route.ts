@@ -50,12 +50,11 @@ export async function POST(request: Request) {
     const notReady = invoices.find((invoice) =>
       invoice.currentRole !== "Preparación de pago" ||
       invoice.stage !== "En revisión" ||
-      invoice.workflowState.paymentApprovalStatus !== "Aprobada" ||
       typeof invoice.workflowState.causationDocument !== "string" ||
       !/^[A-Z]{2,5}-\d+(?:-\d+)*$/i.test(invoice.workflowState.causationDocument.trim())
     );
     if (notReady) {
-      return Response.json({ error: "Todos los documentos deben estar aprobados para pago y tener causación válida." }, { status: 409 });
+      return Response.json({ error: "Todos los documentos deben estar en Preparación de pago y tener causación válida." }, { status: 409 });
     }
 
     const batchId = crypto.randomUUID();
@@ -83,15 +82,16 @@ export async function POST(request: Request) {
           durationSeconds: Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
         };
       }
-      updatedVisits.push({ role: "Tesorería", user: "Sin asignar", startedAt: now });
+      updatedVisits.push({ role: "Aprobación de pago", user: "Sin asignar", startedAt: now });
       const workflowState = {
         ...previousState,
         paymentBatchId: batchId,
         paymentDate: payload.paymentDate as string,
+        paymentApprovalStatus: "Pendiente",
         stageEnteredAt: now,
         workflowVisits: updatedVisits,
       };
-      const movement = `Incluido en el lote ${batchId} para pago el ${payload.paymentDate}. Enviado a Tesorería.`;
+      const movement = `Incluido en el lote ${batchId} para pago el ${payload.paymentDate}. Enviado a Aprobación de pago.`;
       const history = [
         `${now} · ${user.name} (${user.role}) · ${movement}`,
         ...parseHistory(invoice.history),
@@ -99,8 +99,8 @@ export async function POST(request: Request) {
 
       return db.update(invoiceRecords)
         .set({
-          stage: "En pago",
-          currentRole: "Tesorería",
+          stage: "En revisión",
+          currentRole: "Aprobación de pago",
           workflowState,
           history: JSON.stringify(history),
           updatedAt: now,
