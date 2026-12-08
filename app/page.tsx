@@ -787,6 +787,7 @@ export default function Home() {
         processed?: number
         rejected?: number
         skipped?: number
+        scannedFolders?: string[]
         synchronizedAt?: string
       } = {}
       try {
@@ -800,10 +801,11 @@ export default function Home() {
       const processed = payload.processed ?? 0
       const rejected = payload.rejected ?? 0
       const skipped = payload.skipped ?? 0
+      const scannedFolders = payload.scannedFolders?.join(" y ") || "Bandeja de entrada y Correo no deseado"
       setMailboxState({
         mailbox: payload.mailbox || "No configurado",
         configured: true,
-        message: `${processed} factura${processed === 1 ? "" : "s"} nueva${processed === 1 ? "" : "s"}, ${skipped} ya registrada${skipped === 1 ? "" : "s"}${rejected ? ` y ${rejected} rechazada${rejected === 1 ? "" : "s"} por NIT o formato` : ""}.`,
+        message: `Se revisaron ${scannedFolders}. ${processed} factura${processed === 1 ? "" : "s"} nueva${processed === 1 ? "" : "s"}, ${skipped} ya registrada${skipped === 1 ? "" : "s"}${rejected ? ` y ${rejected} rechazada${rejected === 1 ? "" : "s"} por NIT o formato` : ""}.`,
         lastSyncAt: payload.synchronizedAt || new Date().toISOString(),
       })
       if (!silent) showToast("Buzón sincronizado correctamente.")

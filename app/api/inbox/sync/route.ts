@@ -561,111 +561,126 @@ export async function POST(request: Request) {
     if (!Number.isFinite(cutoffTime)) {
       throw new Error(`INVOICE_MAILBOX_START_DATE tiene un formato inválido: ${mailboxStartDate}. Usa YYYY-MM-DD.`);
     }
-    let nextUrl: string | undefined = `${base}/mailFolders/inbox/messages?$select=id,subject,receivedDateTime,hasAttachments&$top=100`;
     let processed = 0;
     let rejected = 0;
     let skipped = 0;
     let scannedMessages = 0;
     const errors: string[] = [];
 
-    while (nextUrl) {
-      const page: GraphMessagesPage = await graphJson<GraphMessagesPage>(nextUrl, token);
-      for (const message of page.value || []) {
-        scannedMessages += 1;
-        const receivedTime = Date.parse(message.receivedDateTime);
-        if (Number.isFinite(receivedTime) && receivedTime < cutoffTime) continue;
-        if (!Number.isFinite(receivedTime) || message.hasAttachments === false) continue;
+    const folders = [
+      { graphId: "inbox", label: "Bandeja de entrada" },
+      { graphId: "junkemail", label: "Correo no deseado" },
+    ];
+    for (const folder of folders) {
+      let nextUrl: string | undefined = `${base}/mailFolders/${folder.graphId}/messages?$select=id,subject,receivedDateTime,hasAttachments&$top=100`;
+      while (nextUrl) {
+        const page: GraphMessagesPage = await graphJson<GraphMessagesPage>(nextUrl, token);
+        for (const message of page.value || []) {
+          scannedMessages += 1;
+          const receivedTime = Date.parse(message.receivedDateTime);
+          if (Number.isFinite(receivedTime) && receivedTime < cutoffTime) continue;
+          if (!Number.isFinite(receivedTime) || message.hasAttachments === false) continue;
 
-        const attachments = await graphJson<{ value: GraphAttachment[] }>(
-        `${base}/messages/${encodeURIComponent(message.id)}/attachments?$select=id,name,contentType,size,isInline`,
-        token,
-      );
-      const messageAttachments = (attachments.value || []).filter((attachment) => !attachment.isInline && Boolean(attachment.name));
-      const supportMetadata = parseSupportSubject(message.subject || "");
-      if (supportMetadata?.documentType === "Documento soporte") {
-        const errorMessage = "El documento fue excluido: el buzón solo procesa facturas y cuentas de cobro.";
-        for (const attachment of messageAttachments) {
-          await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo-adjunto", "rejected", errorMessage, null);
-          rejected += 1;
-        }
-        continue;
-      }
-      if (supportMetadata && (messageAttachments.length !== 1 || !messageAttachments[0]?.name?.toLowerCase().endsWith(".pdf"))) {
-        const errorMessage = "El asunto identifica una cuenta de cobro, pero el correo debe contener un único archivo PDF.";
-        for (const attachment of messageAttachments) {
-          await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo-adjunto", "error", errorMessage, null);
-          errors.push(`${attachment.name || "archivo-adjunto"}: ${errorMessage}`);
-        }
-        continue;
-      }
-      for (const attachment of messageAttachments) {
-        const attachmentName = attachment.name?.toLowerCase() || "";
-        const isZip = attachmentName.endsWith(".zip");
-        const isPdf = attachmentName.endsWith(".pdf");
-        if (!isZip && !isPdf) continue;
-        const previous = await getExistingMessage(message.id, attachment.id);
-        const refreshProcessedInvoice = previous?.status === "processed" &&
-          previous.invoiceId &&
-          isZip &&
-          await needsInvoiceMetadataRefresh(previous.invoiceId);
-        if (previous?.status === "processed" && !refreshProcessedInvoice) {
-          skipped += 1;
-          continue;
-        }
-        const retryRecipientMismatch = previous?.status === "rejected" &&
-          previous.errorMessage?.startsWith("NIT receptor no coincide con ");
-        if (previous?.status === "rejected" && !retryRecipientMismatch) {
-          rejected += 1;
-          continue;
-        }
-        if (isPdf && !supportMetadata) {
-          await markMessage(
-            message.id,
-            attachment.id,
-            mailbox,
-            message,
-            attachment.name || "archivo.pdf",
-            "rejected",
-            "PDF excluido: las facturas deben llegar en ZIP con PDF y XML; las cuentas de cobro requieren un asunto marcado y el NIT receptor.",
-            null,
-          );
-          rejected += 1;
-          continue;
-        }
-        try {
-          const fullAttachment = await graphJson<GraphAttachment>(
-            `${base}/messages/${encodeURIComponent(message.id)}/attachments/${encodeURIComponent(attachment.id)}`,
+          const attachments = await graphJson<{ value: GraphAttachment[] }>(
+            `${base}/messages/${encodeURIComponent(message.id)}/attachments?$select=id,name,contentType,size,isInline`,
             token,
           );
-          if (!fullAttachment.contentBytes) throw new Error("Microsoft Graph no entregó el contenido del archivo adjunto.");
-          const bytes = decodeBase64(fullAttachment.contentBytes);
-          let result: IngestionResult;
-          if (isZip) {
-            result = await ingestZip(bytes, attachment, message, mailbox);
-          } else if (supportMetadata) {
-            result = await ingestSupport(
-              [{ name: attachment.name || "cuenta-de-cobro.pdf", content: bytes, kind: "pdf" }],
-              attachment,
-              message,
-              mailbox,
-              supportMetadata,
-            );
-          } else {
-            throw new Error("El PDF no cumple los criterios de ingreso.");
+          const messageAttachments = (attachments.value || []).filter((attachment) => !attachment.isInline && Boolean(attachment.name));
+          const supportMetadata = parseSupportSubject(message.subject || "");
+          if (supportMetadata?.documentType === "Documento soporte") {
+            const errorMessage = "El documento fue excluido: el buzón solo procesa facturas y cuentas de cobro.";
+            for (const attachment of messageAttachments) {
+              await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo-adjunto", "rejected", errorMessage, null);
+              rejected += 1;
+            }
+            continue;
           }
-          if (result.status === "rejected") rejected += 1;
-          else processed += 1;
-        } catch (error) {
-          const messageText = error instanceof Error ? error.message : "No fue posible procesar el archivo adjunto.";
-          errors.push(`${attachment.name}: ${messageText}`);
-          await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo-adjunto", "error", messageText, null);
+          if (supportMetadata && (messageAttachments.length !== 1 || !messageAttachments[0]?.name?.toLowerCase().endsWith(".pdf"))) {
+            const errorMessage = "El asunto identifica una cuenta de cobro, pero el correo debe contener un único archivo PDF.";
+            for (const attachment of messageAttachments) {
+              await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo-adjunto", "error", errorMessage, null);
+              errors.push(`${attachment.name || "archivo-adjunto"}: ${errorMessage}`);
+            }
+            continue;
+          }
+          for (const attachment of messageAttachments) {
+            const attachmentName = attachment.name?.toLowerCase() || "";
+            const isZip = attachmentName.endsWith(".zip");
+            const isPdf = attachmentName.endsWith(".pdf");
+            if (!isZip && !isPdf) continue;
+            const previous = await getExistingMessage(message.id, attachment.id);
+            const refreshProcessedInvoice = previous?.status === "processed" &&
+              previous.invoiceId &&
+              isZip &&
+              await needsInvoiceMetadataRefresh(previous.invoiceId);
+            if (previous?.status === "processed" && !refreshProcessedInvoice) {
+              skipped += 1;
+              continue;
+            }
+            const retryRecipientMismatch = previous?.status === "rejected" &&
+              previous.errorMessage?.startsWith("NIT receptor no coincide con ");
+            if (previous?.status === "rejected" && !retryRecipientMismatch) {
+              rejected += 1;
+              continue;
+            }
+            if (isPdf && !supportMetadata) {
+              await markMessage(
+                message.id,
+                attachment.id,
+                mailbox,
+                message,
+                attachment.name || "archivo.pdf",
+                "rejected",
+                "PDF excluido: las facturas deben llegar en ZIP con PDF y XML; las cuentas de cobro requieren un asunto marcado y el NIT receptor.",
+                null,
+              );
+              rejected += 1;
+              continue;
+            }
+            try {
+              const fullAttachment = await graphJson<GraphAttachment>(
+                `${base}/messages/${encodeURIComponent(message.id)}/attachments/${encodeURIComponent(attachment.id)}`,
+                token,
+              );
+              if (!fullAttachment.contentBytes) throw new Error("Microsoft Graph no entregó el contenido del archivo adjunto.");
+              const bytes = decodeBase64(fullAttachment.contentBytes);
+              let result: IngestionResult;
+              if (isZip) {
+                result = await ingestZip(bytes, attachment, message, mailbox);
+              } else if (supportMetadata) {
+                result = await ingestSupport(
+                  [{ name: attachment.name || "cuenta-de-cobro.pdf", content: bytes, kind: "pdf" }],
+                  attachment,
+                  message,
+                  mailbox,
+                  supportMetadata,
+                );
+              } else {
+                throw new Error("El PDF no cumple los criterios de ingreso.");
+              }
+              if (result.status === "rejected") rejected += 1;
+              else processed += 1;
+            } catch (error) {
+              const messageText = error instanceof Error ? error.message : "No fue posible procesar el archivo adjunto.";
+              errors.push(`${attachment.name}: ${messageText}`);
+              await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo-adjunto", "error", messageText, null);
+            }
+          }
         }
+        nextUrl = page["@odata.nextLink"];
       }
-      }
-      nextUrl = page["@odata.nextLink"];
     }
 
-    return Response.json({ mailbox, scannedMessages, processed, rejected, skipped, errors, synchronizedAt: new Date().toISOString() });
+    return Response.json({
+      mailbox,
+      scannedMessages,
+      processed,
+      rejected,
+      skipped,
+      errors,
+      scannedFolders: folders.map((folder) => folder.label),
+      synchronizedAt: new Date().toISOString(),
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : "No fue posible sincronizar el buzón.";
     return Response.json({ error: message, mailbox }, { status: 502 });
