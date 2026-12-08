@@ -314,7 +314,7 @@ async function ingestZip(
   const entries = unzipSync(bytes);
   const files = Object.entries(entries)
     .filter(([name, content]) => !name.endsWith("/") && content.byteLength > 0)
-    .map(([name, content]) => ({ name: safeFilename(name), content, kind: fileKind(name) }));
+    .map(([name, content]) => ({ name: safeFilename(name), content: content.slice(), kind: fileKind(name) }));
   const xmlFile = files.find((file) => file.kind === "xml");
   const pdfFile = files.find((file) => file.kind === "pdf");
   const supportMetadata = parseSupportSubject(message.subject || "");
