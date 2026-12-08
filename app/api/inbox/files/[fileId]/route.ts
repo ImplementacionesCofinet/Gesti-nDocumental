@@ -42,11 +42,9 @@ export async function GET(
           ))
           .limit(1)
       : [];
-    const isOwnPaidInvoice = user.role === "Aprobador" &&
+    const canViewOwnPaidInvoice = user.role === "Aprobador" &&
       invoice.stage === "Archivada" &&
       getPaymentApproverEmail(invoice.workflowState) === user.email.toLowerCase() &&
-      file.id === paymentProofId &&
-      file.fileKind === "payment_proof" &&
       paymentProof?.id === paymentProofId;
     if (
       user.role !== "Administrador" &&
@@ -54,7 +52,7 @@ export async function GET(
       invoice.currentRole !== user.role &&
       !canViewGlobalArchive &&
       !isCurrentAreaApprover &&
-      !isOwnPaidInvoice
+      !canViewOwnPaidInvoice
     ) {
       return Response.json({ error: "Esta factura no está en tu bandeja." }, { status: 403 });
     }
@@ -63,12 +61,12 @@ export async function GET(
       invoice.currentRole === "Aprobador" &&
       invoice.assignedTo?.toLowerCase() !== user.email.toLowerCase() &&
       !isCurrentAreaApprover &&
-      !isOwnPaidInvoice
+      !canViewOwnPaidInvoice
     ) {
       return Response.json({ error: "Esta factura está asignada a otro aprobador." }, { status: 403 });
     }
-    if (user.role === "Aprobador" && invoice.currentRole !== user.role && !isOwnPaidInvoice) {
-      return Response.json({ error: "Solo puedes descargar el comprobante de las facturas que aprobaste y fueron pagadas." }, { status: 403 });
+    if (user.role === "Aprobador" && invoice.currentRole !== user.role && !canViewOwnPaidInvoice) {
+      return Response.json({ error: "Solo puedes consultar las facturas archivadas que aprobaste y fueron pagadas." }, { status: 403 });
     }
 
     const object = await downloadDocument(file.objectKey);
