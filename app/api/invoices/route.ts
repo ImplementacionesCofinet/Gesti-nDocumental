@@ -33,7 +33,7 @@ export async function GET() {
   try {
     const db = getDb();
     const visibleFrom = process.env.INVOICE_MAILBOX_START_DATE?.trim() || "2026-12-01";
-    const receivedSince = `${visibleFrom}T00:00:00Z`;
+    const receivedSince = new Date(`${visibleFrom}T00:00:00-05:00`).toISOString();
     const approverArea = user.role === "Aprobador" ? await areaForEmail(user.email) : "";
     const [rows, fileRows] = await Promise.all([
       (user.role === "Administrador" || user.role === "Consulta global"
@@ -126,7 +126,7 @@ export async function GET() {
         amount: row.amount,
         dueDate: row.dueDate ?? "",
         dueSource: row.dueSource,
-        received: row.receivedAt.slice(0, 10),
+        received: new Date(row.receivedAt).toLocaleDateString("en-CA", { timeZone: "America/Bogota" }),
         area: row.area,
         costCenter: row.costCenter,
         recipientName: row.recipientName,

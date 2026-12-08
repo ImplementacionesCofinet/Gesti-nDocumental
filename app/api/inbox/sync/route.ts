@@ -557,7 +557,7 @@ export async function POST(request: Request) {
     const token = await getMicrosoftGraphToken();
     const base = `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(mailbox)}`;
     const mailboxStartDate = configuration().mailboxStartDate;
-    const cutoffTime = Date.parse(`${mailboxStartDate}T00:00:00Z`);
+    const cutoffTime = Date.parse(`${mailboxStartDate}T00:00:00-05:00`);
     if (!Number.isFinite(cutoffTime)) {
       throw new Error(`INVOICE_MAILBOX_START_DATE tiene un formato inválido: ${mailboxStartDate}. Usa YYYY-MM-DD.`);
     }
