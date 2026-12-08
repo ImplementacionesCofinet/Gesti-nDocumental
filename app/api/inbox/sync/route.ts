@@ -5,6 +5,7 @@ import { requireApiUser } from "@/lib/api-auth";
 import { isDocumentStorageConfigured, uploadDocument } from "@/lib/document-storage";
 import { accountCollectionFilenameBase, invoiceFilenameBase } from "@/lib/document-naming.js";
 import { getMicrosoftGraphToken } from "@/lib/microsoft-graph";
+import { normalizeZip64EntryHeaders } from "@/lib/zip64";
 import { documentCounters, ingestionMessages, invoiceFiles, invoiceRecords } from "@/db/schema";
 
 const expectedRecipientNit = "901373083";
@@ -311,7 +312,7 @@ async function ingestZip(
   message: GraphMessage,
   mailbox: string,
 ): Promise<IngestionResult> {
-  const entries = unzipSync(bytes);
+  const entries = unzipSync(normalizeZip64EntryHeaders(bytes));
   const files = Object.entries(entries)
     .filter(([name, content]) => !name.endsWith("/") && content.byteLength > 0)
     .map(([name, content]) => ({ name: safeFilename(name), content: content.slice(), kind: fileKind(name) }));
