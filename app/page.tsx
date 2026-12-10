@@ -295,7 +295,7 @@ const tabsByRole: Record<Role, string[]> = {
   Administrador: ["Todos", "Entrada automática", "Por aprobar", "Contabilidad", "Aprobación de pago", "Preparación de pago", "Legalizaciones", "Tesorería", "Rechazos manuales", "Archivadas"],
   Radicador: ["Entrada automática", "Devueltas", "Todos", "Archivadas"],
   Aprobador: ["Pendientes", "Devueltas", "Todos", "Archivadas"],
-  Contabilidad: ["Por revisar", "Causadas", "Todos", "Archivadas"],
+  Contabilidad: ["Por revisar", "Causadas", "Todos", "Archivadas", "Por aprobar"],
   "Consulta global": ["Todos", "Entrada automática", "Por aprobar", "Contabilidad", "Aprobación de pago", "Preparación de pago", "Legalizaciones", "Tesorería", "Rechazos manuales", "Archivadas"],
   "Aprobación de pago": ["Pendientes", "Todos", "Archivadas"],
   "Preparación de pago": ["Pendientes", "Todos", "Archivadas"],
@@ -306,7 +306,7 @@ const tabsByRole: Record<Role, string[]> = {
 
 const returnReasonOptions = [
   "Falta de documentos o soportes",
-  "Mala asignación",
+  "Area no Corresponde",
   "Datos incompletos o incorrectos",
   "Centro de costos o área",
   "Corrección solicitada al proveedor",
