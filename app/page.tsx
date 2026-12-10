@@ -1154,7 +1154,7 @@ export default function Home() {
       ...dianResult.invalid.map((row) => ({ ...row, result: "No radicada · NIT receptor no coincide" })),
       ...dianResult.notRadicableRows.map((row) => ({ ...row, result: "No aplica para radicación automática" })),
     ]
-    const headers = ["Fila DIAN", "Resultado", "Tipo de documento", "CUFE/CUDE", "NIT emisor", "Nombre emisor", "Prefijo", "Folio", "NIT receptor", "Nombre receptor", "Fecha emisión", "Fecha recepción", "Total", "Estado DIAN"]
+    const headers = ["Fila DIAN", "Resultado", "Tipo de documento", "CUFE/CUDE", "NIT emisor", "Nombre emisor", "Prefijo", "No° Documento", "NIT receptor", "Nombre receptor", "Fecha emisión", "Fecha recepción", "Total", "Estado DIAN"]
     const escapeCell = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\"/g, "&quot;")
     const cell = (value: string, className = "") => `<td class="${className}">${escapeCell(value)}</td>`
     const body = rows.map((row, index) => `<tr class="${index % 2 ? "alt" : ""}">${cell(String(row.rowNumber), "center")}${cell(row.result, "text")}${cell(row.documentType, "text")}${cell(row.cufe || "—", "cufe")}${cell(row.supplierNit, "text")}${cell(row.supplierName, "text")}${cell(row.prefix || "—", "center")}${cell(row.folio, "center")}${cell(row.recipientNit, "text")}${cell(row.recipientName, "text")}${cell(row.issueDate, "text")}${cell(row.receivedAt, "text")}${cell(row.total.toLocaleString("es-CO"), "money")}${cell(row.state, "text")}</tr>`).join("")
@@ -2494,7 +2494,7 @@ export default function Home() {
               {role !== "Consulta global" && (role === "Administrador" || (isCurrentRole && invoice.stage !== "Archivada")) && (
                 <div className="mt-3 flex gap-2">
                   <Input value={commentDraft} onChange={(event) => setCommentDraft(event.target.value)} placeholder="Agregar un comentario opcional" className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm shadow-none focus-visible:ring-[#6ed1c2]/40" aria-label="Comentario" />
-                  <Button onClick={addComment} className="h-10 rounded-xl bg-[#147c70] px-3 text-white hover:bg-[#10685f]" aria-label="Agregar comentario"><Send className="size-4" /></Button>
+                 <Button onClick={addComment} className="h-10 gap-2 rounded-xl bg-[#147c70] px-4 text-white hover:bg-[#10685f]"><Send className="size-4" />Agregar comentario</Button>
                 </div>
               )}
               {invoice.comments.length > 0 ? (
