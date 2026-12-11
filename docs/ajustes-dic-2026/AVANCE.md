@@ -95,6 +95,10 @@ Procedimiento para aplicarlas con el migrador de Drizzle:
 
 ## Fase 2 — Radicador
 
+En las pruebas posteriores de producción se detectó que el guard del batch de archivos evaluaba un `CAST` inválido incluso cuando existía el evento. Se sustituyó por una sentencia atómica que actualiza factura, inserta archivo y registra evento; se corrigieron también la verificación de lotes y la radicación manual. El archivo se sube primero a SharePoint: se intenta eliminar si se confirma el rollback o un conflicto, pero un resultado incierto o un fallo de limpieza se registra para revisión manual. La radicación manual conserva el PDF ante un fallo porque su ruta podría estar compartida.
+
+Las rutas de carga, radicación manual, actualización, lote de pago, buzón y conciliación se probaron contra PostgreSQL aislado; Graph y la autenticación se simularon. En una base vacía se observó que `0008` crea una clave foránea antes de su índice único y falla; las pruebas excluyen `0008` porque `0009` elimina ambos objetos. No se modificaron migraciones de producción.
+
 | Requisito | Estado | Archivos y migraciones |
 |---|---|---|
 | 2.1 Envío directo y devolución desde Legalizaciones | Hecho localmente; pendiente validación manual | `app/page.tsx`, `app/api/invoices/[invoiceId]/route.ts`, `lib/legalization-routing.ts`, pruebas de rutas y transiciones. Sin migración nueva. |

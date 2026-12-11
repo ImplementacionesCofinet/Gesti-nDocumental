@@ -4,6 +4,7 @@ import { invoiceRecords, paymentBatchItems, paymentBatches } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { updateInvoiceWithEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
+import { databaseErrorCode } from "@/lib/db-errors";
 
 function parseHistory(value: string): string[] {
   try {
@@ -137,16 +138,14 @@ export async function POST(request: Request) {
       ...updateQueries,
       db.insert(paymentBatchItems).values(invoiceIds.map((invoiceId) => ({ batchId, invoiceId, active: true }))),
       db.execute(sql`
-        SELECT CASE
+        SELECT 1 / CASE
           WHEN (
             SELECT count(*) FROM ${invoiceRecords}
             WHERE ${invoiceRecords.workflowState} ->> 'paymentBatchId' = ${batchId}
           ) = ${invoiceIds.length}
           THEN 1
-          ELSE CAST(COALESCE(${invoiceRecords.workflowState} ->> 'paymentBatchId', 'batch-update-conflict') AS INTEGER)
+          ELSE 0
         END
-        FROM ${invoiceRecords}
-        WHERE ${invoiceRecords.id} = ${invoiceIds[0]}
       `),
     ] as const;
     const results = await db.batch(batchQueries);
@@ -160,11 +159,11 @@ export async function POST(request: Request) {
 
     return Response.json({ batchId, paymentDate: payload.paymentDate, invoiceCount: invoiceIds.length });
   } catch (error) {
-    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
-    if (code === "23503" || code === "23505" || code === "22P02") {
+    const code = databaseErrorCode(error);
+    if (code === "23503" || code === "23505" || code === "22012") {
       return Response.json({ error: "Uno o más documentos cambiaron de bandeja. Actualiza la lista y vuelve a preparar el lote." }, { status: 409 });
     }
-    const message = error instanceof Error ? error.message : "No fue posible crear el lote de pago.";
-    return Response.json({ error: message }, { status: 500 });
+    console.error("No fue posible crear el lote de pago:", error);
+    return Response.json({ error: "No fue posible crear el lote de pago. Inténtalo de nuevo o contacta al administrador." }, { status: 500 });
   }
 }

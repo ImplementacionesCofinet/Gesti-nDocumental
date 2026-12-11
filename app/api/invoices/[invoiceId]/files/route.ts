@@ -1,13 +1,22 @@
-import { and, eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { deleteDocument, uploadDocument } from "@/lib/document-storage";
 import { areaForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
-import { updateInvoiceWithEventQuery } from "@/lib/invoice-events";
+import { insertInvoiceFileWithUpdateEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
+import { isRolledBackDatabaseError } from "@/lib/db-errors";
 
 const maxFileSize = 4 * 1024 * 1024;
+
+async function cleanupUploadedFile(objectKey: string) {
+  try {
+    await deleteDocument(objectKey);
+  } catch (error) {
+    console.error("No fue posible eliminar el archivo de SharePoint después del fallo:", objectKey, error);
+  }
+}
 
 const fileKinds = {
   support: { roles: null, contentTypes: ["application/pdf", "image/jpeg", "image/png"] },
@@ -91,7 +100,12 @@ export async function POST(
       .limit(1);
     const storageFolder = existingFile?.objectKey.split("/")[1] || invoiceId;
     const objectKey = `invoices/${storageFolder}/${fileId}-${filename}`;
-    await uploadDocument(objectKey, bytes, contentType);
+    try {
+      await uploadDocument(objectKey, bytes, contentType);
+    } catch (error) {
+      console.error("No se pudo confirmar la carga en SharePoint; verificar la ruta:", objectKey);
+      throw error;
+    }
 
     try {
       const stateField = kind === "rejection_credit_note"
@@ -107,81 +121,65 @@ export async function POST(
         `${now} · ${user.name} (${user.role}) cargó ${filename}`,
         ...parseHistory(invoice.history),
       ]);
-      const [batchFileRows, batchEventRows] = await db.batch([
-        db.insert(invoiceFiles).values({
-          id: fileId,
-          invoiceId,
-          filename,
-          fileKind: kind,
-          contentType,
-          objectKey,
-          size: bytes.byteLength,
-        }).returning({ id: invoiceFiles.id, filename: invoiceFiles.filename }),
-        updateInvoiceWithEventQuery({
-          set: {
-            workflowState: updatedWorkflowState,
-            history,
-            updatedAt: now,
+      const eventRows = await insertInvoiceFileWithUpdateEventQuery({
+        id: fileId,
+        invoiceId,
+        filename,
+        fileKind: kind,
+        contentType,
+        objectKey,
+        size: bytes.byteLength,
+      }, {
+        set: {
+          workflowState: updatedWorkflowState,
+          history,
+          updatedAt: now,
+        },
+        where: eq(invoiceRecords.updatedAt, invoice.updatedAt),
+        event: {
+          type: kind === "payment_proof"
+            ? invoiceEventTypes.paymentProofUploaded
+            : invoiceEventTypes.documentUploaded,
+          actor: { email: user.email, name: user.name, role: user.role },
+          fromStage: invoice.stage,
+          fromRole: invoice.currentRole,
+          toStage: invoice.stage,
+          toRole: invoice.currentRole,
+          area: invoice.area || null,
+          occurredAt: new Date(now),
+          reason: `Se cargó ${filename}`,
+          origin: user.role === "Administrador" ? "admin" : "aplicativo",
+          metadata: {
+            fileId,
+            filename,
+            fileKind: kind,
+            contentType,
+            size: bytes.byteLength,
+            paymentBatchId: invoice.workflowState.paymentBatchId ?? null,
           },
-          where: and(
-            eq(invoiceRecords.id, invoiceId),
-            eq(invoiceRecords.updatedAt, invoice.updatedAt),
-          ),
-          event: {
-            type: kind === "payment_proof"
-              ? invoiceEventTypes.paymentProofUploaded
-              : invoiceEventTypes.documentUploaded,
-            actor: { email: user.email, name: user.name, role: user.role },
-            fromStage: invoice.stage,
-            fromRole: invoice.currentRole,
-            toStage: invoice.stage,
-            toRole: invoice.currentRole,
-            area: invoice.area || null,
-            occurredAt: new Date(now),
-            reason: `Se cargó ${filename}`,
-            origin: user.role === "Administrador" ? "admin" : "aplicativo",
-            metadata: {
-              fileId,
-              filename,
-              fileKind: kind,
-              contentType,
-              size: bytes.byteLength,
-              paymentBatchId: invoice.workflowState.paymentBatchId ?? null,
-            },
-          },
-        }),
-        db.execute(sql`
-          SELECT CASE WHEN EXISTS (
-            SELECT 1
-            FROM factura_eventos
-            WHERE factura_id = ${invoiceId}
-              AND metadata->>'fileId' = ${fileId}
-          ) THEN 1 ELSE CAST('factura-evento-no-registrado' AS integer) END
-        `),
-      ] as const);
-      if (!Array.isArray(batchFileRows) || batchFileRows.length !== 1 ||
-          !Array.isArray(batchEventRows) || batchEventRows.length !== 1) {
-        throw new Error("No fue posible registrar el archivo y su evento de auditoría.");
+        },
+      });
+      if (eventRows.length === 0) {
+        await cleanupUploadedFile(objectKey);
+        return Response.json({ error: "La factura cambió mientras se cargaba el documento. Actualiza la página e inténtalo de nuevo." }, { status: 409 });
       }
-      const savedFile = batchFileRows[0] as { id: string; filename: string };
 
       return Response.json({
-        id: savedFile.id,
-        filename: savedFile.filename,
-        url: `/api/inbox/files/${savedFile.id}`,
+        id: fileId,
+        filename,
+        url: `/api/inbox/files/${fileId}`,
       }, { status: 201 });
     } catch (error) {
-      await db.delete(invoiceFiles).where(eq(invoiceFiles.id, fileId));
-      try {
-        await deleteDocument(objectKey);
-      } catch {
-        // Keep the original persistence error; an orphan is safer than hiding the failure.
+      if (isRolledBackDatabaseError(error)) {
+        await cleanupUploadedFile(objectKey);
+      } else {
+        console.error("No se pudo confirmar el estado del archivo; verificar posible huérfano en SharePoint:", objectKey);
       }
       throw error;
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : "No fue posible guardar el documento.";
-    return Response.json({ error: message }, { status: 500 });
+    console.error("No fue posible guardar el documento:", error);
+    return Response.json({ error: "No fue posible guardar el documento. Actualiza la página y vuelve a intentarlo; si continúa el error, contacta al administrador." }, { status: 500 });
   }
 }
 

@@ -1,7 +1,8 @@
-import { and, desc, inArray, notLike } from "drizzle-orm"
+import { and, desc, DrizzleQueryError, inArray, notLike } from "drizzle-orm"
 import { getDb } from "@/db"
 import { requireApiUser } from "@/lib/api-auth"
 import { invoiceEvents, invoiceRecords } from "@/db/schema"
+import { databaseErrorCode } from "@/lib/db-errors"
 import { readDianWorkbook, type DianRow } from "@/lib/dian-xlsx"
 import { invoiceEventTypes } from "@/lib/invoice-event-types"
 import { isApplicationResponse, isSupportedDianDocument, normalizeNit } from "@/lib/dian-identifiers"
@@ -144,6 +145,10 @@ export async function POST(request: Request) {
       notRadicableRows: notRadicable.slice(0, 50),
     })
   } catch (error) {
+    if (error instanceof DrizzleQueryError || databaseErrorCode(error)) {
+      console.error("No fue posible conciliar el listado DIAN:", error)
+      return Response.json({ error: "No fue posible conciliar el listado DIAN. Inténtalo de nuevo o contacta al administrador." }, { status: 500 })
+    }
     const message = error instanceof Error ? error.message : "No fue posible leer el listado DIAN."
     return Response.json({ error: message }, { status: 400 })
   }

@@ -44,6 +44,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
+import { FeedbackToast } from "@/components/feedback-toast"
 import { downloadReportWorkbook } from "@/lib/export-xlsx"
 import { matchDianFilename, normalizeNit } from "@/lib/dian-identifiers"
 import { legalizationOrigin, type LegalizationReturnTarget } from "@/lib/legalization-routing"
@@ -577,7 +578,7 @@ export default function Home() {
   const [consultationStage, setConsultationStage] = useState<"Todos" | Role>("Todos")
   const [, setClockTick] = useState(0)
   const [mobileNav, setMobileNav] = useState(false)
-  const [toast, setToast] = useState("")
+  const [toast, setToast] = useState<{ message: string; type: "success" | "error" } | null>(null)
   const [notifications, setNotifications] = useState<WorkflowNotification[]>([])
   const [unreadCount, setUnreadCount] = useState(0)
   const [syncingMailbox, setSyncingMailbox] = useState(false)
@@ -712,9 +713,9 @@ export default function Home() {
     },
   ]
 
-  const showToast = useCallback((message: string) => {
-    setToast(message)
-    window.setTimeout(() => setToast(""), 3000)
+  const showToast = useCallback((message: string, type: "success" | "error" = "success") => {
+    setToast({ message, type })
+    window.setTimeout(() => setToast((current) => current?.message === message ? null : current), 3000)
   }, [])
 
   const hydrateNotifications = useCallback(async () => {
@@ -759,10 +760,12 @@ export default function Home() {
       }
       if (!response.ok) throw new Error(payload.error || `No fue posible consultar las facturas: HTTP ${response.status}.`)
       setInvoices(payload.invoices ?? [])
+      return true
     } catch (error) {
       const message = error instanceof Error ? error.message : "No fue posible consultar las facturas."
       console.error(message)
-      showToast(message)
+      showToast(message, "error")
+      return false
     }
   }, [showToast])
 
@@ -777,10 +780,10 @@ export default function Home() {
     })
     const payload = (await response.json()) as { error?: string }
     if (!response.ok) throw new Error(payload.error || "No fue posible guardar el documento.")
-    await hydratePersistedInvoices()
+    return hydratePersistedInvoices()
   }
 
-  async function syncMailbox(silent = false): Promise<{ processed: number; rejected: number; skipped: number } | null> {
+  async function syncMailbox(silent = false): Promise<{ processed: number; rejected: number; skipped: number; errors: number } | null> {
     if (syncingMailbox) return null
     setSyncingMailbox(true)
     try {
@@ -793,34 +796,35 @@ export default function Home() {
         rejected?: number
         skipped?: number
         omittedApplicationResponses?: number
+        errors?: string[]
         scannedFolders?: string[]
         synchronizedAt?: string
       } = {}
       try {
         payload = JSON.parse(responseText)
       } catch {
-        const plainMessage = responseText.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()
-        throw new Error(plainMessage.slice(0, 300) || `El servidor respondió con estado HTTP ${response.status}.`)
+        throw new Error(`No fue posible revisar el buzón (HTTP ${response.status}).`)
       }
       if (!response.ok) throw new Error(payload.error || "No fue posible revisar el buzón.")
-      await hydratePersistedInvoices()
+      const refreshed = await hydratePersistedInvoices()
       const processed = payload.processed ?? 0
       const rejected = payload.rejected ?? 0
       const skipped = payload.skipped ?? 0
       const omittedApplicationResponses = payload.omittedApplicationResponses ?? 0
+      const errors = payload.errors ?? []
       const scannedFolders = payload.scannedFolders?.join(" y ") || "Bandeja de entrada y Correo no deseado"
       setMailboxState({
         mailbox: payload.mailbox || "No configurado",
         configured: true,
-        message: `Se revisaron ${scannedFolders}. ${processed} factura${processed === 1 ? "" : "s"} nueva${processed === 1 ? "" : "s"}, ${skipped - omittedApplicationResponses} ya registrada${skipped - omittedApplicationResponses === 1 ? "" : "s"}${omittedApplicationResponses ? `, ${omittedApplicationResponses} ApplicationResponse omitido${omittedApplicationResponses === 1 ? "" : "s"}` : ""}${rejected ? ` y ${rejected} rechazada${rejected === 1 ? "" : "s"} por NIT o formato` : ""}.`,
+        message: `Se revisaron ${scannedFolders}. ${processed} factura${processed === 1 ? "" : "s"} nueva${processed === 1 ? "" : "s"}, ${skipped - omittedApplicationResponses} ya registrada${skipped - omittedApplicationResponses === 1 ? "" : "s"}${omittedApplicationResponses ? `, ${omittedApplicationResponses} ApplicationResponse omitido${omittedApplicationResponses === 1 ? "" : "s"}` : ""}${rejected ? ` y ${rejected} rechazada${rejected === 1 ? "" : "s"} por NIT o formato` : ""}.${errors.length ? ` No se pudieron procesar: ${errors.join(" · ")}` : ""}`,
         lastSyncAt: payload.synchronizedAt || new Date().toISOString(),
       })
-      if (!silent) showToast("Buzón sincronizado correctamente.")
-      return { processed, rejected, skipped }
+      if (!silent) showToast(!refreshed ? "El buzón se revisó, pero no fue posible actualizar la bandeja." : errors.length ? "Algunos documentos del buzón no pudieron procesarse." : "Buzón sincronizado correctamente.", !refreshed || errors.length ? "error" : "success")
+      return { processed, rejected, skipped, errors: errors.length + (refreshed ? 0 : 1) }
     } catch (error) {
       const message = error instanceof Error ? error.message : "No fue posible revisar el buzón."
       setMailboxState((current) => ({ ...current, configured: false, message }))
-      if (!silent) showToast(message)
+      if (!silent) showToast(message, "error")
       return null
     } finally {
       setSyncingMailbox(false)
@@ -869,7 +873,7 @@ export default function Home() {
         setApprovers(users)
         setActiveUserProfile(payload.profile ?? { area: "", costCenter: "" })
       })
-      .catch(() => showToast("No fue posible cargar la configuración de usuarios."))
+      .catch(() => showToast("No fue posible cargar la configuración de usuarios.", "error"))
   }, [session?.user?.email, showToast])
 
   async function switchRole(nextRole: string) {
@@ -882,7 +886,7 @@ export default function Home() {
       setSelectedPaymentInvoiceIds([])
       await hydratePersistedInvoices()
     } catch {
-      showToast("No fue posible cambiar de rol.")
+      showToast("No fue posible cambiar de rol.", "error")
     } finally {
       setSwitchingRole(false)
     }
@@ -900,11 +904,17 @@ export default function Home() {
       const response = await fetch("/api/dian/conciliate", { method: "POST", body: form, cache: "no-store" })
       const payload = (await response.json()) as DianConciliationResult & { error?: string }
       if (!response.ok) throw new Error(payload.error || "No fue posible leer el listado DIAN.")
-      await hydratePersistedInvoices()
+      const refreshed = await hydratePersistedInvoices()
       setDianResult({ ...payload, radicatedNow: mailboxSync?.processed ?? 0 })
-      showToast("Listado DIAN conciliado correctamente.")
+      if (!refreshed) {
+        showToast("Listado DIAN conciliado, pero no fue posible actualizar la bandeja.", "error")
+      } else if (mailboxState.configured && (!mailboxSync || mailboxSync.errors > 0)) {
+        showToast("Listado DIAN conciliado, pero no se pudieron procesar todos los documentos del buzón.", "error")
+      } else {
+        showToast("Listado DIAN conciliado correctamente.")
+      }
     } catch (error) {
-      showToast(error instanceof Error ? error.message : "No fue posible conciliar el listado DIAN.")
+      showToast(error instanceof Error ? error.message : "No fue posible conciliar el listado DIAN.", "error")
     } finally {
       setDianLoading(false)
       const input = document.getElementById("dian-upload") as HTMLInputElement | null
@@ -1027,8 +1037,12 @@ export default function Home() {
       const response = await fetch("/api/invoices", { method: "POST", body: form, cache: "no-store" })
       const payload = await response.json() as { id?: string; error?: string }
       if (!response.ok) throw new Error(payload.error || "No fue posible registrar la factura.")
-      await hydratePersistedInvoices()
+      const refreshed = await hydratePersistedInvoices()
       setInvoiceEditor(null)
+      if (!refreshed) {
+        showToast("Factura registrada, pero no fue posible actualizar la bandeja.", "error")
+        return
+      }
       if (role === "Radicador") {
         setActiveTab("Entrada automática")
         setExpandedId(payload.id ?? null)
@@ -1055,9 +1069,9 @@ export default function Home() {
     })
     const payload = await response.json() as { error?: string }
     if (!response.ok) throw new Error(payload.error || "No fue posible guardar los cambios.")
-    await hydratePersistedInvoices()
+    const refreshed = await hydratePersistedInvoices()
     setInvoiceEditor(null)
-    showToast("Información actualizada; los nombres en SharePoint quedaron sincronizados.")
+    showToast(refreshed ? "Información actualizada; los nombres en SharePoint quedaron sincronizados." : "Información guardada, pero no fue posible actualizar la bandeja.", refreshed ? "success" : "error")
   }
 
   function renderDianMissingRows() {
@@ -1155,7 +1169,7 @@ export default function Home() {
       }, "informe-conciliacion-dian.xlsx")
       showToast("Informe de conciliación descargado.")
     } catch (error) {
-      showToast(error instanceof Error ? `No fue posible generar el informe: ${error.message}` : "No fue posible generar el informe.")
+      showToast(error instanceof Error ? `No fue posible generar el informe: ${error.message}` : "No fue posible generar el informe.", "error")
     }
   }
 
@@ -1215,18 +1229,19 @@ export default function Home() {
     }).then(async (response) => {
       const payload = await response.json() as { error?: string; warnings?: string[] }
       if (!response.ok) throw new Error(payload.error || "No fue posible guardar el cambio.")
-      await hydratePersistedInvoices()
-      showToast(payload.warnings?.length ? `${message} ${payload.warnings.join(" ")}` : message)
+      const refreshed = await hydratePersistedInvoices()
+      const warning = [payload.warnings?.join(" "), !refreshed ? "No fue posible actualizar la bandeja." : ""].filter(Boolean).join(" ")
+      showToast(warning ? `${message} ${warning}` : message, warning ? "error" : "success")
     }).catch((error: unknown) => {
       void hydratePersistedInvoices()
-      showToast(error instanceof Error ? error.message : "No fue posible confirmar el cambio. Se actualizó la bandeja para verificar su estado.")
+      showToast(error instanceof Error ? error.message : "No fue posible confirmar el cambio. Se actualizó la bandeja para verificar su estado.", "error")
     })
   }
 
   function assignInvoice() {
     if (!selected) return
     if (!matchesRecipientNit(selected.recipientNit)) {
-      showToast("No se puede radicar: el NIT destinatario no coincide.")
+      showToast("No se puede radicar: el NIT destinatario no coincide.", "error")
       return
     }
     if (assignment === "__legalizaciones__") {
@@ -1244,12 +1259,12 @@ export default function Home() {
 
   function sendToAccounting() {
     if (!selected || !approvalObservationDraft.trim()) {
-      showToast("Escribe una observación antes de aprobar y enviar a Contabilidad.")
+      showToast("Escribe una observación antes de aprobar y enviar a Contabilidad.", "error")
       return
     }
     const isCreditNote = (selected?.documentType || "").toLowerCase().includes("nota")
     if (isCreditNote && (!relatedDocumentDraft.trim() || !documentReasonDraft.trim())) {
-      showToast("Para una nota crédito registra la factura relacionada y el motivo del ajuste.")
+      showToast("Para una nota crédito registra la factura relacionada y el motivo del ajuste.", "error")
       return
     }
     const observation = {
@@ -1275,22 +1290,26 @@ export default function Home() {
 
   async function submitDecision() {
     if (!decisionMode || !decisionReasonCategory || !decisionReason.trim()) {
-      showToast("Selecciona una categoría y escribe el motivo para continuar.")
+      showToast("Selecciona una categoría y escribe el motivo para continuar.", "error")
       return
     }
     if (decisionMode === "rejection") {
       if (!selected || (!selected.rejectionCreditNote && !rejectionCreditNoteUpload)) {
-        showToast("Adjunta la nota crédito en PDF antes de enviar a rechazo manual.")
+        showToast("Adjunta la nota crédito en PDF antes de enviar a rechazo manual.", "error")
         return
       }
       if (rejectionCreditNoteUpload) {
         setSavingFile(true)
         try {
-          await uploadInvoiceFile(selected.id, rejectionCreditNoteUpload, "rejection_credit_note")
+          const refreshed = await uploadInvoiceFile(selected.id, rejectionCreditNoteUpload, "rejection_credit_note")
           setRejectionCreditNoteDraft("")
           setRejectionCreditNoteUpload(null)
+          if (!refreshed) {
+            showToast("Nota crédito guardada, pero no fue posible actualizar la bandeja.", "error")
+            return
+          }
         } catch (error) {
-          showToast(error instanceof Error ? error.message : "No fue posible guardar la nota crédito.")
+          showToast(error instanceof Error ? error.message : "No fue posible guardar la nota crédito.", "error")
           return
         } finally {
           setSavingFile(false)
@@ -1333,7 +1352,7 @@ export default function Home() {
     if (decisionMode === "returnFromLegalizations") {
       const target = legalizationOrigin(selected?.workflowVisits) || legalizationReturnTarget
       if (!target) {
-        showToast("Selecciona la bandeja a la que deseas devolver el expediente.")
+        showToast("Selecciona la bandeja a la que deseas devolver el expediente.", "error")
         return
       }
       updateSelected(
@@ -1365,7 +1384,7 @@ export default function Home() {
   function saveCausation() {
     const causationDocument = normalizeCausationDocument(causationDraft)
     if (!causationDocument) {
-      showToast("Usa el formato prefijo-número, por ejemplo CP-12345, FP-12345 o CF-12345.")
+      showToast("Usa el formato prefijo-número, por ejemplo CP-12345, FP-12345 o CF-12345.", "error")
       return
     }
     updateSelected(
@@ -1376,7 +1395,7 @@ export default function Home() {
 
   function sendToPaymentPreparation() {
     if (!selected?.causationDocument || !normalizeCausationDocument(selected.causationDocument)) {
-      showToast("Guarda el documento de causación con formato prefijo-número antes de enviar.")
+      showToast("Guarda el documento de causación con formato prefijo-número antes de enviar.", "error")
       return
     }
     updateSelected(
@@ -1429,11 +1448,11 @@ export default function Home() {
   async function createPaymentBatch() {
     const invoiceIds = selectedPaymentInvoices.map((invoice) => invoice.id)
     if (invoiceIds.length === 0 || invoiceIds.length > 500) {
-      showToast("Selecciona entre 1 y 500 documentos de Preparación de pago para crear el lote.")
+      showToast("Selecciona entre 1 y 500 documentos de Preparación de pago para crear el lote.", "error")
       return
     }
     if (!paymentBatchDate) {
-      showToast("Selecciona la fecha de pago del lote.")
+      showToast("Selecciona la fecha de pago del lote.", "error")
       return
     }
     setCreatingPaymentBatch(true)
@@ -1447,10 +1466,10 @@ export default function Home() {
       if (!response.ok) throw new Error(payload.error || "No fue posible crear el lote de pago.")
       setSelectedPaymentInvoiceIds([])
       setExpandedId(null)
-      await hydratePersistedInvoices()
-      showToast(`Lote ${payload.batchId} creado para ${formatDate(paymentBatchDate)}. ${payload.invoiceCount ?? invoiceIds.length} documentos enviados a Aprobación de pago.`)
+      const refreshed = await hydratePersistedInvoices()
+      showToast(refreshed ? `Lote ${payload.batchId} creado para ${formatDate(paymentBatchDate)}. ${payload.invoiceCount ?? invoiceIds.length} documentos enviados a Aprobación de pago.` : "Lote creado, pero no fue posible actualizar la bandeja.", refreshed ? "success" : "error")
     } catch (error) {
-      showToast(error instanceof Error ? error.message : "No fue posible crear el lote de pago.")
+      showToast(error instanceof Error ? error.message : "No fue posible crear el lote de pago.", "error")
     } finally {
       setCreatingPaymentBatch(false)
     }
@@ -1467,7 +1486,7 @@ export default function Home() {
     if (!selected) return
     const isCreditNote = (selected.documentType || "").toLowerCase().includes("nota")
     if (isCreditNote && (!relatedDocumentDraft.trim() || !documentReasonDraft.trim())) {
-      showToast("Para una nota crédito registra la factura relacionada y el motivo del ajuste.")
+      showToast("Para una nota crédito registra la factura relacionada y el motivo del ajuste.", "error")
       return
     }
     updateSelected(
@@ -1481,7 +1500,7 @@ export default function Home() {
 
   function confirmLegalization() {
     if (!legalizationDraft.trim()) {
-      showToast("Escribe el documento de legalización antes de enviar a Archivo.")
+      showToast("Escribe el documento de legalización antes de enviar a Archivo.", "error")
       return
     }
     updateSelected(
@@ -1499,17 +1518,17 @@ export default function Home() {
 
   async function savePaymentProof() {
     if (!paymentProofUpload || !selected) {
-      showToast("Selecciona el comprobante de pago.")
+      showToast("Selecciona el comprobante de pago.", "error")
       return
     }
     setSavingFile(true)
     try {
-      await uploadInvoiceFile(selected.id, paymentProofUpload, "payment_proof")
+      const refreshed = await uploadInvoiceFile(selected.id, paymentProofUpload, "payment_proof")
       setPaymentProofDraft("")
       setPaymentProofUpload(null)
-      showToast("Comprobante de pago guardado en SharePoint.")
+      showToast(refreshed ? "Comprobante de pago guardado en SharePoint." : "Comprobante guardado, pero no fue posible actualizar la bandeja.", refreshed ? "success" : "error")
     } catch (error) {
-      showToast(error instanceof Error ? error.message : "No fue posible guardar el comprobante.")
+      showToast(error instanceof Error ? error.message : "No fue posible guardar el comprobante.", "error")
     } finally {
       setSavingFile(false)
     }
@@ -1517,7 +1536,7 @@ export default function Home() {
 
   function archivePaidInvoice() {
     if (!selected?.paymentProof) {
-      showToast("Adjunta y guarda el comprobante antes de archivar.")
+      showToast("Adjunta y guarda el comprobante antes de archivar.", "error")
       return
     }
     updateSelected({ stage: "Archivada" }, "Pago confirmado y expediente archivado.")
@@ -1525,7 +1544,7 @@ export default function Home() {
 
   function addComment() {
     if (!commentDraft.trim()) {
-      showToast("Escribe un comentario.")
+      showToast("Escribe un comentario.", "error")
       return
     }
     if (!selected) return
@@ -1549,24 +1568,24 @@ export default function Home() {
 
   async function saveSupport() {
     if (!supportDraft || !selected) {
-      showToast("Selecciona un archivo de soporte.")
+      showToast("Selecciona un archivo de soporte.", "error")
       return
     }
     const currentSupportFiles = selected.supportFiles ?? []
     if (selected.sourceFiles.length + currentSupportFiles.length >= 6) {
-      showToast("Este expediente ya tiene el máximo de seis archivos.")
+      showToast("Este expediente ya tiene el máximo de seis archivos.", "error")
       return
     }
     setSavingFile(true)
     try {
-      await uploadInvoiceFile(selected.id, supportDraft, "support")
+      const refreshed = await uploadInvoiceFile(selected.id, supportDraft, "support")
       setSupportDraft(null)
       setPdfZoom(1)
       const input = document.getElementById("support-" + selected.id) as HTMLInputElement | null
       if (input) input.value = ""
-      showToast("Soporte guardado en SharePoint.")
+      showToast(refreshed ? "Soporte guardado en SharePoint." : "Soporte guardado, pero no fue posible actualizar la bandeja.", refreshed ? "success" : "error")
     } catch (error) {
-      showToast(error instanceof Error ? error.message : "No fue posible guardar el soporte.")
+      showToast(error instanceof Error ? error.message : "No fue posible guardar el soporte.", "error")
     } finally {
       setSavingFile(false)
     }
@@ -1620,7 +1639,7 @@ export default function Home() {
       }, "relacion-facturas-recibidas-inversora-arcilaza.xlsx")
       showToast("Relación para Excel descargada.")
     } catch (error) {
-      showToast(error instanceof Error ? `No fue posible generar la relación: ${error.message}` : "No fue posible generar la relación.")
+      showToast(error instanceof Error ? `No fue posible generar la relación: ${error.message}` : "No fue posible generar la relación.", "error")
     }
   }
 
@@ -2832,7 +2851,7 @@ export default function Home() {
           onSave={saveInvoiceDraft}
         />
       )}
-      {toast && <div role="status" className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-xl bg-[#0d2833] px-4 py-3 text-sm font-medium text-white shadow-[0_14px_35px_rgb(13_40_51/25%)]"><Check className="size-4 text-[#6ed1c2]" />{toast}</div>}
+      {toast && <FeedbackToast {...toast} />}
     </main>
   )
 }

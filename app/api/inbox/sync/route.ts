@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, DrizzleQueryError, eq, sql } from "drizzle-orm";
 import { unzipSync, strFromU8 } from "fflate";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
@@ -7,12 +7,25 @@ import { accountCollectionFilenameBase, invoiceFilenameBase } from "@/lib/docume
 import { getMicrosoftGraphToken } from "@/lib/microsoft-graph";
 import { normalizeZip64EntryHeaders } from "@/lib/zip64";
 import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery, updateInvoiceWithEvent } from "@/lib/invoice-events";
+import { databaseErrorCode } from "@/lib/db-errors";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { normalizeNit } from "@/lib/dian-identifiers";
 import { inspectReceivedDocument } from "@/lib/received-document-xml";
 import { documentCounters, ingestionMessages, invoiceFiles, invoiceRecords } from "@/db/schema";
 
 const expectedRecipientNit = "901373083";
+
+async function registerUploadedInboxFile(
+  values: Parameters<typeof insertInvoiceFileWithEventQuery>[0],
+  event: Parameters<typeof insertInvoiceFileWithEventQuery>[1],
+) {
+  try {
+    await insertInvoiceFileWithEventQuery(values, event);
+  } catch (error) {
+    console.error("Verificar el archivo del buzón en SharePoint tras el fallo de registro:", values.objectKey);
+    throw error;
+  }
+}
 
 type GraphMessage = {
   id: string;
@@ -443,7 +456,7 @@ async function ingestZip(
     const objectKey = `invoices/${storageFolder}/${isPrimaryDocument ? filename : `${id}-${filename}`}`;
     const contentType = file.kind === "pdf" ? "application/pdf" : file.kind === "xml" ? "application/xml" : "application/octet-stream";
     await uploadDocument(objectKey, file.content, contentType);
-    await insertInvoiceFileWithEventQuery({
+    await registerUploadedInboxFile({
       id,
       invoiceId,
       filename,
@@ -551,9 +564,24 @@ async function ingestSupport(
       },
     });
   } else if (!existing.internalNumber) {
-    await db.update(invoiceRecords)
-      .set({ number: internalNumber, internalNumber, updatedAt: new Date().toISOString() })
-      .where(eq(invoiceRecords.id, invoiceId));
+    const now = new Date();
+    const [updated] = await updateInvoiceWithEvent({
+      set: { number: internalNumber, internalNumber, updatedAt: now.toISOString() },
+      where: and(eq(invoiceRecords.id, invoiceId), eq(invoiceRecords.updatedAt, existing.updatedAt)),
+      event: {
+        type: invoiceEventTypes.invoiceUpdated,
+        actor: { email: null, name: "Recepción automática", role: "Sistema" },
+        fromStage: existing.stage,
+        fromRole: existing.currentRole,
+        toStage: existing.stage,
+        toRole: existing.currentRole,
+        area: existing.area || null,
+        occurredAt: now,
+        reason: "Consecutivo de cuenta de cobro actualizado desde el buzón.",
+        metadata: { source: "correo", messageId: message.id, attachmentId: attachment.id },
+      },
+    });
+    if (!updated) throw new Error("El expediente cambió durante la actualización de metadatos. Inténtalo nuevamente.");
   }
 
   if (!isDocumentStorageConfigured()) throw new Error("El almacenamiento de documentos no está configurado.");
@@ -567,7 +595,7 @@ async function ingestSupport(
     const objectKey = `invoices/${storageFolder}/${filename}`;
     const contentType = file.kind === "pdf" ? "application/pdf" : file.kind === "xml" ? "application/xml" : "application/octet-stream";
     await uploadDocument(objectKey, file.content, contentType);
-    await insertInvoiceFileWithEventQuery({
+    await registerUploadedInboxFile({
       id,
       invoiceId,
       filename,
@@ -757,7 +785,11 @@ export async function POST(request: Request) {
               }
               else processed += 1;
             } catch (error) {
-              const messageText = error instanceof Error ? error.message : "No fue posible procesar el archivo adjunto.";
+              const isDatabaseError = error instanceof DrizzleQueryError || Boolean(databaseErrorCode(error));
+              if (isDatabaseError) console.error("No fue posible procesar el adjunto en la base de datos:", error);
+              const messageText = isDatabaseError
+                ? "No fue posible registrar el adjunto. Inténtalo de nuevo o contacta al administrador."
+                : error instanceof Error ? error.message : "No fue posible procesar el archivo adjunto.";
               errors.push(`${attachment.name}: ${messageText}`);
               await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo-adjunto", "error", messageText, null);
             }
@@ -779,7 +811,11 @@ export async function POST(request: Request) {
       synchronizedAt: new Date().toISOString(),
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "No fue posible sincronizar el buzón.";
+    const isDatabaseError = error instanceof DrizzleQueryError || Boolean(databaseErrorCode(error));
+    if (isDatabaseError) console.error("No fue posible sincronizar el buzón:", error);
+    const message = isDatabaseError
+      ? "No fue posible sincronizar el buzón. Inténtalo de nuevo o contacta al administrador."
+      : error instanceof Error ? error.message : "No fue posible sincronizar el buzón.";
     return Response.json({ error: message, mailbox }, { status: 502 });
   }
 }

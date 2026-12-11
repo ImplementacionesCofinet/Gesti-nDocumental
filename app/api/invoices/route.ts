@@ -1,7 +1,7 @@
 import { and, desc, eq, gte, inArray, notLike, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
-import { deleteDocument, isDocumentStorageConfigured, uploadDocument } from "@/lib/document-storage";
+import { isDocumentStorageConfigured, uploadDocument } from "@/lib/document-storage";
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
 import { areaForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
@@ -176,8 +176,8 @@ export async function GET() {
 
     return Response.json({ invoices, persistent: true });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "No fue posible consultar las facturas almacenadas.";
-    return Response.json({ error: message, invoices: [], persistent: false }, { status: 500 });
+    console.error("No fue posible consultar las facturas almacenadas:", error);
+    return Response.json({ error: "No fue posible consultar las facturas. Inténtalo de nuevo o contacta al administrador.", invoices: [], persistent: false }, { status: 500 });
   }
 }
 
@@ -271,7 +271,7 @@ export async function POST(request: Request) {
     };
 
     await uploadDocument(uploadedObjectKey, bytes, "application/pdf");
-    await insertInvoiceWithEventQuery({
+    const invoiceQuery = insertInvoiceWithEventQuery({
       id: invoiceId,
       sourceKey: `manual:${invoiceId}`,
       number,
@@ -310,7 +310,7 @@ export async function POST(request: Request) {
         fileId,
       },
     });
-    await insertInvoiceFileWithEventQuery({
+    const fileQuery = insertInvoiceFileWithEventQuery({
       id: fileId,
       invoiceId,
       filename: `${baseName}.pdf`,
@@ -327,25 +327,13 @@ export async function POST(request: Request) {
       toRole: "Radicador",
       metadata: { filename: `${baseName}.pdf`, fileKind: "pdf", source: "manual" },
     });
+    await db.batch([invoiceQuery, fileQuery]);
 
     return Response.json({ id: invoiceId }, { status: 201 });
   } catch (error) {
-    if (uploadedObjectKey) {
-      try {
-        await deleteDocument(uploadedObjectKey);
-      } catch (cleanupError) {
-        console.error("No fue posible limpiar el PDF de una factura manual fallida:", cleanupError);
-      }
-    }
-    if (invoiceId) {
-      try {
-        await getDb().delete(invoiceRecords).where(eq(invoiceRecords.id, invoiceId));
-      } catch (cleanupError) {
-        console.error("No fue posible limpiar el registro manual fallido:", cleanupError);
-      }
-    }
-    const message = error instanceof Error ? error.message : "No fue posible registrar la factura manualmente.";
-    return Response.json({ error: message }, { status: 500 });
+    if (uploadedObjectKey) console.error("Verificar el PDF en SharePoint tras el fallo de radicación:", uploadedObjectKey);
+    console.error("No fue posible registrar la factura manualmente:", error);
+    return Response.json({ error: "No fue posible registrar la factura. Inténtalo de nuevo o contacta al administrador." }, { status: 500 });
   }
 }
 

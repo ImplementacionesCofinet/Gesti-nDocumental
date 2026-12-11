@@ -761,7 +761,7 @@ export async function PATCH(
     return Response.json({ id: updated.invoiceId, workflowState, history, warnings });
   } catch (error) {
     if (error instanceof DrizzleQueryError) {
-      console.error("No fue posible actualizar la factura en la base de datos:", error.cause instanceof Error ? error.cause.name : "error desconocido");
+      console.error("No fue posible actualizar la factura en la base de datos:", error.cause ?? error);
       return Response.json({ error: "No fue posible actualizar la factura. Inténtalo de nuevo o contacta al administrador." }, { status: 500 });
     }
     const message = error instanceof Error ? error.message : "No fue posible actualizar la factura.";

@@ -53,18 +53,13 @@ El reporte DIAN y la carga masiva omiten `Application response`; la sincronizaci
 
 ## Base de datos
 
-La migración PostgreSQL inicial y el cambio incremental se encuentran en `drizzle/postgres/`. Tras crear Neon, configura `DATABASE_URL` y aplica las migraciones una sola vez:
-
-```sh
-pnpm install --frozen-lockfile
-pnpm db:migrate
-```
+Las migraciones PostgreSQL se encuentran en `drizzle/postgres/`. **No ejecutes el migrador a ciegas**: en una base vacía, `0008` intenta crear una clave foránea antes de su índice único y falla; en producción se encontraron objetos de 0010 y 0011 sin historial de Drizzle. Es necesario reconciliar primero el historial y corregir el procedimiento con respaldo y autorización.
 
 En la base de producción existente, cuyo esquema inicial se creó manualmente, no ejecutes de nuevo las migraciones `0000` a `0002`. Aplica únicamente `drizzle/postgres/0003_curvy_cargill.sql` desde Neon SQL Editor antes de desplegar esta versión; crea `app_users` e inicializa las cuentas administradoras/operativas acordadas.
 
-Para una base que ya tiene aplicadas las migraciones hasta `0005_vengeful_midnight.sql`, aplica en orden las migraciones `0006_last_vengeance.sql` a `0009_condemned_banshee.sql` desde Neon SQL Editor. Estas crean el registro persistente de lotes y sus documentos asociados.
+Las migraciones `0006_last_vengeance.sql` a `0009_condemned_banshee.sql` crean el registro persistente de lotes y sus documentos asociados. No las ejecutes sin resolver antes el problema de orden de 0008 y verificar el estado existente.
 
-La migración `0010_rename_return_category.sql` actualiza el motivo histórico «Mala asignación» a «Área no corresponde» y guarda los estados originales afectados en `migration_0010_return_category_backup`. Las migraciones `0010` y `0011_factura_eventos.sql` deben aplicarse en producción con el migrador de Drizzle después de la limpieza de la Fase 0 y antes de desplegar código de la Fase 1B. No publiques ese código hasta confirmar que ambas migraciones están aplicadas.
+La migración `0010_rename_return_category.sql` actualiza el motivo histórico «Mala asignación» a «Área no corresponde» y guarda los estados originales afectados en `migration_0010_return_category_backup`. La migración `0011_factura_eventos.sql` crea la bitácora. Antes de ejecutar cualquiera de ellas, reconcilia el esquema y el historial de la base de destino.
 
 Antes de ejecutar el migrador, respalda la base, pausa las escrituras y consulta el registro de Drizzle en la base de producción:
 
@@ -88,13 +83,21 @@ pnpm db:migrate
 
 El comando aplica todas las migraciones posteriores a la última marca, no solo una seleccionada; con el estado verificado anterior ejecutará 0010 y 0011 en orden. No lo ejecutes desde builds ni despliegues automáticos. Si falla, no lo repitas sin revisar el esquema y el registro, porque Neon HTTP puede dejar cambios parciales.
 
-Después, confirma que el registro contiene las marcas `1796949770000` y `1796953367803`, que existe `migration_0010_return_category_backup` y que 0011 creó `factura_eventos`, sus índices y el trigger `factura_eventos_append_only`. Solo entonces se puede desplegar el código de la Fase 1B. No se han aplicado estas migraciones en producción.
+Después, confirma que el registro contiene las marcas `1796949770000` y `1796953367803`, que existe `migration_0010_return_category_backup` y que 0011 creó `factura_eventos`, sus índices y el trigger `factura_eventos_append_only`. En la última revisión de producción existían los objetos de 0010 y 0011, pero no el historial; su estado completo debe reconciliarse antes de ejecutar migraciones.
 
 Para revertirla, pausa la aplicación y ejecuta completo `drizzle/rollback/0010_rename_return_category.sql` como una sola sesión. La reversión conserva otros cambios y eventos añadidos, pero se detiene si alguno de los eventos o categorías migrados fue modificado o desplazado; en ese caso, revisa el conflicto y el respaldo antes de proceder. Si la migración se aplicó mediante Drizzle, también debe ajustarse el registro de migraciones de Drizzle de forma controlada antes de volver a aplicarla; el SQL de reversión no lo modifica.
 
 La reversión de `0011` está en `drizzle/rollback/0011_factura_eventos.sql`; elimina la bitácora y sus eventos, por lo que requiere respaldo, pausa de la aplicación y autorización. Si las migraciones se aplicaron mediante Drizzle, la reversión del SQL no actualiza el registro de Drizzle y este debe reconciliarse de forma controlada antes de volver a aplicar.
 
 El trigger bloquea `UPDATE` y `DELETE` sobre los eventos salvo que la sesión de mantenimiento ejecute `SET LOCAL app.mantenimiento_eventos = 'on'` dentro de una transacción. La aplicación no activa esa variable. Toda operación de mantenimiento debe estar autorizada y ser explícita.
+
+Las pruebas de eventos con PostgreSQL requieren una base local **vacía y desechable** llamada `invoice_events_test` (opcionalmente con sufijo numérico). Crean tablas y datos de prueba; nunca deben apuntar a producción. Con `EVENTS_TEST_DATABASE_URL` configurada para esa base, se ejecutan con:
+
+```sh
+pnpm exec tsx --test --experimental-test-module-mocks tests/invoice-events-postgres.test.mjs
+```
+
+La prueba omite 0008 porque su orden de creación falla en PostgreSQL y 0009 elimina los dos objetos afectados; no valida el proceso completo de migración.
 
 Después de terminar la limpieza y aplicar 0010 y 0011, revisa el backfill de arranque. El comando usa `--dry-run` por defecto y no escribe; para ejecutarlo explícitamente:
 

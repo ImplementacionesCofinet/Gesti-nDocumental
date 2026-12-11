@@ -1,4 +1,4 @@
-import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, eq, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core/query-builders/update";
 import { getDb } from "@/db";
 import { invoiceEvents, invoiceFiles, invoiceRecords } from "@/db/schema";
@@ -106,6 +106,35 @@ export function insertInvoiceFileWithEventQuery(
     .insert(invoiceEvents)
     .select(eventSelect(
       event,
+      insertedFile.invoiceId,
+      insertedFile,
+      sql`jsonb_build_object('fileId', ${insertedFile.id})`,
+    ))
+    .returning({ invoiceId: invoiceEvents.invoiceId });
+}
+
+export function insertInvoiceFileWithUpdateEventQuery(
+  values: typeof invoiceFiles.$inferInsert,
+  update: InvoiceUpdateEventInput,
+) {
+  const db = getDb();
+  const updatedInvoice = db.$with("updated_invoice").as(
+    db.update(invoiceRecords)
+      .set(update.set)
+      .where(and(eq(invoiceRecords.id, values.invoiceId), update.where))
+      .returning({ id: invoiceRecords.id }),
+  );
+  const insertedFile = db.$with("inserted_file").as(
+    db.insert(invoiceFiles).select(sql`
+      SELECT ${values.id}, ${updatedInvoice.id}, ${values.filename}, ${values.fileKind},
+        ${values.contentType}, ${values.objectKey}, ${values.size ?? 0}, CURRENT_TIMESTAMP::text
+      FROM ${updatedInvoice}
+    `).returning({ id: invoiceFiles.id, invoiceId: invoiceFiles.invoiceId }),
+  );
+  return db.with(updatedInvoice, insertedFile)
+    .insert(invoiceEvents)
+    .select(eventSelect(
+      update.event,
       insertedFile.invoiceId,
       insertedFile,
       sql`jsonb_build_object('fileId', ${insertedFile.id})`,
