@@ -6,6 +6,8 @@ import type { AppRole } from "@/lib/api-auth";
 import { invoiceFiles, invoiceRecords, paymentBatchItems, workflowNotifications } from "@/db/schema";
 import { updateInvoiceWithEvent } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
+import { normalizeNit } from "@/lib/dian-identifiers";
+import { legalizationOrigin } from "@/lib/legalization-routing";
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { renameInvoiceStorage } from "@/lib/document-storage";
 import { sendMicrosoftGraphMail } from "@/lib/microsoft-graph";
@@ -41,7 +43,7 @@ const workflowFieldsByRole: Record<AppRole, Set<string>> = {
     "stage", "currentRole", "treasuryReturnReason", "returnReasonCategory", "comments", "lastMovement",
   ]),
   Legalizaciones: new Set([
-    "stage", "assignedTo", "legalizationDocument", "comments", "lastMovement",
+    "stage", "currentRole", "assignedTo", "legalizationDocument", "legalizationReturnReason", "returnReasonCategory", "comments", "lastMovement",
   ]),
   "Rechazos DIAN manuales": new Set([
     "stage", "comments", "lastMovement",
@@ -67,14 +69,14 @@ const validReturnCategories = new Set([
 const causationDocumentPattern = /^[A-Z]{2,5}-\d+(?:-\d+)*$/;
 const allowedTransitions: Record<AppRole, Set<AppRole>> = {
   Administrador: new Set(validRoles),
-  Radicador: new Set(["Aprobador"]),
+  Radicador: new Set(["Aprobador", "Legalizaciones"]),
   Aprobador: new Set(["Radicador", "Contabilidad", "Rechazos DIAN manuales"]),
   Contabilidad: new Set(["Aprobador", "Preparación de pago", "Legalizaciones"]),
   "Consulta global": new Set(["Preparación de pago", "Tesorería"]),
   "Aprobación de pago": new Set(["Preparación de pago", "Tesorería"]),
   "Preparación de pago": new Set(),
   Tesorería: new Set(["Contabilidad"]),
-  Legalizaciones: new Set(),
+  Legalizaciones: new Set(["Radicador", "Contabilidad"]),
   "Rechazos DIAN manuales": new Set(),
 };
 const stagesByRole: Record<AppRole, Set<string>> = {
@@ -222,10 +224,10 @@ export async function PATCH(
         if (field === "prefix") documentUpdates.prefix = cleaned;
         if (field === "folio") documentUpdates.folio = cleaned;
         if (field === "supplier") documentUpdates.supplier = cleaned;
-        if (field === "supplierNit") documentUpdates.supplierNit = cleaned;
+        if (field === "supplierNit") documentUpdates.supplierNit = normalizeNit(cleaned);
         if (field === "dueSource") documentUpdates.dueSource = cleaned;
         if (field === "recipientName") documentUpdates.recipientName = cleaned;
-        if (field === "recipientNit") documentUpdates.recipientNit = cleaned;
+        if (field === "recipientNit") documentUpdates.recipientNit = normalizeNit(cleaned);
         if (field === "documentType") documentUpdates.documentType = cleaned;
         if (field === "description") documentUpdates.description = cleaned;
         if (field === "paymentTerm") documentUpdates.paymentTerm = cleaned || null;
@@ -240,18 +242,18 @@ export async function PATCH(
       }
     }
     const identityChanged =
-      (documentUpdates.supplierNit ?? invoice.supplierNit).toLowerCase() !== invoice.supplierNit.toLowerCase() ||
+      normalizeNit(documentUpdates.supplierNit ?? invoice.supplierNit) !== normalizeNit(invoice.supplierNit) ||
       (documentUpdates.prefix ?? invoice.prefix).toLowerCase() !== invoice.prefix.toLowerCase() ||
       (documentUpdates.folio ?? invoice.folio).toLowerCase() !== invoice.folio.toLowerCase() ||
       (documentUpdates.cufe ?? invoice.cufe ?? "").toLowerCase() !== (invoice.cufe ?? "").toLowerCase();
     if (canEditInvoice && identityChanged) {
-      const supplierNit = documentUpdates.supplierNit ?? invoice.supplierNit;
+      const supplierNit = normalizeNit(documentUpdates.supplierNit ?? invoice.supplierNit);
       const prefix = documentUpdates.prefix ?? invoice.prefix;
       const folio = documentUpdates.folio ?? invoice.folio;
       const cufe = documentUpdates.cufe ?? invoice.cufe ?? "";
       const duplicateConditions = [
         sql`(
-          lower(${invoiceRecords.supplierNit}) = ${supplierNit.toLowerCase()}
+          regexp_replace(regexp_replace(${invoiceRecords.supplierNit}, '[.[:space:]]', '', 'g'), '-[0-9]$', '') = ${supplierNit}
           AND lower(${invoiceRecords.prefix}) = ${prefix.toLowerCase()}
           AND lower(${invoiceRecords.folio}) = ${folio.toLowerCase()}
         )`,
@@ -275,6 +277,24 @@ export async function PATCH(
     }
     if (!stagesByRole[targetRole as AppRole].has(targetStage)) {
       return Response.json({ error: "El estado no corresponde a la bandeja seleccionada." }, { status: 400 });
+    }
+    if ((user.role === "Radicador" && targetRole === "Legalizaciones" && invoice.currentRole === "Radicador") ||
+        (user.role === "Legalizaciones" && targetRole !== "Legalizaciones" && invoice.currentRole === "Legalizaciones")) {
+      if (!(await rolesForEmail(user.email)).includes(user.role)) {
+        return Response.json({ error: "No tienes el rol necesario para esta operación." }, { status: 403 });
+      }
+    }
+    if (user.role === "Radicador" && invoice.currentRole === "Radicador" &&
+        targetRole === "Legalizaciones" && targetStage !== "En revisión") {
+      return Response.json({ error: "El envío a Legalizaciones debe quedar en revisión." }, { status: 400 });
+    }
+    if (user.role === "Legalizaciones" && invoice.currentRole === "Legalizaciones" && targetRole !== "Legalizaciones") {
+      const origin = legalizationOrigin(invoice.workflowState.workflowVisits);
+      if ((origin && targetRole !== origin) ||
+          (targetRole === "Radicador" && targetStage !== "Devuelta") ||
+          (targetRole === "Contabilidad" && targetStage !== "En revisión")) {
+        return Response.json({ error: "La devolución debe dirigirse a la bandeja de origen con el estado correspondiente." }, { status: 400 });
+      }
     }
     if (
       user.role === "Contabilidad" &&
@@ -428,7 +448,7 @@ export async function PATCH(
       return Response.json({ error: "Solo puedes definir el área al asignar la factura a Aprobación." }, { status: 400 });
     }
     const targetRecipientNit = documentUpdates.recipientNit ?? invoice.recipientNit;
-    if (invoice.currentRole === "Radicador" && targetRole === "Aprobador" && targetRecipientNit.replace(/\D/g, "").slice(0, 9) !== "901373083") {
+    if (invoice.currentRole === "Radicador" && (targetRole === "Aprobador" || targetRole === "Legalizaciones") && normalizeNit(targetRecipientNit) !== "901373083") {
       return Response.json({ error: "No se puede radicar: el NIT destinatario no coincide." }, { status: 400 });
     }
 
@@ -525,12 +545,13 @@ export async function PATCH(
     const returnRoute =
       (invoice.currentRole === "Aprobador" && (targetRole === "Radicador" || targetRole === "Rechazos DIAN manuales")) ||
       (invoice.currentRole === "Contabilidad" && targetRole === "Aprobador") ||
+      (user.role === "Legalizaciones" && invoice.currentRole === "Legalizaciones" && (targetRole === "Radicador" || targetRole === "Contabilidad")) ||
       (invoice.currentRole === "Tesorería" && targetRole === "Contabilidad");
     if (returnRoute) {
       const category = typeof requestedReturnCategory === "string" ? requestedReturnCategory.trim() : "";
       const detail = String(
         stateUpdates.internalReturnReason ?? stateUpdates.accountingReturnReason ??
-        stateUpdates.treasuryReturnReason ?? stateUpdates.rejectionReason ?? "",
+        stateUpdates.treasuryReturnReason ?? stateUpdates.legalizationReturnReason ?? stateUpdates.rejectionReason ?? "",
       ).trim();
       if (!validReturnCategories.has(category) || !detail) {
         return Response.json({ error: "La devolución requiere categoría y motivo." }, { status: 400 });
@@ -554,15 +575,6 @@ export async function PATCH(
         : [];
       if (!proof || proof.invoiceId !== invoice.id || proof.fileKind !== "payment_proof") {
         return Response.json({ error: "Adjunta el comprobante de pago antes de archivar." }, { status: 400 });
-      }
-    }
-    if (targetStage === "Archivada" && targetRole === "Rechazos DIAN manuales") {
-      const certificateId = workflowState.rejectionCertificate;
-      const [certificate] = typeof certificateId === "string"
-        ? await db.select().from(invoiceFiles).where(eq(invoiceFiles.id, certificateId)).limit(1)
-        : [];
-      if (!certificate || certificate.invoiceId !== invoice.id || certificate.fileKind !== "rejection_certificate") {
-        return Response.json({ error: "Adjunta el certificado de rechazo antes de archivar." }, { status: 400 });
       }
     }
     if (targetStage === "Archivada" && targetRole === "Legalizaciones" && !String(workflowState.legalizationDocument ?? "").trim()) {
@@ -650,7 +662,7 @@ export async function PATCH(
         reason: returnRoute
           ? String(
               stateUpdates.internalReturnReason ?? stateUpdates.accountingReturnReason ??
-              stateUpdates.treasuryReturnReason ?? stateUpdates.rejectionReason ?? "",
+              stateUpdates.treasuryReturnReason ?? stateUpdates.legalizationReturnReason ?? stateUpdates.rejectionReason ?? "",
             ).trim() || movement
           : newComments[0]?.text ?? movement,
         origin: user.role === "Administrador" ? "admin" : "aplicativo",

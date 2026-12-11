@@ -12,7 +12,6 @@ const maxFileSize = 4 * 1024 * 1024;
 const fileKinds = {
   support: { roles: null, contentTypes: ["application/pdf", "image/jpeg", "image/png"] },
   rejection_credit_note: { roles: ["Aprobador"], contentTypes: ["application/pdf"] },
-  rejection_certificate: { roles: ["Rechazos DIAN manuales"], contentTypes: ["application/pdf", "image/jpeg", "image/png"] },
   payment_proof: { roles: ["Tesorería"], contentTypes: ["application/pdf", "image/jpeg", "image/png"] },
 } as const;
 
@@ -97,9 +96,7 @@ export async function POST(
     try {
       const stateField = kind === "rejection_credit_note"
         ? "rejectionCreditNote"
-        : kind === "rejection_certificate"
-          ? "rejectionCertificate"
-          : kind === "payment_proof"
+        : kind === "payment_proof"
             ? "paymentProof"
             : null;
       const now = new Date().toISOString();

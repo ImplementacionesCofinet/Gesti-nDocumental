@@ -1,6 +1,6 @@
 # Avance de ajustes — diciembre de 2026
 
-Fuente: [prompt completo](./PROMPT.md). Alcance trabajado: fases 1 y 1B; las fases 2 en adelante no se han iniciado como parte de este trabajo. «Hecho» indica implementación local, no despliegue ni validación manual en producción.
+Fuente: [prompt completo](./PROMPT.md). Alcance trabajado: fases 1, 1B y 2; no se ha iniciado trabajo nuevo de la fase 3 en adelante. «Hecho» indica implementación local, no despliegue ni validación manual en producción.
 
 ## Fase 1 — Textos e informes
 
@@ -97,9 +97,17 @@ Procedimiento para aplicarlas con el migrador de Drizzle:
 
 | Requisito | Estado | Archivos y migraciones |
 |---|---|---|
-| 2.1 Envío directo a Legalizaciones | Pendiente | Por determinar; sin migración creada. |
-| 2.2 Nombre masivo `NIT_FOLIO` | Pendiente | Por determinar; sin migración creada. |
-| 2.3 Quitar adjunto de certificado de rechazo del flujo solicitado | Pendiente | Por determinar; sin migración creada. |
+| 2.1 Envío directo y devolución desde Legalizaciones | Hecho localmente; pendiente validación manual | `app/page.tsx`, `app/api/invoices/[invoiceId]/route.ts`, `lib/legalization-routing.ts`, pruebas de rutas y transiciones. Sin migración nueva. |
+| 2.2 Nombre masivo `NIT_FOLIO`, normalización y omisión de respuestas | Hecho localmente; pendiente validación manual | `lib/dian-identifiers.ts`, `lib/dian-xlsx.ts`, `lib/received-document-xml.ts`, API de conciliación, buzón y facturas, `app/page.tsx`, pruebas enfocadas. Sin migración nueva. |
+| 2.3 Quitar adjunto de certificado de rechazo del flujo solicitado | Hecho localmente; pendiente validación manual | `app/page.tsx`, API de facturas y archivos. Los certificados históricos se conservan. Sin migración nueva. |
+
+El envío directo utiliza `currentRole = "Legalizaciones"` y `stage = "En revisión"`, iguales al envío desde Contabilidad. La devolución registra categoría, motivo y destino; si no se puede determinar el origen con certeza se solicita elegir entre Radicador y Contabilidad. Los cambios de factura y sus eventos usan el mecanismo transaccional de la fase 1B.
+
+Los identificadores se normalizan sin truncar: se quitan puntos y espacios, y solo se retira el dígito de verificación separado por guion. Los PDF se concilian sin asociar coincidencias ambiguas; cuando corresponde se sugiere el nombre con prefijo. `Application response` se omite y reporta en el reporte y carga masiva, y las respuestas XML independientes también se omiten en el buzón. Una factura `AttachedDocument` que incluya respuesta DIAN se conserva. No se modificó el tratamiento de notas crédito, débito ni documentos equivalentes.
+
+Se ejecutaron 16 pruebas enfocadas, lint, comprobación de tipos, build y `git diff --check`. Las pruebas de eventos verifican la construcción SQL y las rutas con dependencias simuladas; no se ha verificado la transacción de esta fase contra PostgreSQL real ni se ha probado manualmente la interfaz. No se modificaron datos históricos, no se aplicaron migraciones, no se ejecutó el backfill y no se desplegó. La advertencia anterior sobre las migraciones 0010 y 0011 sigue vigente.
+
+La revisión de identificadores se efectuó en `DATABASE_URL_PRUEBA`, solo lectura: 487 registros tienen proveedor de nueve dígitos y 1.090 receptor de nueve dígitos; la longitud por sí sola no demuestra truncamiento. No hubo coincidencias por el criterio de igual nombre y otro identificador más largo con los mismos primeros nueve dígitos. Se preparó un CSV de candidatos para contrastar con las fuentes originales; la base de prueba no acredita el estado de producción.
 
 ## Fase 3 — Multiárea y seguimiento
 
@@ -138,7 +146,7 @@ Procedimiento para aplicarlas con el migrador de Drizzle:
 - Se convirtieron **ambos** informes existentes, según confirmación del usuario.
 - El botón de comentario conserva su icono y agrega tooltip y etiqueta accesible; no cambia el guardado.
 - La migración cambia las categorías estructuradas `returnReasonCategory` y `returnEvents[].category`, no textos libres de comentarios o auditoría. La reversión conserva cambios ajenos y se detiene ante conflictos en eventos migrados.
-- El usuario aprobó ampliar la administración con permisos por acción conservando los permisos actuales; aún está pendiente diseñar e implementar esa ampliación para las siguientes fases.
+- El usuario confirmó que se utilizan los roles existentes configurados por usuario, sin crear permisos por acción; el backend valida el rol activo.
 - **Confirmado:** en 4.4 quien devuelve al aprobador de pago es Tesorería.
 - **Pendiente de revisión y eventual confirmación:** comprobar si el modelo de lotes existente cubre 4.5 y proponer ajustes si no es suficiente; no se ha supuesto que necesite reemplazarse.
 - **Pendiente de propuesta y confirmación:** mecanismo de generación de PDF de manuales desde Markdown para 6.1.

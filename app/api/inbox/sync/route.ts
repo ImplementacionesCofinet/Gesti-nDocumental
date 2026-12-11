@@ -6,8 +6,10 @@ import { isDocumentStorageConfigured, uploadDocument } from "@/lib/document-stor
 import { accountCollectionFilenameBase, invoiceFilenameBase } from "@/lib/document-naming.js";
 import { getMicrosoftGraphToken } from "@/lib/microsoft-graph";
 import { normalizeZip64EntryHeaders } from "@/lib/zip64";
-import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery } from "@/lib/invoice-events";
+import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery, updateInvoiceWithEvent } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
+import { normalizeNit } from "@/lib/dian-identifiers";
+import { inspectReceivedDocument } from "@/lib/received-document-xml";
 import { documentCounters, ingestionMessages, invoiceFiles, invoiceRecords } from "@/db/schema";
 
 const expectedRecipientNit = "901373083";
@@ -63,6 +65,7 @@ type ParsedInvoice = {
 
 type IngestionResult =
   | { status: "processed"; invoiceId: string }
+  | { status: "skipped"; reason: string }
   | { status: "rejected"; reason: string };
 
 function configuration() {
@@ -78,10 +81,6 @@ function configuration() {
 function isCronRequest(request: Request) {
   const secret = process.env.CRON_SECRET?.trim();
   return Boolean(secret && request.headers.get("authorization") === `Bearer ${secret}`);
-}
-
-function normalizeNit(value: string) {
-  return value.replace(/\D/g, "").slice(0, 9);
 }
 
 function decodeXmlEntities(value: string) {
@@ -318,13 +317,25 @@ async function ingestZip(
   const files = Object.entries(entries)
     .filter(([name, content]) => !name.endsWith("/") && content.byteLength > 0)
     .map(([name, content]) => ({ name: safeFilename(name), content: content.slice(), kind: fileKind(name) }));
-  const xmlFile = files.find((file) => file.kind === "xml");
+  const xmlFiles = files.filter((file) => file.kind === "xml").map((file) => {
+    const xml = strFromU8(file.content);
+    return { file, xml, inspection: inspectReceivedDocument(xml) };
+  });
+  const document = xmlFiles.find((item) => item.inspection.kind === "invoice") ??
+    xmlFiles.find((item) => item.inspection.kind === "unknown") ?? xmlFiles[0];
   const pdfFile = files.find((file) => file.kind === "pdf");
   const supportMetadata = parseSupportSubject(message.subject || "");
   if (supportMetadata) throw new Error("Las cuentas de cobro deben enviarse como un único PDF, sin ZIP ni archivos adicionales.");
-  if (!xmlFile || !pdfFile) throw new Error("El ZIP de una factura electrónica debe contener al menos un PDF y un XML.");
+  if (!document) throw new Error("El ZIP de una factura electrónica debe contener al menos un PDF y un XML.");
+  const xmlFile = document.file;
 
-  const parsed = parseInvoice(strFromU8(xmlFile.content));
+  if (document.inspection.kind === "applicationResponse") {
+    const reason = "Documento ApplicationResponse omitido: no es una factura.";
+    await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo.zip", "skipped", reason, null);
+    return { status: "skipped", reason };
+  }
+  if (!pdfFile) throw new Error("El ZIP de una factura electrónica debe contener al menos un PDF y un XML.");
+  const parsed = parseInvoice(document.inspection.invoiceXml ?? document.xml);
 
   const db = getDb();
   const sourceKey = sourceKeyFor(parsed);
@@ -391,14 +402,30 @@ async function ingestZip(
     existing.currentRole === "Radicador" &&
     (existing.supplier === "Proveedor no identificado" || !existing.supplierNit)
   ) {
-    await db.update(invoiceRecords)
-      .set({
+    const now = new Date();
+    const [updated] = await updateInvoiceWithEvent({
+      set: {
         supplier: parsed.supplier,
         supplierNit: parsed.supplierNit,
         recipientName: parsed.recipientName,
         recipientNit: parsed.recipientNit,
-      })
-      .where(eq(invoiceRecords.id, existing.id));
+        updatedAt: now.toISOString(),
+      },
+      where: and(eq(invoiceRecords.id, existing.id), eq(invoiceRecords.updatedAt, existing.updatedAt)),
+      event: {
+        type: invoiceEventTypes.invoiceUpdated,
+        actor: { email: null, name: "Recepción automática", role: "Sistema" },
+        fromStage: existing.stage,
+        fromRole: existing.currentRole,
+        toStage: existing.stage,
+        toRole: existing.currentRole,
+        area: existing.area || null,
+        occurredAt: now,
+        reason: "Metadatos del documento actualizados desde el XML recibido.",
+        metadata: { source: "correo", messageId: message.id, attachmentId: attachment.id },
+      },
+    });
+    if (!updated) throw new Error("El expediente cambió durante la actualización de metadatos. Inténtalo nuevamente.");
   }
 
   if (!isDocumentStorageConfigured()) throw new Error("El almacenamiento de documentos no está configurado.");
@@ -623,6 +650,7 @@ export async function POST(request: Request) {
     let processed = 0;
     let rejected = 0;
     let skipped = 0;
+    let omittedApplicationResponses = 0;
     let scannedMessages = 0;
     const errors: string[] = [];
 
@@ -676,6 +704,11 @@ export async function POST(request: Request) {
               skipped += 1;
               continue;
             }
+            if (previous?.status === "skipped") {
+              skipped += 1;
+              omittedApplicationResponses += 1;
+              continue;
+            }
             const retryRecipientMismatch = previous?.status === "rejected" &&
               previous.errorMessage?.startsWith("NIT receptor no coincide con ");
             if (previous?.status === "rejected" && !retryRecipientMismatch) {
@@ -718,6 +751,10 @@ export async function POST(request: Request) {
                 throw new Error("El PDF no cumple los criterios de ingreso.");
               }
               if (result.status === "rejected") rejected += 1;
+              else if (result.status === "skipped") {
+                skipped += 1;
+                omittedApplicationResponses += 1;
+              }
               else processed += 1;
             } catch (error) {
               const messageText = error instanceof Error ? error.message : "No fue posible procesar el archivo adjunto.";
@@ -736,6 +773,7 @@ export async function POST(request: Request) {
       processed,
       rejected,
       skipped,
+      omittedApplicationResponses,
       errors,
       scannedFolders: folders.map((folder) => folder.label),
       synchronizedAt: new Date().toISOString(),

@@ -1,4 +1,5 @@
 import { strFromU8, unzipSync } from "fflate"
+import { normalizeNit } from "./dian-identifiers"
 
 export type DianRow = {
   rowNumber: number
@@ -91,10 +92,6 @@ function findValue(row: Record<string, string>, ...names: string[]) {
   const wanted = names.map(normalizeHeader)
   const match = Object.entries(row).find(([key]) => wanted.includes(normalizeHeader(key)))
   return match?.[1]?.trim() ?? ""
-}
-
-function normalizeNit(value: string) {
-  return value.replace(/\D/g, "").slice(0, 9)
 }
 
 function parseAmount(value: string) {

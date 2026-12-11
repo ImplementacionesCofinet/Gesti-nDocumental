@@ -4,17 +4,9 @@ import { requireApiUser } from "@/lib/api-auth"
 import { invoiceEvents, invoiceRecords } from "@/db/schema"
 import { readDianWorkbook, type DianRow } from "@/lib/dian-xlsx"
 import { invoiceEventTypes } from "@/lib/invoice-event-types"
+import { isApplicationResponse, isSupportedDianDocument, normalizeNit } from "@/lib/dian-identifiers"
 
 const expectedRecipientNit = "901373083"
-
-function normalizeNit(value: string) {
-  return value.replace(/\D/g, "").slice(0, 9)
-}
-
-function isSupportedDocument(value: string) {
-  const normalized = value.toLowerCase()
-  return normalized.includes("factura") || normalized.includes("nota") || normalized.includes("documento equivalente")
-}
 
 function invoiceKey(nit: string, prefix: string, folio: string) {
   return [normalizeNit(nit), prefix.trim().toUpperCase(), folio.trim()].join(":")
@@ -71,12 +63,17 @@ export async function POST(request: Request) {
     const missingDocuments: ReturnType<typeof rowSummary>[] = []
     const invalidRecipient: ReturnType<typeof rowSummary>[] = []
     const notRadicable: ReturnType<typeof rowSummary>[] = []
+    const omittedResponses: ReturnType<typeof rowSummary>[] = []
     const reportEvents: typeof invoiceEvents.$inferInsert[] = []
     const matchedBy = { cufe: 0, supplierDocument: 0 }
 
     for (const row of parsed.rows) {
       const summary = rowSummary(row)
-      if (!isSupportedDocument(row.documentType)) {
+      if (isApplicationResponse(row.documentType)) {
+        omittedResponses.push(summary)
+        continue
+      }
+      if (!isSupportedDianDocument(row.documentType)) {
         notRadicable.push(summary)
         continue
       }
@@ -135,6 +132,7 @@ export async function POST(request: Request) {
       missingDocuments: missingDocuments.length,
       invalidRecipient: invalidRecipient.length,
       notRadicable: notRadicable.length,
+      omittedResponses,
       matchedBy,
       notes: [
         "El cruce principal se hace por CUFE/CUDE.",

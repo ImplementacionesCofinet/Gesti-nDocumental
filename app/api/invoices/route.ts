@@ -8,6 +8,7 @@ import { areaForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
+import { normalizeNit } from "@/lib/dian-identifiers";
 
 type InvoiceFileRow = typeof invoiceFiles.$inferSelect;
 const acceptedDocumentTypes = [
@@ -197,9 +198,9 @@ export async function POST(request: Request) {
     const prefix = String(form.get("prefix") ?? "").trim().slice(0, 80);
     const folio = String(form.get("folio") ?? "").trim().slice(0, 120);
     const supplier = String(form.get("supplier") ?? "").trim().slice(0, 300);
-    const supplierNit = String(form.get("supplierNit") ?? "").trim().slice(0, 40);
+    const supplierNit = normalizeNit(String(form.get("supplierNit") ?? "").trim().slice(0, 40));
     const recipientName = String(form.get("recipientName") ?? "").trim().slice(0, 300);
-    const recipientNit = String(form.get("recipientNit") ?? "").trim().slice(0, 40);
+    const recipientNit = normalizeNit(String(form.get("recipientNit") ?? "").trim().slice(0, 40));
     const documentType = String(form.get("documentType") ?? "").trim();
     const description = String(form.get("description") ?? "").trim().slice(0, 5000);
     const paymentTerm = String(form.get("paymentTerm") ?? "").trim().slice(0, 200);
@@ -236,7 +237,7 @@ export async function POST(request: Request) {
     const db = getDb();
     const duplicateConditions = [
       sql`(
-        lower(${invoiceRecords.supplierNit}) = ${supplierNit.toLowerCase()}
+        regexp_replace(regexp_replace(${invoiceRecords.supplierNit}, '[.[:space:]]', '', 'g'), '-[0-9]$', '') = ${supplierNit}
         AND lower(${invoiceRecords.prefix}) = ${prefix.toLowerCase()}
         AND lower(${invoiceRecords.folio}) = ${folio.toLowerCase()}
       )`,

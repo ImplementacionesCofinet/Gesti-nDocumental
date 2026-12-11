@@ -45,6 +45,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { downloadReportWorkbook } from "@/lib/export-xlsx"
+import { matchDianFilename, normalizeNit } from "@/lib/dian-identifiers"
+import { legalizationOrigin, type LegalizationReturnTarget } from "@/lib/legalization-routing"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
@@ -137,6 +139,7 @@ type Invoice = {
   internalReturnReason?: string
   accountingReturnReason?: string
   treasuryReturnReason?: string
+  legalizationReturnReason?: string
   rejectionReason?: string
   returnReasonCategory?: string
   rejectionCreditNote?: string
@@ -202,6 +205,7 @@ type DianConciliationResult = {
   missing: DianRowSummary[]
   invalid: DianRowSummary[]
   notRadicableRows: DianRowSummary[]
+  omittedResponses: DianRowSummary[]
   radicatedNow?: number
 }
 
@@ -274,7 +278,7 @@ const roleConfig: Record<Role, { title: string; subtitle: string; icon: LucideIc
   },
   "Rechazos DIAN manuales": {
     title: "Rechazos DIAN manuales",
-    subtitle: "Completa el rechazo directamente en la DIAN, adjunta el certificado y archiva el expediente.",
+    subtitle: "Completa el rechazo directamente en la DIAN y archiva el expediente.",
     icon: ShieldAlert,
     nav: ["Por rechazar", "Archivadas"],
   },
@@ -322,12 +326,8 @@ function formatDate(date?: string) {
   return dateFormatter.format(parsed).replace(/\./g, "")
 }
 
-function normalizeNit(value: string) {
-  return value.replace(/\D/g, "")
-}
-
 function matchesRecipientNit(value: string) {
-  return normalizeNit(value).slice(0, 9) === expectedRecipientNit
+  return normalizeNit(value) === expectedRecipientNit
 }
 
 function normalizeCausationDocument(value: string) {
@@ -559,14 +559,13 @@ export default function Home() {
   const [commentDraft, setCommentDraft] = useState("")
   const [supportDraft, setSupportDraft] = useState<File | null>(null)
   const [pdfZoom, setPdfZoom] = useState(1)
-  const [rejectionCertificateDraft, setRejectionCertificateDraft] = useState("")
-  const [rejectionCertificateUpload, setRejectionCertificateUpload] = useState<File | null>(null)
   const [rejectionCreditNoteDraft, setRejectionCreditNoteDraft] = useState("")
   const [rejectionCreditNoteUpload, setRejectionCreditNoteUpload] = useState<File | null>(null)
   const [paymentProofDraft, setPaymentProofDraft] = useState("")
   const [paymentProofUpload, setPaymentProofUpload] = useState<File | null>(null)
   const [savingFile, setSavingFile] = useState(false)
-  const [decisionMode, setDecisionMode] = useState<"return" | "returnToApprover" | "returnToAccounting" | "rejection" | null>(null)
+  const [decisionMode, setDecisionMode] = useState<"return" | "returnToApprover" | "returnToAccounting" | "returnFromLegalizations" | "rejection" | null>(null)
+  const [legalizationReturnTarget, setLegalizationReturnTarget] = useState<LegalizationReturnTarget | "">("")
   const [decisionReason, setDecisionReason] = useState("")
   const [decisionReasonCategory, setDecisionReasonCategory] = useState("")
   const [trackingProcess, setTrackingProcess] = useState<Role>("Aprobador")
@@ -793,6 +792,7 @@ export default function Home() {
         processed?: number
         rejected?: number
         skipped?: number
+        omittedApplicationResponses?: number
         scannedFolders?: string[]
         synchronizedAt?: string
       } = {}
@@ -807,11 +807,12 @@ export default function Home() {
       const processed = payload.processed ?? 0
       const rejected = payload.rejected ?? 0
       const skipped = payload.skipped ?? 0
+      const omittedApplicationResponses = payload.omittedApplicationResponses ?? 0
       const scannedFolders = payload.scannedFolders?.join(" y ") || "Bandeja de entrada y Correo no deseado"
       setMailboxState({
         mailbox: payload.mailbox || "No configurado",
         configured: true,
-        message: `Se revisaron ${scannedFolders}. ${processed} factura${processed === 1 ? "" : "s"} nueva${processed === 1 ? "" : "s"}, ${skipped} ya registrada${skipped === 1 ? "" : "s"}${rejected ? ` y ${rejected} rechazada${rejected === 1 ? "" : "s"} por NIT o formato` : ""}.`,
+        message: `Se revisaron ${scannedFolders}. ${processed} factura${processed === 1 ? "" : "s"} nueva${processed === 1 ? "" : "s"}, ${skipped - omittedApplicationResponses} ya registrada${skipped - omittedApplicationResponses === 1 ? "" : "s"}${omittedApplicationResponses ? `, ${omittedApplicationResponses} ApplicationResponse omitido${omittedApplicationResponses === 1 ? "" : "s"}` : ""}${rejected ? ` y ${rejected} rechazada${rejected === 1 ? "" : "s"} por NIT o formato` : ""}.`,
         lastSyncAt: payload.synchronizedAt || new Date().toISOString(),
       })
       if (!silent) showToast("Buzón sincronizado correctamente.")
@@ -918,49 +919,31 @@ export default function Home() {
     setDianBulkSummary("")
 
     try {
-      const normalizeKey = (value: string) => value
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
-        .replace(/[^a-zA-Z0-9]/g, "")
-        .toUpperCase()
-      const normalizeSupplierNit = (value: string) => value.replace(/\D/g, "").slice(0, 9)
       const matches = selectedFiles.map((file) => {
-        const stem = file.name.replace(/\.pdf$/i, "")
-        const cufeMatches = dianResult.missing.filter((row) => row.cufe && normalizeKey(row.cufe) === normalizeKey(stem))
-        if (cufeMatches.length) return { file, rows: cufeMatches }
-
-        const parts = stem.split(/[_-]+/).filter(Boolean)
-        if (parts.length < 3) return { file, rows: [] as DianRowSummary[] }
-        const supplierNit = normalizeSupplierNit(parts[0])
-        const folio = normalizeKey(parts.at(-1) || "")
-        const prefix = normalizeKey(parts.slice(1, -1).join(""))
-        const normalizedPrefix = prefix === "SINPREFIJO" ? "" : prefix
-        const rows = dianResult.missing.filter((row) =>
-          normalizeSupplierNit(row.supplierNit) === supplierNit &&
-          normalizeKey(row.folio) === folio &&
-          normalizeKey(row.prefix) === normalizedPrefix,
-        )
-        return { file, rows }
+        return { file, result: matchDianFilename(file.name, dianResult.missing, dianResult.omittedResponses) }
       })
 
       const byRow = new Map<number, typeof matches>()
       for (const match of matches) {
-        if (match.rows.length !== 1) continue
-        const rowNumber = match.rows[0].rowNumber
+        if (match.result.kind !== "matched") continue
+        const rowNumber = match.result.row.rowNumber
         byRow.set(rowNumber, [...(byRow.get(rowNumber) ?? []), match])
       }
 
       const assignments: Array<{ file: File; row: DianRowSummary }> = []
       const issues: string[] = []
+      const omitted: string[] = []
       for (const match of matches) {
         if (!match.file.name.toLowerCase().endsWith(".pdf")) {
           issues.push(`${match.file.name}: no es PDF`)
-        } else if (match.rows.length !== 1) {
-          issues.push(`${match.file.name}: ${match.rows.length ? "coincide con más de un faltante" : "no coincide con ningún faltante"}`)
-        } else if ((byRow.get(match.rows[0].rowNumber)?.length ?? 0) > 1) {
+        } else if (match.result.kind === "error") {
+          issues.push(`${match.file.name}: ${match.result.message}`)
+        } else if (match.result.kind === "omitted") {
+          omitted.push(`${match.file.name}: omitido (Application response)`)
+        } else if ((byRow.get(match.result.row.rowNumber)?.length ?? 0) > 1) {
           issues.push(`${match.file.name}: hay más de un PDF para el mismo faltante`)
         } else {
-          assignments.push({ file: match.file, row: match.rows[0] })
+          assignments.push({ file: match.file, row: match.result.row })
         }
       }
 
@@ -1023,7 +1006,8 @@ export default function Home() {
       }
       setDianBulkSummary(
         `Se registraron ${registered} de ${selectedFiles.length} PDF.` +
-        (issues.length ? ` Revisa: ${issues.slice(0, 5).join(" · ")}${issues.length > 5 ? ` · y ${issues.length - 5} más` : ""}` : ""),
+        (omitted.length ? ` Omitidos: ${omitted.join(" · ")}.` : "") +
+        (issues.length ? ` Revisa: ${issues.join(" · ")}.` : ""),
       )
     } catch (error) {
       setDianBulkSummary(error instanceof Error ? `La carga se interrumpió: ${error.message}` : "La carga se interrumpió por un error inesperado.")
@@ -1153,6 +1137,7 @@ export default function Home() {
     const rows = [
       ...dianResult.missing.map((row) => ({ ...row, result: "No estaba radicada · pendiente XML/PDF" })),
       ...dianResult.invalid.map((row) => ({ ...row, result: "No radicada · NIT receptor no coincide" })),
+      ...dianResult.omittedResponses.map((row) => ({ ...row, result: "Omitida · Application response" })),
       ...dianResult.notRadicableRows.map((row) => ({ ...row, result: "No aplica para radicación automática" })),
     ]
     const headers = ["Fila DIAN", "Resultado", "Tipo de documento", "CUFE/CUDE", "NIT emisor", "Nombre emisor", "Prefijo", "No. de documento", "NIT receptor", "Nombre receptor", "Fecha emisión", "Fecha recepción", "Total", "Estado DIAN"]
@@ -1190,8 +1175,7 @@ export default function Home() {
     setLegalizationDraft(invoice.legalizationDocument ?? "")
     setSupportDraft(null)
     setPdfZoom(1)
-    setRejectionCertificateDraft(invoice.rejectionCertificate ?? "")
-    setRejectionCertificateUpload(null)
+    setLegalizationReturnTarget("")
     setRejectionCreditNoteDraft("")
     setRejectionCreditNoteUpload(null)
     setPaymentProofDraft(invoice.paymentProof ?? "")
@@ -1232,18 +1216,21 @@ export default function Home() {
       const payload = await response.json() as { error?: string; warnings?: string[] }
       if (!response.ok) throw new Error(payload.error || "No fue posible guardar el cambio.")
       await hydratePersistedInvoices()
-      if (payload.warnings?.length) showToast(payload.warnings.join(" "))
-    }).catch(() => {
+      showToast(payload.warnings?.length ? `${message} ${payload.warnings.join(" ")}` : message)
+    }).catch((error: unknown) => {
       void hydratePersistedInvoices()
-      showToast("No fue posible confirmar el cambio. Se actualizó la bandeja para verificar su estado.")
+      showToast(error instanceof Error ? error.message : "No fue posible confirmar el cambio. Se actualizó la bandeja para verificar su estado.")
     })
-    showToast(message)
   }
 
   function assignInvoice() {
     if (!selected) return
     if (!matchesRecipientNit(selected.recipientNit)) {
       showToast("No se puede radicar: el NIT destinatario no coincide.")
+      return
+    }
+    if (assignment === "__legalizaciones__") {
+      sendToLegalizations()
       return
     }
     const assignedTo = selectedApprover.trim().toLowerCase()
@@ -1341,6 +1328,22 @@ export default function Home() {
           returnReasonCategory: decisionReasonCategory,
         },
         "Factura devuelta a Contabilidad por Tesorería. Motivo: " + decisionReason.trim(),
+      )
+    }
+    if (decisionMode === "returnFromLegalizations") {
+      const target = legalizationOrigin(selected?.workflowVisits) || legalizationReturnTarget
+      if (!target) {
+        showToast("Selecciona la bandeja a la que deseas devolver el expediente.")
+        return
+      }
+      updateSelected(
+        {
+          currentRole: target,
+          stage: target === "Radicador" ? "Devuelta" : "En revisión",
+          legalizationReturnReason: decisionReason.trim(),
+          returnReasonCategory: decisionReasonCategory,
+        },
+        `Factura devuelta a ${target} por Legalizaciones. Motivo: ${decisionReason.trim()}`,
       )
     }
     if (decisionMode === "rejection") {
@@ -1456,7 +1459,7 @@ export default function Home() {
   function sendToLegalizations() {
     updateSelected(
       { currentRole: "Legalizaciones", stage: "En revisión" },
-      "Documento enviado a Legalizaciones para confirmar el soporte del viaje.",
+      "Documento enviado a Legalizaciones.",
     )
   }
 
@@ -1487,32 +1490,10 @@ export default function Home() {
     )
   }
 
-  async function saveRejectionCertificate() {
-    if (!rejectionCertificateUpload || !selected) {
-      showToast("Selecciona el certificado de rechazo.")
-      return
-    }
-    setSavingFile(true)
-    try {
-      await uploadInvoiceFile(selected.id, rejectionCertificateUpload, "rejection_certificate")
-      setRejectionCertificateDraft("")
-      setRejectionCertificateUpload(null)
-      showToast("Certificado de rechazo guardado en SharePoint.")
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "No fue posible guardar el certificado.")
-    } finally {
-      setSavingFile(false)
-    }
-  }
-
   function archiveRejectedInvoice() {
-    if (!selected?.rejectionCertificate) {
-      showToast("Adjunta el certificado antes de archivar.")
-      return
-    }
     updateSelected(
       { stage: "Archivada" },
-      "Rechazo manual realizado, certificado adjunto y expediente archivado.",
+      "Rechazo manual realizado y expediente archivado.",
     )
   }
 
@@ -1552,7 +1533,7 @@ export default function Home() {
       {
         comments: [
           {
-            id: String(Date.now()),
+            id: crypto.randomUUID(),
             author: activeUser,
             role,
             text: commentDraft.trim(),
@@ -1930,6 +1911,12 @@ export default function Home() {
         label: "Nota crédito adjunta para rechazo manual",
         kind: "pdf",
       }] : []),
+      ...(invoice.rejectionCertificate ? [{
+        name: invoice.rejectionCertificate,
+        url: invoice.rejectionCertificateUrl,
+        label: "Certificado de rechazo histórico",
+        kind: "support",
+      }] : []),
     ]
     return (
       <div className="space-y-2">
@@ -2008,6 +1995,8 @@ export default function Home() {
           ? "Motivo de devolución al Aprobador"
           : decisionMode === "returnToAccounting"
             ? "Motivo de devolución a Contabilidad"
+            : decisionMode === "returnFromLegalizations"
+              ? "Motivo de devolución de Legalizaciones"
             : "Motivo para enviar a rechazo manual"
     const action =
       decisionMode === "return"
@@ -2016,11 +2005,23 @@ export default function Home() {
           ? "Devolver al Aprobador"
           : decisionMode === "returnToAccounting"
             ? "Devolver a Contabilidad"
+            : decisionMode === "returnFromLegalizations"
+              ? "Confirmar devolución"
             : "Enviar a rechazo"
     return (
       <div className="rounded-xl border border-[#e8cdb9] bg-[#fff8f2] p-4">
         <p className="text-sm font-semibold text-[#7e421f]">{title}</p>
         <p className="mt-1 text-xs leading-5 text-[#986642]">Este motivo quedará guardado en el historial del expediente.</p>
+        {decisionMode === "returnFromLegalizations" && (
+          legalizationOrigin(selected?.workflowVisits) ? (
+            <p className="mt-2 text-xs text-[#7e421f]">Se devolverá a {legalizationOrigin(selected?.workflowVisits)}.</p>
+          ) : (
+            <Select value={legalizationReturnTarget} onValueChange={(value) => setLegalizationReturnTarget(value as LegalizationReturnTarget)}>
+              <SelectTrigger className="mt-3 h-10 rounded-xl border-[#e6cdbb] bg-white text-sm text-[#36525a]"><SelectValue placeholder="Selecciona la bandeja de devolución" /></SelectTrigger>
+              <SelectContent><SelectItem value="Radicador">Radicador</SelectItem><SelectItem value="Contabilidad">Contabilidad</SelectItem></SelectContent>
+            </Select>
+          )
+        )}
         <Select value={decisionReasonCategory} onValueChange={setDecisionReasonCategory}>
           <SelectTrigger className="mt-3 h-10 rounded-xl border-[#e6cdbb] bg-white text-sm text-[#36525a] shadow-none">
             <SelectValue placeholder="Selecciona el motivo principal" />
@@ -2134,7 +2135,7 @@ export default function Home() {
               <div className="mt-3 grid gap-3 border-t border-[#d6e8e8] pt-3 text-xs sm:grid-cols-2">
                 <p className="text-[#688187]"><span className="font-semibold text-[#36525a]">Destinatario:</span> {invoice.recipientName}</p>
                 <p className="text-[#688187]"><span className="font-semibold text-[#36525a]">NIT leído:</span> {invoice.recipientNit}</p>
-                <p className="text-[#688187] sm:col-span-2"><span className="font-semibold text-[#36525a]">Regla:</span> solo se puede radicar si los primeros 9 dígitos coinciden con {expectedRecipientNit}.</p>
+                <p className="text-[#688187] sm:col-span-2"><span className="font-semibold text-[#36525a]">Regla:</span> solo se puede radicar si el NIT del receptor, sin dígito de verificación, coincide con {expectedRecipientNit}.</p>
                 {isSupportDocument && <p className="text-[#688187] sm:col-span-2"><span className="font-semibold text-[#36525a]">Tratamiento:</span> no exige XML. El PDF y sus anexos se revisan como documento soporte; si genera una obligación se envía a Contabilidad y, si corresponde a una legalización pagada de contado, se envía a Legalizaciones.</p>}
               </div>
             </div>
@@ -2232,7 +2233,13 @@ export default function Home() {
               )}
             </div>
 
-            {(invoice.internalReturnReason || invoice.accountingReturnReason || invoice.treasuryReturnReason || invoice.rejectionReason) && <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#84959a]">Motivos registrados</p>}
+            {(invoice.internalReturnReason || invoice.accountingReturnReason || invoice.treasuryReturnReason || invoice.legalizationReturnReason || invoice.rejectionReason) && <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#84959a]">Motivos registrados</p>}
+            {invoice.legalizationReturnReason && (
+              <div className="min-w-0 rounded-xl border border-[#e8cdb9] bg-[#fff8f2] p-4">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#a34b18]">Devolución de Legalizaciones</p>
+                <p className="mt-1.5 break-words text-sm leading-5 text-[#7e421f]">{invoice.legalizationReturnReason}</p>
+              </div>
+            )}
             {invoice.internalReturnReason && (
               <div className="min-w-0 rounded-xl border border-[#e8cdb9] bg-[#fff8f2] p-4">
                 <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#a34b18]">Devolución interna al Radicador</p>
@@ -2260,20 +2267,21 @@ export default function Home() {
 
             {isCurrentRole && role === "Radicador" && invoice.stage !== "Archivada" && (
               <div className="rounded-xl border border-[#dce7e7] bg-white p-4">
-                <p className="text-sm font-semibold text-[#36525a]">6 · Asignar al Aprobador</p>
-                <p className="mt-1 text-xs leading-5 text-[#84959a]">Selecciona el área y, si conoces quién debe aprobar, selecciónalo. Si lo dejas sin seleccionar, todos los aprobadores del área recibirán la factura; la primera decisión la retirará de las demás bandejas.</p>
+                <p className="text-sm font-semibold text-[#36525a]">6 · Asignar destino</p>
+                <p className="mt-1 text-xs leading-5 text-[#84959a]">Selecciona un área o envía directamente a Legalizaciones. Para un área puedes elegir un aprobador o enviar al grupo.</p>
                 {approvalAreas.length === 0 && <p role="status" className="mt-2 text-xs font-medium text-[#a34b18]">No hay áreas con usuarios activos que tengan rol Aprobador. El administrador debe configurar el área y el rol en Usuarios y roles.</p>}
                 <div className="mt-3 grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
                   <div className="min-w-0">
-                    <label htmlFor={"assignment-" + invoice.id} className="mb-1.5 block text-xs font-semibold text-[#557079]">Área responsable <span className="text-[#b54d4d]">*</span></label>
+                    <label htmlFor={"assignment-" + invoice.id} className="mb-1.5 block text-xs font-semibold text-[#557079]">Destino <span className="text-[#b54d4d]">*</span></label>
                     <Select value={assignment} onValueChange={(area) => { setAssignment(area); setSelectedApprover("") }}>
-                      <SelectTrigger id={"assignment-" + invoice.id} disabled={approvalAreas.length === 0} className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm text-[#36525a] shadow-none"><SelectValue placeholder="Selecciona un área" /></SelectTrigger>
+                      <SelectTrigger id={"assignment-" + invoice.id} className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm text-[#36525a] shadow-none"><SelectValue placeholder="Selecciona un destino" /></SelectTrigger>
                       <SelectContent>
+                        <SelectItem value="__legalizaciones__">Legalizaciones</SelectItem>
                         {approvalAreas.map((area) => <SelectItem key={area} value={area}>{area}</SelectItem>)}
                       </SelectContent>
                     </Select>
                   </div>
-                  <div className="min-w-0">
+                  {assignment !== "__legalizaciones__" && <div className="min-w-0">
                     <label htmlFor={"approver-" + invoice.id} className="mb-1.5 block text-xs font-semibold text-[#557079]">Aprobador específico <span className="font-normal text-[#84959a]">(opcional)</span></label>
                     <Select
                       value={approverSelectValue}
@@ -2286,13 +2294,13 @@ export default function Home() {
                         {selectedAreaApprovers.map((approver) => <SelectItem key={approver.email} value={approver.email}>{approver.email}</SelectItem>)}
                       </SelectContent>
                     </Select>
-                  </div>
-                  <Button onClick={assignInvoice} disabled={!recipientOk || !assignment || selectedAreaApprovers.length === 0 || Boolean(selectedApprover && !selectedAreaApprovers.some((approver) => approver.email.toLowerCase() === selectedApprover.toLowerCase()))} className="h-10 rounded-xl bg-[#147c70] px-4 text-white hover:bg-[#10685f] disabled:cursor-not-allowed disabled:opacity-50">
+                  </div>}
+                  <Button onClick={assignInvoice} disabled={!recipientOk || !assignment || (assignment !== "__legalizaciones__" && (selectedAreaApprovers.length === 0 || Boolean(selectedApprover && !selectedAreaApprovers.some((approver) => approver.email.toLowerCase() === selectedApprover.toLowerCase()))))} className="h-10 rounded-xl bg-[#147c70] px-4 text-white hover:bg-[#10685f] disabled:cursor-not-allowed disabled:opacity-50">
                     <Send className="size-4" />
-                    Radicar y asignar
+                    {assignment === "__legalizaciones__" ? "Enviar a Legalizaciones" : "Radicar y asignar"}
                   </Button>
                 </div>
-                {assignment && <p className="mt-2 text-xs text-[#84959a]">{selectedApprover ? `Recibirá la notificación ${selectedApprover}.` : `Recibirán la notificación todos los aprobadores del área: ${selectedAreaApprovers.map((approver) => approver.email).join(", ")}.`}</p>}
+                {assignment && assignment !== "__legalizaciones__" && <p className="mt-2 text-xs text-[#84959a]">{selectedApprover ? `Recibirá la notificación ${selectedApprover}.` : `Recibirán la notificación todos los aprobadores del área: ${selectedAreaApprovers.map((approver) => approver.email).join(", ")}.`}</p>}
               </div>
             )}
 
@@ -2399,23 +2407,16 @@ export default function Home() {
                 <label htmlFor={"legalization-" + invoice.id} className="text-xs font-semibold text-[#557079]">Documento de legalización <span className="text-[#b54d4d]">*</span></label>
                 <Input id={"legalization-" + invoice.id} value={legalizationDraft} onChange={(event) => setLegalizationDraft(event.target.value)} placeholder="Ej. LEG-2026-0042" className="h-10 rounded-xl border-[#cce7e1] bg-white text-sm shadow-none focus-visible:ring-[#6ed1c2]/40" />
                 <Button onClick={confirmLegalization} className="h-10 rounded-xl bg-[#147c70] text-white hover:bg-[#10685f]"><Archive className="size-4" />Confirmar y enviar a Archivo</Button>
+                <Button onClick={() => setDecisionMode("returnFromLegalizations")} variant="outline" className="h-10 rounded-xl border-[#cce7e1] text-[#147c70]"><RotateCcw className="size-4" />Devolver expediente</Button>
                 {invoice.legalizationDocument && <p className="text-xs font-medium text-[#147c70]">Documento registrado: {invoice.legalizationDocument}</p>}
+                {renderDecisionForm()}
               </div>
             )}
 
             {isCurrentRole && role === "Rechazos DIAN manuales" && invoice.stage === "Por rechazar" && (
               <div className="space-y-3 rounded-xl border border-[#efc7c7] bg-[#fff7f7] p-4">
-                <div><p className="text-sm font-semibold text-[#7f3f3f]">Completar rechazo manual</p><p className="mt-1 text-xs leading-5 text-[#9a5b5b]">Realiza el rechazo directamente en la DIAN y adjunta aquí el certificado o soporte.</p></div>
-                <label htmlFor={"rejection-" + invoice.id} className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-dashed border-[#e2bebe] bg-white px-3 py-3 text-sm text-[#7f3f3f]">
-                  <span className="flex min-w-0 items-center gap-2"><Upload className="size-4 shrink-0" /><span className="truncate">{rejectionCertificateDraft || "Seleccionar certificado de rechazo"}</span></span>
-                  <span className="text-xs font-semibold text-[#b54d4d]">Examinar</span>
-                </label>
-                <input id={"rejection-" + invoice.id} type="file" accept=".pdf,.png,.jpg,.jpeg" className="sr-only" onChange={(event) => { const file = event.target.files?.[0] ?? null; setRejectionCertificateUpload(file); setRejectionCertificateDraft(file?.name ?? "") }} />
-                <div className="grid gap-2 sm:grid-cols-2">
-                  <Button onClick={saveRejectionCertificate} disabled={savingFile || !rejectionCertificateUpload} variant="outline" className="h-10 rounded-xl border-[#e2bebe] text-sm text-[#7f3f3f] shadow-none hover:bg-white"><Paperclip className="size-4" />Guardar certificado</Button>
-                  <Button onClick={archiveRejectedInvoice} disabled={!invoice.rejectionCertificate} className="h-10 rounded-xl bg-[#b54d4d] text-white hover:bg-[#963d3d] disabled:cursor-not-allowed disabled:opacity-50"><Archive className="size-4" />Enviar a Archivo</Button>
-                </div>
-                {invoice.rejectionCertificate && <p className="text-xs font-medium text-[#7f3f3f]">Certificado guardado: <a href={invoice.rejectionCertificateUrl} target="_blank" rel="noreferrer" className="underline">{invoice.rejectionCertificate}</a></p>}
+                <div><p className="text-sm font-semibold text-[#7f3f3f]">Completar rechazo manual</p><p className="mt-1 text-xs leading-5 text-[#9a5b5b]">Realiza el rechazo directamente en la DIAN antes de enviar el expediente a Archivo.</p></div>
+                <Button onClick={archiveRejectedInvoice} className="h-10 rounded-xl bg-[#b54d4d] text-white hover:bg-[#963d3d]"><Archive className="size-4" />Enviar a Archivo</Button>
               </div>
             )}
 
@@ -2668,6 +2669,7 @@ export default function Home() {
                         ["Faltan documentos", dianResult.missingDocuments, "bg-[#fff8f2] text-[#a34b18]"],
                         ["NIT no válido", dianResult.invalidRecipient, "bg-[#fff1f1] text-[#b54d4d]"],
                         ["Revisión especial", dianResult.notRadicable, "bg-[#f4f1ff] text-[#62529b]"],
+                        ["Application response omitidos", dianResult.omittedResponses.length, "bg-[#f4f8f8] text-[#36525a]"],
                       ].map(([label, count, tone]) => <div key={String(label)} className={"rounded-xl px-3 py-2.5 " + tone}><p className="text-[11px] font-medium opacity-80">{label}</p><p className="mt-0.5 text-lg font-semibold">{count}</p></div>)}
                     </div>
                     <div className="mt-3 flex flex-col gap-3 rounded-xl border border-[#e1ebeb] bg-[#fbfdfd] px-3 py-3 sm:flex-row sm:items-start sm:justify-between">
@@ -2682,13 +2684,13 @@ export default function Home() {
                       </div>
                       <p className="shrink-0 text-xs text-[#84959a]">{dianResult.fileName}</p>
                     </div>
-                    {dianResult.missing.length > 0 && (role === "Radicador" || role === "Contabilidad") && (
+                    {(dianResult.missing.length > 0 || dianResult.omittedResponses.length > 0) && (role === "Radicador" || role === "Contabilidad") && (
                       <div className="mt-3 rounded-xl border border-[#d8d6ea] bg-[#faf8ff] px-3 py-3">
                         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                           <div className="min-w-0">
                             <p className="text-sm font-semibold text-[#36525a]">Cargar PDF de faltantes en lote</p>
                             <p className="mt-1 text-xs leading-5 text-[#84959a]">
-                              Selecciona los PDF de los {dianResult.missing.length} faltantes. Nómbralos como NIT_PREFIJO_FOLIO.pdf (ej. 890900285_FE_12345.pdf); si no tienen prefijo, usa NIT_SIN_PREFIJO_FOLIO.pdf. También puedes usar el CUFE como nombre del archivo. Se registran solo las coincidencias únicas.
+                              Selecciona los PDF de los {dianResult.missing.length} faltantes. Usa CUFE.pdf, NIT_PREFIJO_FOLIO.pdf o, sin prefijo, NIT_FOLIO.pdf o NIT_SIN_PREFIJO_FOLIO.pdf. Solo se registran coincidencias únicas; los Application response se omiten.
                             </p>
                           </div>
                           <div className="shrink-0">
