@@ -44,6 +44,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
+import { downloadReportWorkbook } from "@/lib/export-xlsx"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
@@ -1147,26 +1148,30 @@ export default function Home() {
     )
   }
 
-  function downloadDianConciliation() {
+  async function downloadDianConciliation() {
     if (!dianResult) return
     const rows = [
       ...dianResult.missing.map((row) => ({ ...row, result: "No estaba radicada · pendiente XML/PDF" })),
       ...dianResult.invalid.map((row) => ({ ...row, result: "No radicada · NIT receptor no coincide" })),
       ...dianResult.notRadicableRows.map((row) => ({ ...row, result: "No aplica para radicación automática" })),
     ]
-    const headers = ["Fila DIAN", "Resultado", "Tipo de documento", "CUFE/CUDE", "NIT emisor", "Nombre emisor", "Prefijo", "Folio", "NIT receptor", "Nombre receptor", "Fecha emisión", "Fecha recepción", "Total", "Estado DIAN"]
-    const escapeCell = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\"/g, "&quot;")
-    const cell = (value: string, className = "") => `<td class="${className}">${escapeCell(value)}</td>`
-    const body = rows.map((row, index) => `<tr class="${index % 2 ? "alt" : ""}">${cell(String(row.rowNumber), "center")}${cell(row.result, "text")}${cell(row.documentType, "text")}${cell(row.cufe || "—", "cufe")}${cell(row.supplierNit, "text")}${cell(row.supplierName, "text")}${cell(row.prefix || "—", "center")}${cell(row.folio, "center")}${cell(row.recipientNit, "text")}${cell(row.recipientName, "text")}${cell(row.issueDate, "text")}${cell(row.receivedAt, "text")}${cell(row.total.toLocaleString("es-CO"), "money")}${cell(row.state, "text")}</tr>`).join("")
-    const table = `<!DOCTYPE html><html xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="utf-8"><style>body{font-family:Aptos,Arial,sans-serif;color:#21414b}.report{width:100%;border-collapse:collapse}.title{padding:16px;background:#0d2833;color:#fff;font-size:18px;font-weight:700}.meta{padding:8px;background:#e8f6f3;color:#147c70;font-size:11px}th{padding:8px;border:1px solid #0f665e;background:#147c70;color:#fff;font-size:10px;text-align:left}td{padding:7px;border:1px solid #dce7e7;font-size:10px;vertical-align:top;word-break:break-word}tr.alt td{background:#f7fbfb}.center{text-align:center}.money{text-align:right;white-space:nowrap}.cufe{font-family:Consolas,monospace;font-size:8px;word-break:break-all}.text{mso-number-format:"@"}</style></head><body><table class="report"><tr><td colspan="${headers.length}" class="title">Informe de conciliación con listado DIAN</td></tr><tr><td colspan="${headers.length}" class="meta">${escapeCell(dianResult.fileName)} · NIT receptor esperado ${dianResult.expectedRecipientNit} · Faltantes identificados: ${dianResult.missingDocuments}</td></tr><tr>${headers.map((header) => `<th>${escapeCell(header)}</th>`).join("")}</tr>${body}</table></body></html>`
-    const blob = new Blob([table], { type: "application/vnd.ms-excel;charset=utf-8" })
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement("a")
-    anchor.href = url
-    anchor.download = "informe-conciliacion-dian.xls"
-    anchor.click()
-    URL.revokeObjectURL(url)
-    showToast("Informe de conciliación descargado.")
+    const headers = ["Fila DIAN", "Resultado", "Tipo de documento", "CUFE/CUDE", "NIT emisor", "Nombre emisor", "Prefijo", "No° Documento", "NIT receptor", "Nombre receptor", "Fecha emisión", "Fecha recepción", "Total", "Estado DIAN"]
+    try {
+      await downloadReportWorkbook({
+        title: "Informe de conciliación con listado DIAN",
+        details: [`${dianResult.fileName} · NIT receptor esperado ${dianResult.expectedRecipientNit} · Faltantes identificados: ${dianResult.missingDocuments}`],
+        headers,
+        rows: rows.map((row) => [
+          row.rowNumber, row.result, row.documentType, row.cufe || "—", row.supplierNit,
+          row.supplierName, row.prefix || "—", row.folio, row.recipientNit, row.recipientName,
+          row.issueDate, row.receivedAt, row.total, row.state,
+        ]),
+        moneyColumns: [13],
+      }, "informe-conciliacion-dian.xlsx")
+      showToast("Informe de conciliación descargado.")
+    } catch (error) {
+      showToast(error instanceof Error ? `No fue posible generar el informe: ${error.message}` : "No fue posible generar el informe.")
+    }
   }
 
   function changePdfZoom(delta: number) {
@@ -1586,7 +1591,7 @@ export default function Home() {
     }
   }
 
-  function downloadExcel() {
+  async function downloadExcel() {
     const headers = [
       "N.º",
       "NIT proveedor",
@@ -1608,77 +1613,34 @@ export default function Home() {
       "Bandeja actual",
       "Estado",
     ]
-    const escapeCell = (value: string) =>
-      value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
     const sortedInvoices = [...invoices].sort((a, b) => a.dueDate.localeCompare(b.dueDate))
     const totalAmount = sortedInvoices.reduce((sum, invoice) => sum + invoice.amount, 0)
-    const cell = (value: string, className = "") => `<td class="${className}">${escapeCell(value)}</td>`
-    const rows = sortedInvoices
-      .map((invoice, index) => {
-        const days = daysUntil(invoice.dueDate)
-        const dueClass = days < 0 ? " overdue" : days <= 3 ? " due-soon" : ""
-        const dueLabel = days < 0 ? "Vencida" : days === 0 ? "Vence hoy" : days <= 3 ? "Revisar pronto" : "En plazo"
-        const rowClass = index % 2 === 1 ? "alt" : ""
-        return `<tr class="${rowClass}">${cell(String(index + 1), "center")}${cell(invoice.nit, "text")}${cell(invoice.supplier, "text supplier")}${cell(invoice.documentType ?? "Factura electrónica", "text")}${cell(invoice.documentReference ?? "—", "text")}${cell(invoice.cufe ?? "No encontrado", "cufe text")}${cell(invoice.relatedDocumentReference ?? "—", "text")}${cell(invoice.documentReason ?? "—", "text")}${cell(invoice.causationDocument ?? "Pendiente", "text")}${cell(invoice.legalizationDocument ?? "—", "text")}${cell(invoice.prefix || "—", "center text")}${cell(invoice.folio, "center text")}${cell(invoice.received, "text")}${`<td class="text${dueClass}">${escapeCell(formatDate(invoice.dueDate))}<br><span class="due-label">${dueLabel}</span></td>`}${`<td class="money">${invoice.amount}</td>`}${cell(invoice.area || "Pendiente", "text")}${cell(invoice.costCenter || "Pendiente", "text")}${cell(invoice.currentRole, "text")}${cell(invoice.stage, "text")}</tr>`
-      })
-      .join("")
-    const table = `<!DOCTYPE html>
-<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
-<head>
-  <meta charset="utf-8">
-  <style>
-    @page { margin: 0.45in; }
-    body { font-family: Aptos, Arial, sans-serif; color: #21414b; }
-    .report { width: 100%; border-collapse: collapse; table-layout: fixed; }
-    .title { padding: 18px 16px; background: #0d2833; color: #ffffff; font-size: 20px; font-weight: 700; text-align: left; }
-    .subtitle { padding: 9px 16px; background: #e8f6f3; color: #147c70; font-size: 12px; font-weight: 600; text-align: left; }
-    .meta { padding: 7px 16px; background: #f4f8f8; color: #688187; font-size: 11px; text-align: left; }
-    .spacer { height: 10px; border: 0; }
-    .metric { padding: 10px 12px; border: 1px solid #dce7e7; background: #f7fbfb; font-size: 11px; text-align: left; }
-    .metric-label { color: #688187; }
-    .metric-value { color: #21414b; font-size: 15px; font-weight: 700; }
-    th { padding: 9px 8px; border: 1px solid #0f665e; background: #147c70; color: #ffffff; font-size: 10px; font-weight: 700; text-align: left; vertical-align: middle; }
-    td { padding: 8px; border: 1px solid #dce7e7; font-size: 10px; vertical-align: top; word-wrap: break-word; }
-    tr.alt td { background: #f7fbfb; }
-    .center { text-align: center; }
-    .right, .money { text-align: right; white-space: nowrap; }
-    .text { mso-number-format: "@"; }
-    .money { mso-number-format: "$ #,##0"; }
-    .supplier { width: 17%; }
-    .cufe { width: 26%; font-family: Consolas, monospace; font-size: 8px; word-break: break-all; }
-    .overdue { background: #fff1f1 !important; color: #b54d4d; font-weight: 700; }
-    .due-soon { background: #fff8f2 !important; color: #a34b18; font-weight: 700; }
-    .due-label { font-size: 9px; font-weight: 600; }
-    .footer { padding: 10px 12px; background: #f4f8f8; color: #688187; font-size: 10px; text-align: left; }
-  </style>
-</head>
-<body>
-  <table class="report">
-    <tr><td colspan="${headers.length}" class="title">Relación de facturas recibidas</td></tr>
-    <tr><td colspan="${headers.length}" class="subtitle">Inversora Arcilaza S.A.S. · NIT ${expectedRecipientNit}</td></tr>
-    <tr><td colspan="${headers.length}" class="meta">Generado el ${formatDate("2026-09-15")} · Facturas ordenadas por fecha de vencimiento · Destinatario validado</td></tr>
-    <tr><td colspan="${headers.length}" class="spacer"></td></tr>
-    <tr>
-      <td colspan="4" class="metric"><span class="metric-label">Documentos incluidos</span><br><span class="metric-value">${sortedInvoices.length}</span></td>
-      <td colspan="5" class="metric"><span class="metric-label">Valor total</span><br><span class="metric-value">$ ${totalAmount.toLocaleString("es-CO")}</span></td>
-      <td colspan="5" class="metric"><span class="metric-label">Corte de información</span><br><span class="metric-value">${formatDate("2026-09-15")}</span></td>
-      <td colspan="5" class="metric"><span class="metric-label">Fuente</span><br><span class="metric-value">Correo electrónico / DIAN</span></td>
-    </tr>
-    <tr><td colspan="${headers.length}" class="spacer"></td></tr>
-    <tr>${headers.map((header) => `<th>${escapeCell(header)}</th>`).join("")}</tr>
-    ${rows}
-    <tr><td colspan="${headers.length}" class="footer">Relación preparada para revisión y conciliación con el listado de facturas recibidas de la DIAN.</td></tr>
-  </table>
-</body>
-</html>`
-    const blob = new Blob([table], { type: "application/vnd.ms-excel;charset=utf-8" })
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement("a")
-    anchor.href = url
-    anchor.download = "relacion-facturas-recibidas-inversora-arcilaza.xls"
-    anchor.click()
-    URL.revokeObjectURL(url)
-    showToast("Relación para Excel descargada.")
+    try {
+      await downloadReportWorkbook({
+        title: "Relación de facturas recibidas",
+        details: [
+          `Inversora Arcilaza S.A.S. · NIT ${expectedRecipientNit}`,
+          `Documentos incluidos: ${sortedInvoices.length} · Valor total: $ ${totalAmount.toLocaleString("es-CO")}`,
+          "Facturas ordenadas por fecha de vencimiento · Fuente: Correo electrónico / DIAN",
+        ],
+        headers,
+        rows: sortedInvoices.map((invoice, index) => {
+          const days = daysUntil(invoice.dueDate)
+          const dueLabel = days < 0 ? "Vencida" : days === 0 ? "Vence hoy" : days <= 3 ? "Revisar pronto" : "En plazo"
+          return [
+            index + 1, invoice.nit, invoice.supplier, invoice.documentType ?? "Factura electrónica",
+            invoice.documentReference ?? "—", invoice.cufe ?? "No encontrado", invoice.relatedDocumentReference ?? "—",
+            invoice.documentReason ?? "—", invoice.causationDocument ?? "Pendiente", invoice.legalizationDocument ?? "—",
+            invoice.prefix || "—", invoice.folio, invoice.received, `${formatDate(invoice.dueDate)}\n${dueLabel}`,
+            invoice.amount, invoice.area || "Pendiente", invoice.costCenter || "Pendiente", invoice.currentRole, invoice.stage,
+          ]
+        }),
+        moneyColumns: [15],
+      }, "relacion-facturas-recibidas-inversora-arcilaza.xlsx")
+      showToast("Relación para Excel descargada.")
+    } catch (error) {
+      showToast(error instanceof Error ? `No fue posible generar la relación: ${error.message}` : "No fue posible generar la relación.")
+    }
   }
 
   function countForTab(tab: string) {
