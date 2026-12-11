@@ -307,7 +307,7 @@ const tabsByRole: Record<Role, string[]> = {
 
 const returnReasonOptions = [
   "Falta de documentos o soportes",
-  "Mala asignación",
+  "Área no corresponde",
   "Datos incompletos o incorrectos",
   "Centro de costos o área",
   "Corrección solicitada al proveedor",

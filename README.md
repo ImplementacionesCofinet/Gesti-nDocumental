@@ -62,6 +62,10 @@ En la base de producción existente, cuyo esquema inicial se creó manualmente, 
 
 Para una base que ya tiene aplicadas las migraciones hasta `0005_vengeful_midnight.sql`, aplica en orden las migraciones `0006_last_vengeance.sql` a `0009_condemned_banshee.sql` desde Neon SQL Editor. Estas crean el registro persistente de lotes y sus documentos asociados.
 
+La migración `0010_rename_return_category.sql` actualiza el motivo histórico «Mala asignación» a «Área no corresponde» y guarda los estados originales afectados en `migration_0010_return_category_backup`. Antes de aplicarla, respalda la base y pausa las escrituras; si se ejecuta manualmente, ejecuta el archivo completo en una sola transacción. No la ejecutes por segunda vez sobre una base ya migrada.
+
+Para revertirla, pausa la aplicación y ejecuta completo `drizzle/rollback/0010_rename_return_category.sql` como una sola sesión. La reversión conserva otros cambios y eventos añadidos, pero se detiene si alguno de los eventos o categorías migrados fue modificado o desplazado; en ese caso, revisa el conflicto y el respaldo antes de proceder. Si la migración se aplicó mediante Drizzle, también debe ajustarse el registro de migraciones de Drizzle de forma controlada antes de volver a aplicarla; el SQL de reversión no lo modifica.
+
 No ejecutes migraciones automáticamente en cada build de Vercel. El esquema actual persiste las facturas, referencias a archivos, idempotencia de ingesta e información de workflow. No hay un proceso automático de importación desde una base D1 anterior; antes del corte, valida si existen datos que deban migrarse.
 
 ## Desarrollo y despliegue
