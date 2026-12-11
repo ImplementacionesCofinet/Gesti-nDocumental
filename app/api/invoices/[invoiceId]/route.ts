@@ -59,7 +59,7 @@ const editableDocumentTypes = new Set([
   "Factura electrónica", "Nota crédito", "Nota débito", "Documento equivalente",
 ]);
 const validReturnCategories = new Set([
-  "Falta de documentos o soportes", "Mala asignación", "Datos incompletos o incorrectos",
+  "Falta de documentos o soportes", "Área no corresponde", "Datos incompletos o incorrectos",
   "Centro de costos o área", "Corrección solicitada al proveedor", "Diferencia de valor o concepto", "Otro",
 ]);
 const causationDocumentPattern = /^[A-Z]{2,5}-\d+(?:-\d+)*$/;
