@@ -1155,7 +1155,7 @@ export default function Home() {
       ...dianResult.invalid.map((row) => ({ ...row, result: "No radicada · NIT receptor no coincide" })),
       ...dianResult.notRadicableRows.map((row) => ({ ...row, result: "No aplica para radicación automática" })),
     ]
-    const headers = ["Fila DIAN", "Resultado", "Tipo de documento", "CUFE/CUDE", "NIT emisor", "Nombre emisor", "Prefijo", "No° Documento", "NIT receptor", "Nombre receptor", "Fecha emisión", "Fecha recepción", "Total", "Estado DIAN"]
+    const headers = ["Fila DIAN", "Resultado", "Tipo de documento", "CUFE/CUDE", "NIT emisor", "Nombre emisor", "Prefijo", "No. de documento", "NIT receptor", "Nombre receptor", "Fecha emisión", "Fecha recepción", "Total", "Estado DIAN"]
     try {
       await downloadReportWorkbook({
         title: "Informe de conciliación con listado DIAN",
@@ -1604,7 +1604,7 @@ export default function Home() {
       "Documento de causación",
       "Documento de legalización",
       "Prefijo",
-      "Folio",
+      "No. de documento",
       "Fecha factura recibida",
       "Fecha de vencimiento",
       "Valor",
