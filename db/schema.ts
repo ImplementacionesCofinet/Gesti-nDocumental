@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
-import { bigint, boolean, index, integer, jsonb, pgTable, primaryKey, serial, text, uniqueIndex } from "drizzle-orm/pg-core";
+import { bigint, boolean, index, integer, jsonb, pgTable, primaryKey, serial, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import type { InvoiceEventType } from "@/lib/invoice-event-types";
 
 export const paymentBatches = pgTable("payment_batches", {
   id: text("id").primaryKey(),
@@ -51,6 +52,37 @@ export const invoiceRecords = pgTable(
     sourceKeyUnique: uniqueIndex("uq_invoice_records_source_key").on(table.sourceKey),
     currentRoleIndex: index("idx_invoice_records_current_role").on(table.currentRole),
     dueDateIndex: index("idx_invoice_records_due_date").on(table.dueDate),
+  }),
+);
+
+export const invoiceEvents = pgTable(
+  "factura_eventos",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    invoiceId: text("factura_id")
+      .notNull()
+      .references(() => invoiceRecords.id, { onDelete: "restrict" }),
+    eventType: text("tipo_evento").$type<InvoiceEventType>().notNull(),
+    fromStage: text("estado_origen"),
+    fromRole: text("bandeja_origen"),
+    toStage: text("estado_destino"),
+    toRole: text("bandeja_destino"),
+    area: text("area"),
+    userId: text("usuario_id"),
+    role: text("rol"),
+    occurredAt: timestamp("fecha_hora", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    reason: text("motivo_comentario"),
+    origin: text("origen", {
+      enum: ["aplicativo", "migracion_excel", "admin", "backfill"],
+    }).notNull().default("aplicativo"),
+    metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
+  },
+  (table) => ({
+    invoiceDateIndex: index("idx_factura_eventos_factura_fecha").on(table.invoiceId, table.occurredAt),
+    typeDateIndex: index("idx_factura_eventos_tipo_fecha").on(table.eventType, table.occurredAt),
+    backfillRadicationUnique: uniqueIndex("uq_factura_eventos_backfill_radicacion")
+      .on(table.invoiceId)
+      .where(sql`${table.eventType} = 'radicacion' AND ${table.origin} = 'backfill'`),
   }),
 );
 

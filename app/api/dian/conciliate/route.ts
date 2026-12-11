@@ -1,8 +1,9 @@
 import { and, desc, inArray, notLike } from "drizzle-orm"
 import { getDb } from "@/db"
 import { requireApiUser } from "@/lib/api-auth"
-import { invoiceRecords } from "@/db/schema"
+import { invoiceEvents, invoiceRecords } from "@/db/schema"
 import { readDianWorkbook, type DianRow } from "@/lib/dian-xlsx"
+import { invoiceEventTypes } from "@/lib/invoice-event-types"
 
 const expectedRecipientNit = "901373083"
 
@@ -50,6 +51,7 @@ export async function POST(request: Request) {
 
     const parsed = readDianWorkbook(new Uint8Array(await file.arrayBuffer()))
     const db = getDb()
+    const reportUploadedAt = new Date()
     const existing = await db.select().from(invoiceRecords)
       .where(and(
         notLike(invoiceRecords.sourceKey, "pdf:%"),
@@ -69,6 +71,7 @@ export async function POST(request: Request) {
     const missingDocuments: ReturnType<typeof rowSummary>[] = []
     const invalidRecipient: ReturnType<typeof rowSummary>[] = []
     const notRadicable: ReturnType<typeof rowSummary>[] = []
+    const reportEvents: typeof invoiceEvents.$inferInsert[] = []
     const matchedBy = { cufe: 0, supplierDocument: 0 }
 
     for (const row of parsed.rows) {
@@ -83,6 +86,30 @@ export async function POST(request: Request) {
       }
       const cufeMatch = row.cufe ? byCufe.get(row.cufe.trim().toLowerCase()) : undefined
       const documentMatch = bySupplierDocument.get(invoiceKey(row.supplierNit, row.prefix, row.folio))
+      const match = cufeMatch ?? documentMatch
+      if (match) {
+        reportEvents.push({
+          invoiceId: match.id,
+          eventType: invoiceEventTypes.dianReportLoaded,
+          fromStage: match.stage,
+          fromRole: match.currentRole,
+          toStage: match.stage,
+          toRole: match.currentRole,
+          area: match.area || null,
+          userId: user.email.toLowerCase(),
+          role: user.role,
+          occurredAt: reportUploadedAt,
+          reason: `Se cargó y concilió el reporte DIAN ${file.name}.`,
+          origin: user.role === "Administrador" ? "admin" : "aplicativo",
+          metadata: {
+            actorName: user.name,
+            source: "reporte_dian",
+            fileName: file.name,
+            rowNumber: row.rowNumber,
+            matchedBy: cufeMatch ? "cufe" : "nit_prefijo_folio",
+          },
+        });
+      }
       if (cufeMatch) {
         matchedBy.cufe += 1
         alreadyRadicated.push(summary)
@@ -94,9 +121,13 @@ export async function POST(request: Request) {
       }
     }
 
+    if (reportEvents.length > 0) {
+      await db.insert(invoiceEvents).values(reportEvents);
+    }
+
     return Response.json({
       fileName: file.name,
-      uploadedAt: new Date().toISOString(),
+      uploadedAt: reportUploadedAt.toISOString(),
       expectedRecipientNit,
       totalRows: parsed.rows.length,
       invoiceRows: alreadyRadicated.length + missingDocuments.length + invalidRecipient.length,

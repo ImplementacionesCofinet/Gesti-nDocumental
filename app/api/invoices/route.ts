@@ -6,6 +6,8 @@ import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
 import { areaForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
+import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery } from "@/lib/invoice-events";
+import { invoiceEventTypes } from "@/lib/invoice-event-types";
 
 type InvoiceFileRow = typeof invoiceFiles.$inferSelect;
 const acceptedDocumentTypes = [
@@ -268,7 +270,7 @@ export async function POST(request: Request) {
     };
 
     await uploadDocument(uploadedObjectKey, bytes, "application/pdf");
-    await db.insert(invoiceRecords).values({
+    await insertInvoiceWithEventQuery({
       id: invoiceId,
       sourceKey: `manual:${invoiceId}`,
       number,
@@ -295,8 +297,19 @@ export async function POST(request: Request) {
       mailbox: `Registro manual por ${user.role}`,
       sourceMessageId: invoiceId,
       sourceAttachmentId: fileId,
+    }, {
+      type: invoiceEventTypes.radication,
+      actor: { email: user.email, name: user.name, role: user.role },
+      toStage: "Nueva",
+      toRole: "Radicador",
+      area: null,
+      metadata: {
+        source: "manual",
+        filename: `${baseName}.pdf`,
+        fileId,
+      },
     });
-    await db.insert(invoiceFiles).values({
+    await insertInvoiceFileWithEventQuery({
       id: fileId,
       invoiceId,
       filename: `${baseName}.pdf`,
@@ -304,6 +317,14 @@ export async function POST(request: Request) {
       contentType: "application/pdf",
       objectKey: uploadedObjectKey,
       size: bytes.byteLength,
+    }, {
+      type: invoiceEventTypes.documentUploaded,
+      actor: { email: user.email, name: user.name, role: user.role },
+      fromStage: "Nueva",
+      fromRole: "Radicador",
+      toStage: "Nueva",
+      toRole: "Radicador",
+      metadata: { filename: `${baseName}.pdf`, fileKind: "pdf", source: "manual" },
     });
 
     return Response.json({ id: invoiceId }, { status: 201 });

@@ -1,9 +1,11 @@
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { deleteDocument, uploadDocument } from "@/lib/document-storage";
 import { areaForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
+import { updateInvoiceWithEventQuery } from "@/lib/invoice-events";
+import { invoiceEventTypes } from "@/lib/invoice-event-types";
 
 const maxFileSize = 4 * 1024 * 1024;
 
@@ -93,43 +95,78 @@ export async function POST(
     await uploadDocument(objectKey, bytes, contentType);
 
     try {
-      const [savedFile] = await db.insert(invoiceFiles).values({
-        id: fileId,
-        invoiceId,
-        filename,
-        fileKind: kind,
-        contentType,
-        objectKey,
-        size: bytes.byteLength,
-      }).returning({ id: invoiceFiles.id, filename: invoiceFiles.filename });
-
-      if (kind === "rejection_credit_note" || kind === "rejection_certificate" || kind === "payment_proof") {
-        const stateField = kind === "rejection_credit_note"
-          ? "rejectionCreditNote"
-          : kind === "rejection_certificate"
-            ? "rejectionCertificate"
-            : "paymentProof";
-        await db.update(invoiceRecords)
-          .set({
-            workflowState: { ...invoice.workflowState, [stateField]: fileId },
-            history: JSON.stringify([
-              `${new Date().toISOString()} · ${user.name} (${user.role}) cargó ${filename}`,
-              ...parseHistory(invoice.history),
-            ]),
-            updatedAt: new Date().toISOString(),
-          })
-          .where(eq(invoiceRecords.id, invoiceId));
-      } else {
-        await db.update(invoiceRecords)
-          .set({
-            history: JSON.stringify([
-              `${new Date().toISOString()} · ${user.name} (${user.role}) cargó ${filename}`,
-              ...parseHistory(invoice.history),
-            ]),
-            updatedAt: new Date().toISOString(),
-          })
-          .where(eq(invoiceRecords.id, invoiceId));
+      const stateField = kind === "rejection_credit_note"
+        ? "rejectionCreditNote"
+        : kind === "rejection_certificate"
+          ? "rejectionCertificate"
+          : kind === "payment_proof"
+            ? "paymentProof"
+            : null;
+      const now = new Date().toISOString();
+      const updatedWorkflowState = stateField
+        ? { ...invoice.workflowState, [stateField]: fileId }
+        : invoice.workflowState;
+      const history = JSON.stringify([
+        `${now} · ${user.name} (${user.role}) cargó ${filename}`,
+        ...parseHistory(invoice.history),
+      ]);
+      const [batchFileRows, batchEventRows] = await db.batch([
+        db.insert(invoiceFiles).values({
+          id: fileId,
+          invoiceId,
+          filename,
+          fileKind: kind,
+          contentType,
+          objectKey,
+          size: bytes.byteLength,
+        }).returning({ id: invoiceFiles.id, filename: invoiceFiles.filename }),
+        updateInvoiceWithEventQuery({
+          set: {
+            workflowState: updatedWorkflowState,
+            history,
+            updatedAt: now,
+          },
+          where: and(
+            eq(invoiceRecords.id, invoiceId),
+            eq(invoiceRecords.updatedAt, invoice.updatedAt),
+          ),
+          event: {
+            type: kind === "payment_proof"
+              ? invoiceEventTypes.paymentProofUploaded
+              : invoiceEventTypes.documentUploaded,
+            actor: { email: user.email, name: user.name, role: user.role },
+            fromStage: invoice.stage,
+            fromRole: invoice.currentRole,
+            toStage: invoice.stage,
+            toRole: invoice.currentRole,
+            area: invoice.area || null,
+            occurredAt: new Date(now),
+            reason: `Se cargó ${filename}`,
+            origin: user.role === "Administrador" ? "admin" : "aplicativo",
+            metadata: {
+              fileId,
+              filename,
+              fileKind: kind,
+              contentType,
+              size: bytes.byteLength,
+              paymentBatchId: invoice.workflowState.paymentBatchId ?? null,
+            },
+          },
+        }),
+        db.execute(sql`
+          SELECT CASE WHEN EXISTS (
+            SELECT 1
+            FROM factura_eventos
+            WHERE factura_id = ${invoiceId}
+              AND metadata->>'fileId' = ${fileId}
+          ) THEN 1 ELSE CAST('factura-evento-no-registrado' AS integer) END
+        `),
+      ] as const);
+      if (!Array.isArray(batchFileRows) || batchFileRows.length !== 1 ||
+          !Array.isArray(batchEventRows) || batchEventRows.length !== 1) {
+        throw new Error("No fue posible registrar el archivo y su evento de auditoría.");
       }
+      const savedFile = batchFileRows[0] as { id: string; filename: string };
 
       return Response.json({
         id: savedFile.id,

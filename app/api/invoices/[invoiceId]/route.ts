@@ -4,6 +4,8 @@ import { requireApiUser } from "@/lib/api-auth";
 import { approverEmailsForArea, areaForEmail, isAssignedToApproverGroup, rolesForEmail } from "@/lib/app-users";
 import type { AppRole } from "@/lib/api-auth";
 import { invoiceFiles, invoiceRecords, paymentBatchItems, workflowNotifications } from "@/db/schema";
+import { updateInvoiceWithEvent } from "@/lib/invoice-events";
+import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { renameInvoiceStorage } from "@/lib/document-storage";
 import { sendMicrosoftGraphMail } from "@/lib/microsoft-graph";
@@ -453,6 +455,10 @@ export async function PATCH(
     }
     const movement = typeof requestedMovement === "string" ? requestedMovement.trim().slice(0, 1000) : "Actualización del expediente";
     const moved = targetRole !== invoice.currentRole || targetStage !== invoice.stage;
+    const assignmentOrAreaChanged = assignedTo !== invoice.assignedTo ||
+      Boolean(targetApproverArea && targetApproverArea.toLowerCase() !== existingApproverArea.toLowerCase()) ||
+      (typeof updates.area === "string" && updates.area.trim().toLowerCase() !== invoice.area.toLowerCase());
+    const adminMoved = user.role === "Administrador" && (moved || assignmentOrAreaChanged);
     const existingVisits = priorVisits;
     let workflowVisits = existingVisits;
     if (moved) {
@@ -587,8 +593,8 @@ export async function PATCH(
       renamedFiles = await renameInvoiceStorage(files, targetBaseName);
     }
 
-    const [updated] = await db.update(invoiceRecords)
-      .set({
+    const [updated] = await updateInvoiceWithEvent({
+      set: {
         ...documentUpdates,
         stage: targetStage,
         currentRole: targetRole,
@@ -600,9 +606,72 @@ export async function PATCH(
         workflowState,
         history: JSON.stringify(history),
         updatedAt: now,
-      })
-      .where(and(eq(invoiceRecords.id, invoiceId), eq(invoiceRecords.updatedAt, invoice.updatedAt)))
-      .returning({ id: invoiceRecords.id });
+      },
+      where: and(eq(invoiceRecords.id, invoiceId), eq(invoiceRecords.updatedAt, invoice.updatedAt)),
+      event: {
+        type: adminMoved
+          ? invoiceEventTypes.adminMove
+          : targetRole === "Rechazos DIAN manuales" && moved
+            ? invoiceEventTypes.rejection
+            : invoice.currentRole === "Tesorería" && targetRole === "Aprobación de pago" && moved
+              ? invoiceEventTypes.paymentApprovalReturn
+              : returnRoute
+                ? invoiceEventTypes.return
+                : invoice.currentRole === "Radicador" && targetRole === "Aprobador" &&
+                  (moved || assignmentOrAreaChanged)
+                  ? invoiceEventTypes.assignment
+                  : stateUpdates.causationDocument !== undefined
+                        ? invoiceEventTypes.causation
+                        : stateUpdates.legalizationDocument !== undefined
+                      ? invoiceEventTypes.legalization
+                      : invoice.currentRole === "Aprobador" && targetRole === "Contabilidad" && moved
+                        ? invoiceEventTypes.approval
+                        : targetRole === "Legalizaciones" && moved
+                          ? invoiceEventTypes.sentToLegalizations
+                          : targetRole === "Preparación de pago" && moved
+                            ? invoiceEventTypes.paymentPreparation
+                            : targetRole === "Tesorería" && moved
+                              ? invoiceEventTypes.paymentApproval
+                              : targetStage === "Archivada" && invoice.currentRole === "Tesorería"
+                                ? invoiceEventTypes.payment
+                                : stateUpdates.paymentApprovalStatus !== undefined
+                                  ? invoiceEventTypes.paymentApproval
+                                  : newComments.length > 0
+                                    ? invoiceEventTypes.comment
+                                    : invoiceEventTypes.invoiceUpdated,
+        actor: { email: user.email, name: user.name, role: user.role },
+        fromStage: invoice.stage,
+        fromRole: invoice.currentRole,
+        toStage: targetStage,
+        toRole: targetRole,
+        area: targetApproverArea ||
+          (typeof updates.area === "string" ? updates.area.trim() : invoice.area) ||
+          null,
+        reason: returnRoute
+          ? String(
+              stateUpdates.internalReturnReason ?? stateUpdates.accountingReturnReason ??
+              stateUpdates.treasuryReturnReason ?? stateUpdates.rejectionReason ?? "",
+            ).trim() || movement
+          : newComments[0]?.text ?? movement,
+        origin: user.role === "Administrador" ? "admin" : "aplicativo",
+        occurredAt: new Date(now),
+        metadata: {
+          movement,
+          changedFields: Object.keys(updates),
+          assignedToBefore: invoice.assignedTo,
+          assignedToAfter: assignedTo,
+          areaBefore: invoice.area,
+          areaAfter: targetApproverArea ||
+            (typeof updates.area === "string" ? updates.area.trim() : invoice.area),
+          returnReasonCategory: requestedReturnCategory ?? null,
+          comments: newComments.map((comment) => comment.text),
+          renamedFiles: renamedFiles.map((file) => ({
+            filename: file.filename,
+            objectKey: file.objectKey,
+          })),
+        },
+      },
+    });
 
     if (!updated) return Response.json({ error: "El expediente cambió en otra sesión. Actualiza la bandeja e inténtalo de nuevo." }, { status: 409 });
     if (invoice.currentRole === "Tesorería" && targetRole === "Contabilidad" && typeof previousState.paymentBatchId === "string") {
@@ -677,7 +746,7 @@ export async function PATCH(
       }
     }
 
-    return Response.json({ id: updated.id, workflowState, history, warnings });
+    return Response.json({ id: updated.invoiceId, workflowState, history, warnings });
   } catch (error) {
     const message = error instanceof Error ? error.message : "No fue posible actualizar la factura.";
     return Response.json({ error: message }, { status: 400 });

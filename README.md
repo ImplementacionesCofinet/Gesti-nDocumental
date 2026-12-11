@@ -62,9 +62,54 @@ En la base de producción existente, cuyo esquema inicial se creó manualmente, 
 
 Para una base que ya tiene aplicadas las migraciones hasta `0005_vengeful_midnight.sql`, aplica en orden las migraciones `0006_last_vengeance.sql` a `0009_condemned_banshee.sql` desde Neon SQL Editor. Estas crean el registro persistente de lotes y sus documentos asociados.
 
-La migración `0010_rename_return_category.sql` actualiza el motivo histórico «Mala asignación» a «Área no corresponde» y guarda los estados originales afectados en `migration_0010_return_category_backup`. Antes de aplicarla, respalda la base y pausa las escrituras; si se ejecuta manualmente, ejecuta el archivo completo en una sola transacción. No la ejecutes por segunda vez sobre una base ya migrada.
+La migración `0010_rename_return_category.sql` actualiza el motivo histórico «Mala asignación» a «Área no corresponde» y guarda los estados originales afectados en `migration_0010_return_category_backup`. Las migraciones `0010` y `0011_factura_eventos.sql` deben aplicarse en producción con el migrador de Drizzle después de la limpieza de la Fase 0 y antes de desplegar código de la Fase 1B. No publiques ese código hasta confirmar que ambas migraciones están aplicadas.
+
+Antes de ejecutar el migrador, respalda la base, pausa las escrituras y consulta el registro de Drizzle en la base de producción:
+
+```sql
+SELECT id, created_at, hash
+FROM drizzle.__drizzle_migrations
+ORDER BY created_at DESC
+LIMIT 5;
+
+SELECT created_at
+FROM drizzle.__drizzle_migrations
+WHERE created_at IN (1796949770000, 1796953367803)
+ORDER BY created_at;
+```
+
+La última marca debe ser `1796420146423` (`0009_condemned_banshee`) y la segunda consulta debe devolver cero filas. Si no existe el registro, la última marca es diferente o alguna migración objetivo ya aparece, detente y reconcilia el estado antes de continuar; no insertes marcas manualmente. En un entorno seguro, confirma que `DATABASE_URL` apunta a producción y ejecuta:
+
+```sh
+pnpm db:migrate
+```
+
+El comando aplica todas las migraciones posteriores a la última marca, no solo una seleccionada; con el estado verificado anterior ejecutará 0010 y 0011 en orden. No lo ejecutes desde builds ni despliegues automáticos. Si falla, no lo repitas sin revisar el esquema y el registro, porque Neon HTTP puede dejar cambios parciales.
+
+Después, confirma que el registro contiene las marcas `1796949770000` y `1796953367803`, que existe `migration_0010_return_category_backup` y que 0011 creó `factura_eventos`, sus índices y el trigger `factura_eventos_append_only`. Solo entonces se puede desplegar el código de la Fase 1B. No se han aplicado estas migraciones en producción.
 
 Para revertirla, pausa la aplicación y ejecuta completo `drizzle/rollback/0010_rename_return_category.sql` como una sola sesión. La reversión conserva otros cambios y eventos añadidos, pero se detiene si alguno de los eventos o categorías migrados fue modificado o desplazado; en ese caso, revisa el conflicto y el respaldo antes de proceder. Si la migración se aplicó mediante Drizzle, también debe ajustarse el registro de migraciones de Drizzle de forma controlada antes de volver a aplicarla; el SQL de reversión no lo modifica.
+
+La reversión de `0011` está en `drizzle/rollback/0011_factura_eventos.sql`; elimina la bitácora y sus eventos, por lo que requiere respaldo, pausa de la aplicación y autorización. Si las migraciones se aplicaron mediante Drizzle, la reversión del SQL no actualiza el registro de Drizzle y este debe reconciliarse de forma controlada antes de volver a aplicar.
+
+El trigger bloquea `UPDATE` y `DELETE` sobre los eventos salvo que la sesión de mantenimiento ejecute `SET LOCAL app.mantenimiento_eventos = 'on'` dentro de una transacción. La aplicación no activa esa variable. Toda operación de mantenimiento debe estar autorizada y ser explícita.
+
+Después de terminar la limpieza y aplicar 0010 y 0011, revisa el backfill de arranque. El comando usa `--dry-run` por defecto y no escribe; para ejecutarlo explícitamente:
+
+```sh
+pnpm events:backfill
+pnpm events:backfill -- --apply
+```
+
+El backfill es idempotente: no vuelve a insertar el evento `radicacion` con origen `backfill` si ya existe para esa factura. La columna `created_at` de `invoice_records` es actualmente `text`; el script comprueba los tipos y trata los valores con zona como instantes y los timestamps sin zona como hora local de `America/Bogota`. Guarda los valores originales `created_at` y `received_at` en `metadata`; `fecha_hora` usa la fecha de creación del registro, no `received_at`.
+
+Ejemplos de interpretación del backfill:
+
+| `created_at` almacenado | `fecha_hora` guardado (UTC) | Hora mostrada en Bogotá |
+|---|---|---|
+| `2026-12-11T12:00:00.000Z` | `2026-12-11T12:00:00Z` | `2026-12-11 07:00` |
+| `2026-12-11 07:00:00` (sin zona) | `2026-12-11T12:00:00Z` | `2026-12-11 07:00` |
+| `2026-12-11 12:00:00+00` | `2026-12-11T12:00:00Z` | `2026-12-11 07:00` |
 
 No ejecutes migraciones automáticamente en cada build de Vercel. El esquema actual persiste las facturas, referencias a archivos, idempotencia de ingesta e información de workflow. No hay un proceso automático de importación desde una base D1 anterior; antes del corte, valida si existen datos que deban migrarse.
 

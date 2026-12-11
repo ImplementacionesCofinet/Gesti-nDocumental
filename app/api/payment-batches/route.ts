@@ -2,6 +2,8 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { invoiceRecords, paymentBatchItems, paymentBatches } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
+import { updateInvoiceWithEventQuery } from "@/lib/invoice-events";
+import { invoiceEventTypes } from "@/lib/invoice-event-types";
 
 function parseHistory(value: string): string[] {
   try {
@@ -97,20 +99,32 @@ export async function POST(request: Request) {
         ...parseHistory(invoice.history),
       ].slice(0, 2000);
 
-      return db.update(invoiceRecords)
-        .set({
+      return updateInvoiceWithEventQuery({
+        set: {
           stage: "En revisión",
           currentRole: "Aprobación de pago",
           workflowState,
           history: JSON.stringify(history),
           updatedAt: now,
-        })
-        .where(and(
+        },
+        where: and(
           eq(invoiceRecords.id, invoice.id),
           eq(invoiceRecords.currentRole, "Preparación de pago"),
           eq(invoiceRecords.updatedAt, invoice.updatedAt),
-        ))
-        .returning({ id: invoiceRecords.id });
+        ),
+        event: {
+          type: invoiceEventTypes.paymentPreparation,
+          actor: { email: user.email, name: user.name, role: user.role },
+          fromStage: invoice.stage,
+          fromRole: invoice.currentRole,
+          toStage: "En revisión",
+          toRole: "Aprobación de pago",
+          area: invoice.area || null,
+          reason: movement,
+          occurredAt: new Date(now),
+          metadata: { paymentBatchId: batchId, paymentDate: payload.paymentDate },
+        },
+      });
     });
 
     const batchQueries = [

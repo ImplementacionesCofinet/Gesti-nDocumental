@@ -12,7 +12,8 @@
     "lint": "eslint app auth.ts proxy.ts lib db",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
-    "documents:standardize-names": "node --env-file-if-exists=.env.local scripts/standardize-document-names.mjs"
+    "documents:standardize-names": "node --env-file-if-exists=.env.local scripts/standardize-document-names.mjs",
+    "events:backfill": "node --experimental-strip-types --env-file-if-exists=.env.local scripts/backfill-eventos.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.7.0",

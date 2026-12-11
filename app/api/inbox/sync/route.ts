@@ -6,6 +6,8 @@ import { isDocumentStorageConfigured, uploadDocument } from "@/lib/document-stor
 import { accountCollectionFilenameBase, invoiceFilenameBase } from "@/lib/document-naming.js";
 import { getMicrosoftGraphToken } from "@/lib/microsoft-graph";
 import { normalizeZip64EntryHeaders } from "@/lib/zip64";
+import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery } from "@/lib/invoice-events";
+import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { documentCounters, ingestionMessages, invoiceFiles, invoiceRecords } from "@/db/schema";
 
 const expectedRecipientNit = "901373083";
@@ -344,7 +346,7 @@ async function ingestZip(
       `NIT destinatario leído desde el XML: ${parsed.recipientNit || "No informado"}`,
       parsed.dueDate ? "Fecha de vencimiento leída del XML" : "El XML no registra fecha de vencimiento",
     ];
-    await db.insert(invoiceRecords).values({
+    await insertInvoiceWithEventQuery({
       id: invoiceId,
       sourceKey,
       number: parsed.number,
@@ -370,6 +372,19 @@ async function ingestZip(
       mailbox,
       sourceMessageId: message.id,
       sourceAttachmentId: attachment.id,
+    }, {
+      type: invoiceEventTypes.radication,
+      actor: { email: null, name: "Recepción automática", role: "Sistema" },
+      toStage: "Nueva",
+      toRole: "Radicador",
+      metadata: {
+        source: "correo",
+        mailbox,
+        messageId: message.id,
+        attachmentId: attachment.id,
+        attachmentName: attachment.name || "archivo.zip",
+        cufe: parsed.cufe,
+      },
     });
   } else if (
     existing.stage === "Nueva" &&
@@ -401,7 +416,7 @@ async function ingestZip(
     const objectKey = `invoices/${storageFolder}/${isPrimaryDocument ? filename : `${id}-${filename}`}`;
     const contentType = file.kind === "pdf" ? "application/pdf" : file.kind === "xml" ? "application/xml" : "application/octet-stream";
     await uploadDocument(objectKey, file.content, contentType);
-    await db.insert(invoiceFiles).values({
+    await insertInvoiceFileWithEventQuery({
       id,
       invoiceId,
       filename,
@@ -409,6 +424,21 @@ async function ingestZip(
       contentType,
       objectKey,
       size: file.content.byteLength,
+    }, {
+      type: invoiceEventTypes.documentUploaded,
+      actor: { email: null, name: "Recepción automática", role: "Sistema" },
+      fromStage: existing?.stage ?? "Nueva",
+      fromRole: existing?.currentRole ?? "Radicador",
+      toStage: existing?.stage ?? "Nueva",
+      toRole: existing?.currentRole ?? "Radicador",
+      area: existing?.area || null,
+      metadata: {
+        filename,
+        fileKind: file.kind,
+        source: "correo",
+        messageId: message.id,
+        attachmentId: attachment.id,
+      },
     });
   }
 
@@ -451,7 +481,7 @@ async function ingestSupport(
       `NIT destinatario validado en el asunto: ${expectedRecipientNit}`,
       metadata.destination === "LEGALIZACIONES" ? "Marcado para revisión posterior en Legalizaciones" : "Marcado como documento con posible obligación de pago",
     ];
-    await db.insert(invoiceRecords).values({
+    await insertInvoiceWithEventQuery({
       id: invoiceId,
       sourceKey,
       number: internalNumber,
@@ -479,6 +509,19 @@ async function ingestSupport(
       mailbox,
       sourceMessageId: message.id,
       sourceAttachmentId: attachment.id,
+    }, {
+      type: invoiceEventTypes.radication,
+      actor: { email: null, name: "Recepción automática", role: "Sistema" },
+      toStage: "Nueva",
+      toRole: "Radicador",
+      metadata: {
+        source: "correo",
+        mailbox,
+        messageId: message.id,
+        attachmentId: attachment.id,
+        attachmentName: attachment.name || pdfFile.name,
+        destination: metadata.destination,
+      },
     });
   } else if (!existing.internalNumber) {
     await db.update(invoiceRecords)
@@ -497,7 +540,7 @@ async function ingestSupport(
     const objectKey = `invoices/${storageFolder}/${filename}`;
     const contentType = file.kind === "pdf" ? "application/pdf" : file.kind === "xml" ? "application/xml" : "application/octet-stream";
     await uploadDocument(objectKey, file.content, contentType);
-    await db.insert(invoiceFiles).values({
+    await insertInvoiceFileWithEventQuery({
       id,
       invoiceId,
       filename,
@@ -505,6 +548,21 @@ async function ingestSupport(
       contentType,
       objectKey,
       size: file.content.byteLength,
+    }, {
+      type: invoiceEventTypes.documentUploaded,
+      actor: { email: null, name: "Recepción automática", role: "Sistema" },
+      fromStage: existing?.stage ?? "Nueva",
+      fromRole: existing?.currentRole ?? "Radicador",
+      toStage: existing?.stage ?? "Nueva",
+      toRole: existing?.currentRole ?? "Radicador",
+      area: existing?.area || null,
+      metadata: {
+        filename,
+        fileKind: file.kind,
+        source: "correo",
+        messageId: message.id,
+        attachmentId: attachment.id,
+      },
     });
   }
 
