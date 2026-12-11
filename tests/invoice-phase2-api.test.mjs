@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { mock, test } from "node:test"
+import { DrizzleQueryError } from "drizzle-orm"
 
 let actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
 let assignedRoles = ["Radicador"]
@@ -28,6 +29,7 @@ mock.module(new URL("../db/index.ts", import.meta.url), {
 mock.module(new URL("../lib/invoice-events.ts", import.meta.url), {
   namedExports: {
     updateInvoiceWithEvent: async (change) => {
+      if (failEvent instanceof Error) throw failEvent
       if (failEvent) throw new Error("Falló la bitácora")
       saved = change
       return [{ invoiceId: invoice.id }]
@@ -120,4 +122,13 @@ test("rechazo manual puede archivarse sin certificado", async () => {
   assert.equal((await patch({ stage: "Archivada" })).status, 200)
   assert.equal(saved.set.stage, "Archivada")
   assert.ok(saved.event.type)
+})
+
+test("errores de consulta no exponen SQL ni parámetros al usuario", async () => {
+  reset()
+  failEvent = new DrizzleQueryError("SQL privado", ["dato privado"], new Error("falló la consulta"))
+  const response = await patch({ currentRole: "Legalizaciones", stage: "En revisión" })
+  assert.equal(response.status, 500)
+  const body = await response.text()
+  assert.doesNotMatch(body, /SQL privado|dato privado|falló la consulta/)
 })

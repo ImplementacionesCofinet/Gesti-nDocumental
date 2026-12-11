@@ -9,7 +9,7 @@ Fuente: [prompt completo](./PROMPT.md). Alcance trabajado: fases 1, 1B y 2; no s
 | 1.1 Informes XLSX reales | Hecho | `app/page.tsx`, `lib/export-xlsx.ts`, `package.json`, `pnpm-lock.yaml`, `tests/export-xlsx.test.mjs`. Sin migración. |
 | 1.2 Encabezado «No. de documento» | Hecho | `app/page.tsx`. Sin cambio del campo en la base ni migración. |
 | 1.3 Tooltip «Guardar comentario» | Hecho | `app/page.tsx`. Sin migración. |
-| 1.4 «Área no corresponde» e históricos | Hecho localmente; migración pendiente de aplicar | `app/page.tsx`, `app/api/invoices/[invoiceId]/route.ts`, `README.md`, `tests/return-category-migration.sql`. Migración `drizzle/postgres/0010_rename_return_category.sql`, registro `drizzle/postgres/meta/_journal.json` y reversión `drizzle/rollback/0010_rename_return_category.sql`. |
+| 1.4 «Área no corresponde» e históricos | Hecho localmente; estado de migración en producción pendiente de reconciliar | `app/page.tsx`, `app/api/invoices/[invoiceId]/route.ts`, `README.md`, `tests/return-category-migration.sql`. Migración `drizzle/postgres/0010_rename_return_category.sql`, registro `drizzle/postgres/meta/_journal.json` y reversión `drizzle/rollback/0010_rename_return_category.sql`. |
 
 Se probaron la generación y lectura de XLSX, lint, tipos y build; la migración y reversión se probaron en un PostgreSQL temporal aislado, sin usar la base configurada en `.env.local`. Falta la comprobación manual de la interfaz y de los históricos tras un eventual despliegue y aplicación autorizada.
 
@@ -17,19 +17,19 @@ Se probaron la generación y lectura de XLSX, lint, tipos y build; la migración
 
 | Requisito | Estado | Archivos y migraciones |
 |---|---|---|
-| Bitácora append-only y registro transaccional | Hecho localmente; migración 0011 probada y revertida en branch Neon, no aplicada en producción | `db/schema.ts`, `lib/invoice-event-types.ts`, `lib/invoice-events.ts`, `app/api/invoices/route.ts`, `app/api/invoices/[invoiceId]/route.ts`, `app/api/invoices/[invoiceId]/files/route.ts`, `app/api/invoices/[invoiceId]/events/route.ts`, `app/api/inbox/sync/route.ts`, `app/api/dian/conciliate/route.ts`, `app/api/payment-batches/route.ts`. Migración `drizzle/postgres/0011_factura_eventos.sql`, snapshot `drizzle/postgres/meta/0011_snapshot.json`, journal `drizzle/postgres/meta/_journal.json`, reversión `drizzle/rollback/0011_factura_eventos.sql`. |
+| Bitácora append-only y registro transaccional | Hecho localmente; historial de migraciones de producción pendiente de reconciliar | `db/schema.ts`, `lib/invoice-event-types.ts`, `lib/invoice-events.ts`, `app/api/invoices/route.ts`, `app/api/invoices/[invoiceId]/route.ts`, `app/api/invoices/[invoiceId]/files/route.ts`, `app/api/invoices/[invoiceId]/events/route.ts`, `app/api/inbox/sync/route.ts`, `app/api/dian/conciliate/route.ts`, `app/api/payment-batches/route.ts`. Migración `drizzle/postgres/0011_factura_eventos.sql`, snapshot `drizzle/postgres/meta/0011_snapshot.json`, journal `drizzle/postgres/meta/_journal.json`, reversión `drizzle/rollback/0011_factura_eventos.sql`. |
 | Backfill de eventos de radicación | Pendiente; se ejecutará después de la limpieza de la Fase 0 | `scripts/backfill-eventos.ts`, comando `pnpm events:backfill`. No se ha ejecutado. |
 | Documentación y comando del backfill | Hecho | `README.md`, `package.json`. |
 
 La bitácora usa tipos de evento definidos como constantes TypeScript. Las escrituras de eventos ocurren con la mutación correspondiente mediante CTE; los registros heredados en `history` y `workflow_state` se mantienen porque la interfaz aún depende de ellos. El trigger bloquea `UPDATE` y `DELETE`, salvo mantenimiento autorizado con `SET LOCAL app.mantenimiento_eventos = 'on'`; la aplicación nunca activa esa variable.
 
-La migración 0011 y su reversión se aplicaron y probaron exclusivamente en la branch Neon `prueba-fase-1b`, tras verificar que su host era distinto al de producción. Se verificaron tabla, índice y trigger; la prueba temporal de mantenimiento dejó cero eventos y el rollback eliminó la tabla sin afectar las facturas. **La migración no está aplicada en producción.** No se ejecutó el backfill en ninguna base.
+La migración 0011 y su reversión se probaron en la branch Neon `prueba-fase-1b`, tras verificar que su host era distinto al de producción. Posteriormente, una consulta de solo lectura a `DATABASE_URL` encontró en producción la tabla de eventos, los tres índices y el trigger habilitado, así como la tabla de respaldo de 0010, pero no encontró `__drizzle_migrations`. La existencia de esos objetos no demuestra por sí sola el estado completo de las migraciones. El agente no ejecutó el backfill.
 
 El backfill es idempotente y `--dry-run` por defecto. Usa `created_at` como `fecha_hora`, interpreta timestamps sin zona como `America/Bogota` y conserva `received_at` en metadata. La ejecución real queda a cargo del usuario durante el fin de semana, después de la limpieza y aplicación de migraciones.
 
 ### Advertencia de publicación y aplicación de migraciones
 
-**No se puede publicar el código de la Fase 1B hasta aplicar en producción tanto la migración 0010 como la 0011.** La primera actualiza las categorías históricas de rechazo; la segunda crea la tabla consultada y escrita por el código nuevo. Ninguna de las dos se ha aplicado en producción.
+**No volver a ejecutar el migrador en producción sin reconciliar antes el esquema y el historial de migraciones.** La primera actualiza las categorías históricas de rechazo; la segunda crea la tabla consultada y escrita por el código nuevo. Se encontraron objetos de ambas en producción, pero no la tabla de historial; no se ha determinado si todas las sentencias se aplicaron correctamente.
 
 Procedimiento para aplicarlas con el migrador de Drizzle:
 
@@ -105,7 +105,7 @@ El envío directo utiliza `currentRole = "Legalizaciones"` y `stage = "En revisi
 
 Los identificadores se normalizan sin truncar: se quitan puntos y espacios, y solo se retira el dígito de verificación separado por guion. Los PDF se concilian sin asociar coincidencias ambiguas; cuando corresponde se sugiere el nombre con prefijo. `Application response` se omite y reporta en el reporte y carga masiva, y las respuestas XML independientes también se omiten en el buzón. Una factura `AttachedDocument` que incluya respuesta DIAN se conserva. No se modificó el tratamiento de notas crédito, débito ni documentos equivalentes.
 
-Se ejecutaron 16 pruebas enfocadas, lint, comprobación de tipos, build y `git diff --check`. Las pruebas de eventos verifican la construcción SQL y las rutas con dependencias simuladas; no se ha verificado la transacción de esta fase contra PostgreSQL real ni se ha probado manualmente la interfaz. No se modificaron datos históricos, no se aplicaron migraciones, no se ejecutó el backfill y no se desplegó. La advertencia anterior sobre las migraciones 0010 y 0011 sigue vigente.
+Se ejecutaron pruebas enfocadas, lint, comprobación de tipos y build. Tras un error reportado en producción al asignar al grupo, se corrigió localmente el número de valores del `INSERT` de eventos; una prueba en PostgreSQL aislado verificó el guardado conjunto y la reversión de la actualización si falla el evento. Falta desplegar la corrección y probar manualmente la interfaz. El agente no modificó datos históricos, no aplicó migraciones, no ejecutó el backfill y no desplegó. La advertencia anterior sobre la reconciliación de migraciones sigue vigente.
 
 La revisión de identificadores se efectuó en `DATABASE_URL_PRUEBA`, solo lectura: 487 registros tienen proveedor de nueve dígitos y 1.090 receptor de nueve dígitos; la longitud por sí sola no demuestra truncamiento. No hubo coincidencias por el criterio de igual nombre y otro identificador más largo con los mismos primeros nueve dígitos. Se preparó un CSV de candidatos para contrastar con las fuentes originales; la base de prueba no acredita el estado de producción.
 

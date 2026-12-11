@@ -1,4 +1,4 @@
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, DrizzleQueryError, eq, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { approverEmailsForArea, areaForEmail, isAssignedToApproverGroup, rolesForEmail } from "@/lib/app-users";
@@ -760,6 +760,10 @@ export async function PATCH(
 
     return Response.json({ id: updated.invoiceId, workflowState, history, warnings });
   } catch (error) {
+    if (error instanceof DrizzleQueryError) {
+      console.error("No fue posible actualizar la factura en la base de datos:", error.cause instanceof Error ? error.cause.name : "error desconocido");
+      return Response.json({ error: "No fue posible actualizar la factura. Inténtalo de nuevo o contacta al administrador." }, { status: 500 });
+    }
     const message = error instanceof Error ? error.message : "No fue posible actualizar la factura.";
     return Response.json({ error: message }, { status: 400 });
   }

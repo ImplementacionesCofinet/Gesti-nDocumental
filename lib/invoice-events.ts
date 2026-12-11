@@ -41,6 +41,7 @@ function eventSelect(
 ) {
   return sql`
     SELECT
+      gen_random_uuid(),
       ${invoiceId},
       ${event.type}::text,
       ${event.fromStage ?? null}::text,
