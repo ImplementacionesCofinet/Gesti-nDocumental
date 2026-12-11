@@ -144,13 +144,13 @@ La revisión de identificadores se efectuó en `DATABASE_URL_PRUEBA`, solo lectu
 ## Supuestos y decisiones
 
 - Se convirtieron **ambos** informes existentes, según confirmación del usuario.
-- El botón de comentario conserva su icono y agrega tooltip y etiqueta accesible; no cambia el guardado.
+- El botón de comentario conserva su icono y muestra «Guardar comentario» con tooltip; no cambia el guardado.
 - La migración cambia las categorías estructuradas `returnReasonCategory` y `returnEvents[].category`, no textos libres de comentarios o auditoría. La reversión conserva cambios ajenos y se detiene ante conflictos en eventos migrados.
 - El usuario confirmó que se utilizan los roles existentes configurados por usuario, sin crear permisos por acción; el backend valida el rol activo.
 - **Confirmado:** en 4.4 quien devuelve al aprobador de pago es Tesorería.
 - **Pendiente de revisión y eventual confirmación:** comprobar si el modelo de lotes existente cubre 4.5 y proponer ajustes si no es suficiente; no se ha supuesto que necesite reemplazarse.
 - **Pendiente de propuesta y confirmación:** mecanismo de generación de PDF de manuales desde Markdown para 6.1.
-- Antes de cada nueva fase, notificar al usuario y esperar su autorización. No se ha hecho push ni despliegue de esta fase.
+- Antes de cada nueva fase, notificar al usuario y esperar su autorización. La integración en `main` no confirma por sí sola el despliegue.
 
 ## Aplicación de la migración
 
