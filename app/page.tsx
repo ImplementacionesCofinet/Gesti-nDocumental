@@ -2456,7 +2456,7 @@ export default function Home() {
               {role !== "Consulta global" && (role === "Administrador" || (isCurrentRole && invoice.stage !== "Archivada")) && (
                 <div className="mt-3 flex gap-2">
                   <Input value={commentDraft} onChange={(event) => setCommentDraft(event.target.value)} placeholder="Agregar un comentario opcional" className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm shadow-none focus-visible:ring-[#6ed1c2]/40" aria-label="Comentario" />
-                  <Button onClick={addComment} className="h-10 rounded-xl bg-[#147c70] px-3 text-white hover:bg-[#10685f]" aria-label="Agregar comentario"><Send className="size-4" /></Button>
+                  <Button onClick={addComment} className="h-10 rounded-xl bg-[#147c70] px-3 text-white hover:bg-[#10685f]" aria-label="Guardar comentario" title="Guardar comentario"><Send className="size-4" /></Button>
                 </div>
               )}
               {invoice.comments.length > 0 ? (
