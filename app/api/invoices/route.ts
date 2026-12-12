@@ -4,7 +4,7 @@ import { requireApiUser } from "@/lib/api-auth";
 import { isDocumentStorageConfigured, uploadDocument } from "@/lib/document-storage";
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
-import { areaForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
+import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
@@ -37,7 +37,7 @@ export async function GET() {
     const db = getDb();
     const visibleFrom = process.env.INVOICE_MAILBOX_START_DATE?.trim() || "2026-12-01";
     const receivedSince = new Date(`${visibleFrom}T00:00:00-05:00`).toISOString();
-    const approverArea = user.role === "Aprobador" ? await areaForEmail(user.email) : "";
+    const approverArea = user.role === "Aprobador" ? await areasForEmail(user.email) : [];
     const [rows, fileRows] = await Promise.all([
       (user.role === "Administrador" || user.role === "Consulta global"
         ? db.select().from(invoiceRecords).where(and(
@@ -55,10 +55,10 @@ export async function GET() {
                   eq(invoiceRecords.currentRole, user.role),
                   or(
                     sql`lower(${invoiceRecords.assignedTo}) = ${user.email.toLowerCase()}`,
-                    ...(approverArea
+                    ...(approverArea.length
                       ? [
                           and(
-                            sql`lower(${invoiceRecords.workflowState}->>'approverArea') = ${approverArea.toLowerCase()}`,
+                            inArray(sql`lower(trim(${invoiceRecords.workflowState}->>'approverArea'))`, approverArea.map((area) => area.trim().toLowerCase())),
                             sql`${invoiceRecords.workflowState}->>'approverAssignmentMode' IS DISTINCT FROM 'individual'`,
                           ),
                         ]

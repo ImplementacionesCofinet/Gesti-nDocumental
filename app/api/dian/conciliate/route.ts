@@ -1,7 +1,7 @@
-import { and, desc, DrizzleQueryError, inArray, notLike } from "drizzle-orm"
+import { and, desc, DrizzleQueryError, inArray, notLike, sql } from "drizzle-orm"
 import { getDb } from "@/db"
 import { requireApiUser } from "@/lib/api-auth"
-import { invoiceEvents, invoiceRecords } from "@/db/schema"
+import { dianReportConfirmations, invoiceEvents, invoiceRecords } from "@/db/schema"
 import { databaseErrorCode } from "@/lib/db-errors"
 import { readDianWorkbook, type DianRow } from "@/lib/dian-xlsx"
 import { invoiceEventTypes } from "@/lib/invoice-event-types"
@@ -65,7 +65,10 @@ export async function POST(request: Request) {
     const invalidRecipient: ReturnType<typeof rowSummary>[] = []
     const notRadicable: ReturnType<typeof rowSummary>[] = []
     const omittedResponses: ReturnType<typeof rowSummary>[] = []
-    const reportEvents: typeof invoiceEvents.$inferInsert[] = []
+    const reportEvents = new Map<string, {
+      invoiceId: string; stage: string; role: string; area: string | null;
+      rowNumber: number; matchedBy: string
+    }>()
     const matchedBy = { cufe: 0, supplierDocument: 0 }
 
     for (const row of parsed.rows) {
@@ -86,27 +89,14 @@ export async function POST(request: Request) {
       const documentMatch = bySupplierDocument.get(invoiceKey(row.supplierNit, row.prefix, row.folio))
       const match = cufeMatch ?? documentMatch
       if (match) {
-        reportEvents.push({
+        if (!reportEvents.has(match.id)) reportEvents.set(match.id, {
           invoiceId: match.id,
-          eventType: invoiceEventTypes.dianReportLoaded,
-          fromStage: match.stage,
-          fromRole: match.currentRole,
-          toStage: match.stage,
-          toRole: match.currentRole,
+          stage: match.stage,
+          role: match.currentRole,
           area: match.area || null,
-          userId: user.email.toLowerCase(),
-          role: user.role,
-          occurredAt: reportUploadedAt,
-          reason: `Se cargó y concilió el reporte DIAN ${file.name}.`,
-          origin: user.role === "Administrador" ? "admin" : "aplicativo",
-          metadata: {
-            actorName: user.name,
-            source: "reporte_dian",
-            fileName: file.name,
-            rowNumber: row.rowNumber,
-            matchedBy: cufeMatch ? "cufe" : "nit_prefijo_folio",
-          },
-        });
+          rowNumber: row.rowNumber,
+          matchedBy: cufeMatch ? "cufe" : "nit_prefijo_folio",
+        })
       }
       if (cufeMatch) {
         matchedBy.cufe += 1
@@ -119,8 +109,35 @@ export async function POST(request: Request) {
       }
     }
 
-    if (reportEvents.length > 0) {
-      await db.insert(invoiceEvents).values(reportEvents);
+    if (reportEvents.size > 0) {
+      await db.execute(sql`
+        WITH candidates AS (
+          SELECT * FROM jsonb_to_recordset(${JSON.stringify([...reportEvents.values()])}::jsonb)
+            AS r("invoiceId" text, stage text, role text, area text, "rowNumber" integer, "matchedBy" text)
+        ), prior AS (
+          SELECT c.*, (
+            SELECT min(e.fecha_hora) FROM ${invoiceEvents} e
+            WHERE e.factura_id = c."invoiceId" AND e.tipo_evento = ${invoiceEventTypes.dianReportLoaded}
+          ) AS prior_confirmed_at
+          FROM candidates c
+        ), inserted AS (
+          INSERT INTO ${dianReportConfirmations} (invoice_id, confirmed_at)
+          SELECT "invoiceId", coalesce(prior_confirmed_at, ${reportUploadedAt.toISOString()}::timestamptz)
+          FROM prior ORDER BY "invoiceId"
+          ON CONFLICT (invoice_id) DO NOTHING RETURNING invoice_id
+        )
+        INSERT INTO ${invoiceEvents}
+          (factura_id, tipo_evento, estado_origen, bandeja_origen, estado_destino, bandeja_destino,
+           area, usuario_id, rol, fecha_hora, motivo_comentario, origen, metadata)
+        SELECT c."invoiceId", ${invoiceEventTypes.dianReportLoaded}, c.stage, c.role, c.stage, c.role,
+          c.area, ${user.email.toLowerCase()}, ${user.role}, ${reportUploadedAt.toISOString()}::timestamptz,
+          ${`Se cargó y concilió el reporte DIAN ${file.name}.`},
+          ${user.role === "Administrador" ? "admin" : "aplicativo"},
+          jsonb_build_object('actorName', ${user.name}::text, 'source', 'reporte_dian',
+            'fileName', ${file.name}::text, 'rowNumber', c."rowNumber", 'matchedBy', c."matchedBy")
+        FROM prior c JOIN inserted i ON i.invoice_id = c."invoiceId"
+        WHERE c.prior_confirmed_at IS NULL
+      `)
     }
 
     return Response.json({

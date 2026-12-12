@@ -47,43 +47,19 @@ Ejemplo para `APP_USER_PROFILES`:
 {"aprobador@empresa.com":{"area":"Compras","costCenter":"Centro de costos 3"}}
 ```
 
+En **Usuarios y roles** se pueden asignar varias áreas por usuario. El perfil opcional de entorno conserva una sola área y se utiliza para usuarios que aún no tienen un registro administrado en PostgreSQL.
+
 Los roles permitidos son `Administrador`, `Radicador`, `Aprobador`, `Contabilidad`, `Consulta global`, `Aprobación de pago`, `Preparación de pago`, `Rechazos DIAN manuales`, `Tesorería` y `Legalizaciones`. El Radicador puede enviar directamente a Legalizaciones o asignar cada factura a un área y elegir opcionalmente a un Aprobador de esa área. Si no elige uno, todos los Aprobadores activos configurados para el área reciben notificación interna y correo, y comparten la tarea. La primera decisión válida mueve la factura una sola vez y la retira de la bandeja del grupo. Configura el área de cada Aprobador desde **Usuarios y roles**. Consulta global puede ver documentos en todas las bandejas y abrir sus soportes; su única acción de workflow es aprobar pagos preparados desde Aprobación de pago. Contabilidad, Aprobación de pago, Preparación de pago y Tesorería tienen acceso de solo lectura al archivo global; cada Aprobador puede consultar las facturas archivadas que aprobó y fueron pagadas, y descargar su comprobante. Después de la causación, Contabilidad envía el documento a Preparación de pago. Preparación de pago selecciona documentos, registra el lote y la fecha, y los envía a Aprobación de pago. Allí se aprueba el pago o se deja en espera; solo los pagos aprobados pasan a Tesorería, que conserva el cierre con comprobante y archivo. Para enviar una factura a rechazo manual, el Aprobador debe adjuntar la nota crédito en PDF; el rol de Rechazos DIAN manuales puede archivarla sin adjuntar un certificado. Legalizaciones puede devolver el expediente al Radicador o a Contabilidad según su origen, con categoría y motivo. Los gastos enviados a Legalizaciones siguen por fuera del circuito de pagos. Los usuarios, roles múltiples y estado activo/inactivo se guardan en PostgreSQL y se administran desde **Usuarios y roles**, opción disponible solo para la cuenta administradora fija. La migración `0003_curvy_cargill.sql` crea la tabla y deja inicializados a `automatizaciones.cofinet@cofinet.com.au` como administrador y a `juan.garcia@cofinet.com.au` con Contabilidad y Legalizaciones. Las API verifican la sesión y la asignación del rol activo.
 
 El reporte DIAN y la carga masiva omiten `Application response`; la sincronización del buzón también omite respuestas independientes, pero conserva las facturas `AttachedDocument` que incluyan una respuesta de validación. Los PDF de faltantes pueden llamarse `CUFE.pdf`, `NIT_PREFIJO_FOLIO.pdf`, `NIT_FOLIO.pdf` o `NIT_SIN_PREFIJO_FOLIO.pdf`; las coincidencias ambiguas no se radican. Se eliminan puntos y espacios del NIT o cédula, y el dígito de verificación solo cuando está separado por guion.
 
 ## Base de datos
 
-Las migraciones PostgreSQL se encuentran en `drizzle/postgres/`. **No ejecutes el migrador a ciegas**: en una base vacía, `0008` intenta crear una clave foránea antes de su índice único y falla; en producción se encontraron objetos de 0010 y 0011 sin historial de Drizzle. Es necesario reconciliar primero el historial y corregir el procedimiento con respaldo y autorización.
+Las migraciones PostgreSQL se encuentran en `drizzle/postgres/`. Según JP, 0010 y 0011 ya se aplicaron en producción mediante SQL Editor, pero la base no tiene historial de migraciones Drizzle. **No ejecutar `pnpm db:migrate` ni `drizzle-kit push` contra producción**, ni insertar marcas de historial manualmente. En una base vacía, 0008 falla porque crea una clave foránea antes de su índice único; esta deuda requiere una solución independiente.
 
-En la base de producción existente, cuyo esquema inicial se creó manualmente, no ejecutes de nuevo las migraciones `0000` a `0002`. Aplica únicamente `drizzle/postgres/0003_curvy_cargill.sql` desde Neon SQL Editor antes de desplegar esta versión; crea `app_users` e inicializa las cuentas administradoras/operativas acordadas.
+Para 0012, JP debe respaldar la base, pausar el aplicativo y los procesos de escritura, ejecutar y guardar `drizzle/verify/0012_multiarea_dian_before.sql`, aplicar `drizzle/postgres/0012_multiarea_dian.sql` completo en Neon SQL Editor y ejecutar `drizzle/verify/0012_multiarea_dian_after.sql`. Comparar listas y conteos con los resultados previos. Tras la verificación, publicar el código nuevo y probar antes de reanudar. `app_users.area` permanece para el código anterior, pero está obsoleta: el código nuevo no la sincroniza y el anterior no verá las áreas nuevas. El código anterior tampoco mantiene las confirmaciones DIAN; coordinar y pausar escrituras al cambiar de versión. No ejecutar el SQL en producción desde el build.
 
-Las migraciones `0006_last_vengeance.sql` a `0009_condemned_banshee.sql` crean el registro persistente de lotes y sus documentos asociados. No las ejecutes sin resolver antes el problema de orden de 0008 y verificar el estado existente.
-
-La migración `0010_rename_return_category.sql` actualiza el motivo histórico «Mala asignación» a «Área no corresponde» y guarda los estados originales afectados en `migration_0010_return_category_backup`. La migración `0011_factura_eventos.sql` crea la bitácora. Antes de ejecutar cualquiera de ellas, reconcilia el esquema y el historial de la base de destino.
-
-Antes de ejecutar el migrador, respalda la base, pausa las escrituras y consulta el registro de Drizzle en la base de producción:
-
-```sql
-SELECT id, created_at, hash
-FROM drizzle.__drizzle_migrations
-ORDER BY created_at DESC
-LIMIT 5;
-
-SELECT created_at
-FROM drizzle.__drizzle_migrations
-WHERE created_at IN (1796949770000, 1796953367803)
-ORDER BY created_at;
-```
-
-La última marca debe ser `1796420146423` (`0009_condemned_banshee`) y la segunda consulta debe devolver cero filas. Si no existe el registro, la última marca es diferente o alguna migración objetivo ya aparece, detente y reconcilia el estado antes de continuar; no insertes marcas manualmente. En un entorno seguro, confirma que `DATABASE_URL` apunta a producción y ejecuta:
-
-```sh
-pnpm db:migrate
-```
-
-El comando aplica todas las migraciones posteriores a la última marca, no solo una seleccionada; con el estado verificado anterior ejecutará 0010 y 0011 en orden. No lo ejecutes desde builds ni despliegues automáticos. Si falla, no lo repitas sin revisar el esquema y el registro, porque Neon HTTP puede dejar cambios parciales.
-
-Después, confirma que el registro contiene las marcas `1796949770000` y `1796953367803`, que existe `migration_0010_return_category_backup` y que 0011 creó `factura_eventos`, sus índices y el trigger `factura_eventos_append_only`. En la última revisión de producción existían los objetos de 0010 y 0011, pero no el historial; su estado completo debe reconciliarse antes de ejecutar migraciones.
+La reversión está en `drizzle/rollback/0012_multiarea_dian.sql` y debe coordinarse con el código anterior durante una pausa. Se detiene ante valores nulos, áreas múltiples o diferencias entre la relación y la columna heredada; respaldar y conciliar esas asignaciones antes de volver a intentarla. La reversión no elimina eventos. Consulta los detalles en `docs/ajustes-dic-2026/AVANCE.md`.
 
 Para revertirla, pausa la aplicación y ejecuta completo `drizzle/rollback/0010_rename_return_category.sql` como una sola sesión. La reversión conserva otros cambios y eventos añadidos, pero se detiene si alguno de los eventos o categorías migrados fue modificado o desplazado; en ese caso, revisa el conflicto y el respaldo antes de proceder. Si la migración se aplicó mediante Drizzle, también debe ajustarse el registro de migraciones de Drizzle de forma controlada antes de volver a aplicarla; el SQL de reversión no lo modifica.
 

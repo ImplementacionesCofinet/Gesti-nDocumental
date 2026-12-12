@@ -114,7 +114,7 @@ export async function POST(request: Request) {
           eq(invoiceRecords.updatedAt, invoice.updatedAt),
         ),
         event: {
-          type: invoiceEventTypes.paymentPreparation,
+          type: invoiceEventTypes.paymentBatchCreated,
           actor: { email: user.email, name: user.name, role: user.role },
           fromStage: invoice.stage,
           fromRole: invoice.currentRole,

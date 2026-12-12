@@ -14,7 +14,7 @@ mock.module(new URL("../lib/api-auth.ts", import.meta.url), {
 mock.module(new URL("../lib/app-users.ts", import.meta.url), {
   namedExports: {
     rolesForEmail: async () => assignedRoles,
-    areaForEmail: async () => "",
+    areasForEmail: async () => [],
     approverEmailsForArea: async () => [],
     isAssignedToApproverGroup: () => false,
   },

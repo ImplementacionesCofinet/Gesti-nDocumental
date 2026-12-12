@@ -1,6 +1,6 @@
 # Avance de ajustes — diciembre de 2026
 
-Fuente: [prompt completo](./PROMPT.md). Alcance trabajado: fases 1, 1B y 2; no se ha iniciado trabajo nuevo de la fase 3 en adelante. «Hecho» indica implementación local, no despliegue ni validación manual en producción.
+Fuente: [prompt completo](./PROMPT.md). Alcance de esta entrega: revisión de eventos y fase 3.1; no se trabaja en 3.2 ni fases posteriores. «Hecho localmente» no implica despliegue ni validación manual en producción.
 
 ## Fase 1 — Textos e informes
 
@@ -9,15 +9,15 @@ Fuente: [prompt completo](./PROMPT.md). Alcance trabajado: fases 1, 1B y 2; no s
 | 1.1 Informes XLSX reales | Hecho | `app/page.tsx`, `lib/export-xlsx.ts`, `package.json`, `pnpm-lock.yaml`, `tests/export-xlsx.test.mjs`. Sin migración. |
 | 1.2 Encabezado «No. de documento» | Hecho | `app/page.tsx`. Sin cambio del campo en la base ni migración. |
 | 1.3 Tooltip «Guardar comentario» | Hecho | `app/page.tsx`. Sin migración. |
-| 1.4 «Área no corresponde» e históricos | Hecho localmente; estado de migración en producción pendiente de reconciliar | `app/page.tsx`, `app/api/invoices/[invoiceId]/route.ts`, `README.md`, `tests/return-category-migration.sql`. Migración `drizzle/postgres/0010_rename_return_category.sql`, registro `drizzle/postgres/meta/_journal.json` y reversión `drizzle/rollback/0010_rename_return_category.sql`. |
+| 1.4 «Área no corresponde» e históricos | Publicado y 0010 aplicada manualmente, según JP | `app/page.tsx`, `app/api/invoices/[invoiceId]/route.ts`, `README.md`, `tests/return-category-migration.sql`. Migración `drizzle/postgres/0010_rename_return_category.sql`, registro `drizzle/postgres/meta/_journal.json` y reversión `drizzle/rollback/0010_rename_return_category.sql`. |
 
-Se probaron la generación y lectura de XLSX, lint, tipos y build; la migración y reversión se probaron en un PostgreSQL temporal aislado, sin usar la base configurada en `.env.local`. Falta la comprobación manual de la interfaz y de los históricos tras un eventual despliegue y aplicación autorizada.
+Se probaron la generación y lectura de XLSX, lint, tipos y build; la migración y reversión se probaron en un PostgreSQL temporal aislado, sin usar la base configurada en `.env.local`. La publicación y aplicación posterior fueron informadas por JP.
 
 ## Fase 1B — Bitácora de eventos
 
 | Requisito | Estado | Archivos y migraciones |
 |---|---|---|
-| Bitácora append-only y registro transaccional | Hecho localmente; historial de migraciones de producción pendiente de reconciliar | `db/schema.ts`, `lib/invoice-event-types.ts`, `lib/invoice-events.ts`, `app/api/invoices/route.ts`, `app/api/invoices/[invoiceId]/route.ts`, `app/api/invoices/[invoiceId]/files/route.ts`, `app/api/invoices/[invoiceId]/events/route.ts`, `app/api/inbox/sync/route.ts`, `app/api/dian/conciliate/route.ts`, `app/api/payment-batches/route.ts`. Migración `drizzle/postgres/0011_factura_eventos.sql`, snapshot `drizzle/postgres/meta/0011_snapshot.json`, journal `drizzle/postgres/meta/_journal.json`, reversión `drizzle/rollback/0011_factura_eventos.sql`. |
+| Bitácora append-only y registro transaccional | Publicado y 0011 aplicada manualmente, según JP; historial Drizzle inexistente | `db/schema.ts`, `lib/invoice-event-types.ts`, `lib/invoice-events.ts`, `app/api/invoices/route.ts`, `app/api/invoices/[invoiceId]/route.ts`, `app/api/invoices/[invoiceId]/files/route.ts`, `app/api/invoices/[invoiceId]/events/route.ts`, `app/api/inbox/sync/route.ts`, `app/api/dian/conciliate/route.ts`, `app/api/payment-batches/route.ts`. Migración `drizzle/postgres/0011_factura_eventos.sql`, snapshot `drizzle/postgres/meta/0011_snapshot.json`, journal `drizzle/postgres/meta/_journal.json`, reversión `drizzle/rollback/0011_factura_eventos.sql`. |
 | Backfill de eventos de radicación | Pendiente; se ejecutará después de la limpieza de la Fase 0 | `scripts/backfill-eventos.ts`, comando `pnpm events:backfill`. No se ha ejecutado. |
 | Documentación y comando del backfill | Hecho | `README.md`, `package.json`. |
 
@@ -27,71 +27,9 @@ La migración 0011 y su reversión se probaron en la branch Neon `prueba-fase-1b
 
 El backfill es idempotente y `--dry-run` por defecto. Usa `created_at` como `fecha_hora`, interpreta timestamps sin zona como `America/Bogota` y conserva `received_at` en metadata. La ejecución real queda a cargo del usuario durante el fin de semana, después de la limpieza y aplicación de migraciones.
 
-### Advertencia de publicación y aplicación de migraciones
+### Estado de producción y migraciones
 
-**No volver a ejecutar el migrador en producción sin reconciliar antes el esquema y el historial de migraciones.** La primera actualiza las categorías históricas de rechazo; la segunda crea la tabla consultada y escrita por el código nuevo. Se encontraron objetos de ambas en producción, pero no la tabla de historial; no se ha determinado si todas las sentencias se aplicaron correctamente.
-
-Procedimiento para aplicarlas con el migrador de Drizzle:
-
-1. Después de la limpieza autorizada de la Fase 0, hacer/verificar el respaldo y pausar las escrituras. Confirmar en la base de producción el estado del registro de migraciones:
-
-   ```sql
-   SELECT id, created_at, hash
-   FROM drizzle.__drizzle_migrations
-   ORDER BY created_at DESC
-   LIMIT 5;
-   ```
-
-   Para que el siguiente comando aplique **solo** 0010 y 0011, el registro debe tener como última migración `0009_condemned_banshee`, con `created_at = 1796420146423`. Confirmar también que no existan esas marcas:
-
-   ```sql
-   SELECT created_at
-   FROM drizzle.__drizzle_migrations
-   WHERE created_at IN (1796949770000, 1796953367803)
-   ORDER BY created_at;
-   ```
-
-   Esta segunda consulta debe devolver cero filas. Si la tabla no existe, la última marca es distinta o el historial no coincide, detenerse y reconciliarlo antes de usar el migrador; no insertar marcas manualmente ni continuar a ciegas.
-
-2. En un entorno seguro, configurar `DATABASE_URL` para que apunte a producción y ejecutar:
-
-   ```sh
-   pnpm db:migrate
-   ```
-
-   El migrador ejecuta todas las migraciones posteriores a la última marca registrada, en orden. Con el preflight anterior, ejecutará 0010 y luego 0011. No ejecutar el comando desde builds ni despliegues automáticos. Si falla, no repetirlo sin revisar el esquema y el registro: Neon HTTP puede dejar cambios parciales de una migración.
-
-3. Confirmar que el registro contiene ambas migraciones:
-
-   ```sql
-   SELECT id, created_at, hash
-   FROM drizzle.__drizzle_migrations
-   WHERE created_at IN (1796949770000, 1796953367803)
-   ORDER BY created_at;
-   ```
-
-   Deben aparecer dos filas. Verificar además `migration_0010_return_category_backup`, las categorías transformadas y los objetos de 0011:
-
-   ```sql
-   SELECT to_regclass('public.factura_eventos') AS factura_eventos,
-          to_regclass('public.idx_factura_eventos_factura_fecha') AS indice_factura_fecha,
-          to_regclass('public.idx_factura_eventos_tipo_fecha') AS indice_tipo_fecha;
-
-   SELECT tgname
-   FROM pg_trigger
-   WHERE tgrelid = 'public.factura_eventos'::regclass
-     AND NOT tgisinternal;
-   ```
-
-   Deben existir la tabla, los dos índices y el trigger `factura_eventos_append_only`. Solo después se puede desplegar el código de la Fase 1B.
-
-4. Después de la limpieza y de aplicar las migraciones, revisar primero el dry-run del backfill:
-
-   ```sh
-   pnpm events:backfill
-   ```
-
-   La ejecución real (`pnpm events:backfill -- --apply`) la realiza el usuario durante el fin de semana, no este agente.
+Según JP, 0010 y 0011 se aplicaron manualmente en Neon y las fases 1, 1B y 2 ya están publicadas. Producción no tiene `drizzle.__drizzle_migrations`; no se ha reconstruido ni debe suponerse un historial. Los cambios se aplican manualmente desde SQL Editor; nunca ejecutar `pnpm db:migrate` ni `drizzle-kit push` contra producción. El backfill de eventos no se ha ejecutado por este agente y sigue sujeto al procedimiento acordado de limpieza.
 
 ## Fase 2 — Radicador
 
@@ -109,7 +47,7 @@ El envío directo utiliza `currentRole = "Legalizaciones"` y `stage = "En revisi
 
 Los identificadores se normalizan sin truncar: se quitan puntos y espacios, y solo se retira el dígito de verificación separado por guion. Los PDF se concilian sin asociar coincidencias ambiguas; cuando corresponde se sugiere el nombre con prefijo. `Application response` se omite y reporta en el reporte y carga masiva, y las respuestas XML independientes también se omiten en el buzón. Una factura `AttachedDocument` que incluya respuesta DIAN se conserva. No se modificó el tratamiento de notas crédito, débito ni documentos equivalentes.
 
-Se ejecutaron pruebas enfocadas, lint, comprobación de tipos y build. Tras un error reportado en producción al asignar al grupo, se corrigió localmente el número de valores del `INSERT` de eventos; una prueba en PostgreSQL aislado verificó el guardado conjunto y la reversión de la actualización si falla el evento. Falta desplegar la corrección y probar manualmente la interfaz. El agente no modificó datos históricos, no aplicó migraciones, no ejecutó el backfill y no desplegó. La advertencia anterior sobre la reconciliación de migraciones sigue vigente.
+Se ejecutaron pruebas enfocadas, lint, comprobación de tipos y build. Tras un error reportado en producción al asignar al grupo, se corrigió el número de valores del `INSERT` de eventos; una prueba en PostgreSQL aislado verificó el guardado conjunto y la reversión de la actualización si falla el evento. JP informó que la fase 2 está publicada; falta comprobar manualmente la interfaz. El agente no modificó datos históricos, no aplicó migraciones en producción, no ejecutó el backfill y no desplegó.
 
 La revisión de identificadores se efectuó en `DATABASE_URL_PRUEBA`, solo lectura: 487 registros tienen proveedor de nueve dígitos y 1.090 receptor de nueve dígitos; la longitud por sí sola no demuestra truncamiento. No hubo coincidencias por el criterio de igual nombre y otro identificador más largo con los mismos primeros nueve dígitos. Se preparó un CSV de candidatos para contrastar con las fuentes originales; la base de prueba no acredita el estado de producción.
 
@@ -117,9 +55,15 @@ La revisión de identificadores se efectuó en `DATABASE_URL_PRUEBA`, solo lectu
 
 | Requisito | Estado | Archivos y migraciones |
 |---|---|---|
-| 3.1 Multiárea | Pendiente | Por determinar; requiere diseñar migración reversible y pruebas. |
-| 3.2 Contabilidad ve pendientes por aprobar | A medias, fuera de la fase 1 | Existe una edición previa sin commit en `app/page.tsx` que añade la pestaña; no se han implementado ni verificado los permisos, consulta y solo lectura necesarios. Sin migración creada. |
+| 3.1 Multiárea | Hecho localmente; SQL y despliegue pendientes | `app_user_areas`, administración de usuarios, bandeja y filtro, rutas de facturas/archivos/eventos y notificaciones. Aplicación `drizzle/postgres/0012_multiarea_dian.sql`, reversión `drizzle/rollback/0012_multiarea_dian.sql` y verificaciones `drizzle/verify/0012_multiarea_dian_before.sql` y `drizzle/verify/0012_multiarea_dian_after.sql`. |
+| 3.2 Contabilidad ve pendientes por aprobar | A medias; fuera del alcance de esta entrega | Existe una pestaña previa en `app/page.tsx`; no se han implementado ni verificado los permisos, consulta y solo lectura necesarios. Sin migración creada. |
 | 3.3 Aprobadas con ubicación actual | Pendiente | Por determinar; sin migración creada. |
+
+Pasaron 33 pruebas, incluidas rutas y SQL en PostgreSQL local real aislado: migración, reversión, permisos, notificaciones, una y varias áreas, filtro, eventos DIAN existentes y concurrencia. También pasaron lint, tipos y build. La autenticación y Graph se simulan; falta la validación manual de la interfaz.
+
+Al probar el evento de consecutivo se corrigieron expresiones regulares del asunto que impedían reconocer una cuenta de cobro normal del buzón; la prueba cubre el consecutivo y su evento.
+
+Prueba manual después de aplicar SQL y publicar: como administrador asignar una y luego dos áreas a usuarios de prueba; como radicador asignar facturas a ambos grupos y una individual; comprobar notificaciones. Como aprobador multiárea verificar ambas en la bandeja, filtrar por cada área, abrir archivos y aprobar una; comprobar que no ve la individual ajena ni conserva acceso al quitarle un área. Cargar el mismo reporte DIAN dos veces y comprobar que la bitácora registra como máximo una confirmación por factura.
 
 ## Fase 4 — Pagos y tesorería
 
@@ -151,6 +95,7 @@ La revisión de identificadores se efectuó en `DATABASE_URL_PRUEBA`, solo lectu
 - El botón de comentario conserva su icono y muestra «Guardar comentario» con tooltip; no cambia el guardado.
 - La migración cambia las categorías estructuradas `returnReasonCategory` y `returnEvents[].category`, no textos libres de comentarios o auditoría. La reversión conserva cambios ajenos y se detiene ante conflictos en eventos migrados.
 - El usuario confirmó que se utilizan los roles existentes configurados por usuario, sin crear permisos por acción; el backend valida el rol activo.
+- La asignación individual sigue siendo exclusiva; las facturas asignadas al grupo son visibles para los aprobadores activos del área. El área guardada en la factura no se sustituye por otra área del aprobador.
 - **Confirmado:** en 4.4 quien devuelve al aprobador de pago es Tesorería.
 - **Pendiente de revisión y eventual confirmación:** comprobar si el modelo de lotes existente cubre 4.5 y proponer ajustes si no es suficiente; no se ha supuesto que necesite reemplazarse.
 - **Pendiente de propuesta y confirmación:** mecanismo de generación de PDF de manuales desde Markdown para 6.1.
@@ -158,4 +103,23 @@ La revisión de identificadores se efectuó en `DATABASE_URL_PRUEBA`, solo lectu
 
 ## Aplicación de la migración
 
-No ejecutar sin autorización, respaldo y verificación previa de la base y del historial de migraciones. `pnpm db:migrate` aplica **todas** las migraciones pendientes, no solo la 0010; el historial puede diferir en bases creadas manualmente. Consultar las instrucciones de aplicación y reversión de la sección «Base de datos» de `README.md`.
+JP aplica 0012 manualmente en Neon, después de un respaldo y de ejecutar y guardar los resultados de la verificación previa. Deben existir las tres tablas anteriores y no existir las dos nuevas. Comparar después las listas de usuarios y áreas y los conteos de eventos; las áreas de la nueva relación se normalizan quitando espacios al principio y al final, sin modificar los valores anteriores. Las tres cantidades de diferencias de confirmación deben ser cero.
+
+`app_users.area` permanece para el código anterior, ahora nullable y con valor por defecto vacío. Está obsoleta: el código nuevo no la consulta ni la actualiza y su eliminación queda pendiente para una fase posterior. Un rollback de Vercel no necesita cambiar el esquema, pero el código anterior solo verá el valor heredado, no las nuevas áreas ni los cambios realizados con el código nuevo. Además, el código anterior puede volver a producir eventos DIAN repetidos y no mantiene las nuevas confirmaciones.
+
+Mantener pausadas las escrituras y sincronizaciones durante el SQL, la verificación y el cambio de versión evita que ambas versiones desincronicen las áreas o los eventos DIAN. Tras una ejecución del código anterior, revisar y conciliar las áreas antes de volver al nuevo; la nueva conciliación DIAN reconoce eventos anteriores sin marca al volver a procesar esa factura, pero no evita carreras simultáneas con el código anterior. Las cuentas configuradas mediante variables de entorno conservan su área única de perfil.
+
+La reversión SQL elimina ambas tablas nuevas y restaura `NOT NULL` en la columna heredada. Se detiene si hay valores nulos, varias áreas o diferencias entre la relación y la columna heredada; respaldar y conciliar explícitamente esos casos antes de revertir. No se borran ni reescriben eventos.
+
+### Eventos y reportes futuros
+
+- `envio_preparacion_pago`: movimiento hacia Preparación de pago; `creacion_lote_pago`: inclusión de cada factura en un lote y envío a Aprobación de pago.
+- `actualizacion_metadatos_xml`: metadatos de proveedor y receptor recuperados del XML; `asignacion_consecutivo_cuenta_cobro`: asignación automática de consecutivo desde el buzón. `actualizacion_factura` sigue como categoría general para otras actualizaciones humanas que no encajan en las acciones específicas.
+- La conciliación DIAN registra solo la primera confirmación por factura, también con cargas concurrentes del código nuevo. `dian_report_confirmations.confirmed_at` guarda la fecha de esa primera confirmación; al migrar se toma `min(fecha_hora)` de los eventos existentes, sin eliminar duplicados históricos.
+- Para reportes, distinguir el antiguo `preparacion_pago`: Contabilidad → Preparación de pago es envío, y Preparación de pago → Aprobación de pago con `metadata.paymentBatchId` es creación/inclusión en lote; otros casos deben quedar sin clasificación automática. Los antiguos `actualizacion_factura` de Sistema con origen `metadata.source = correo` se identifican por los motivos exactos «Metadatos del documento actualizados desde el XML recibido.» y «Consecutivo de cuenta de cobro actualizado desde el buzón.»; dejar los ambiguos sin clasificar. Para confirmaciones DIAN antiguas, usar la primera por factura; conservar la lista completa para auditoría. No inferir duraciones faltantes y excluir `origen = migracion_excel` de métricas de tiempo.
+
+### Deuda técnica
+
+- La migración 0008 falla en una base vacía porque declara una clave foránea antes del índice único que necesita; las pruebas aisladas la omiten porque 0009 elimina ambos objetos. No se modificaron migraciones históricas.
+- Producción no tiene historial de migraciones Drizzle. Debe diseñarse una reconciliación separada antes de utilizar herramientas que dependan de ese historial; no insertar marcas manualmente a ciegas.
+- `app_users.area` permanece obsoleta para compatibilidad con el código anterior; eliminarla en una fase posterior acordada. La limpieza de fase 0 debe eliminar las confirmaciones de las facturas de prueba antes de borrarlas por la clave foránea `ON DELETE RESTRICT`.

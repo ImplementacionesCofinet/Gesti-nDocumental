@@ -1,5 +1,7 @@
 "use client"
 
+import { matchesApprovalArea } from "@/lib/approval-area-filter"
+
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
 import Link from "next/link"
 import { useSession } from "next-auth/react"
@@ -164,7 +166,7 @@ type MailboxState = {
   lastSyncAt: string | null
 }
 
-type AppUserOption = { email: string; area: string; costCenter: string }
+type AppUserOption = { email: string; areas: string[]; costCenter: string }
 type WorkflowNotification = {
   id: number
   invoiceId: string
@@ -448,16 +450,15 @@ function DueMark({ date, archived = false }: { date: string; archived?: boolean 
 
 const globalArchiveRoles = new Set<Role>(["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"])
 
-function getRoleInvoices(invoices: Invoice[], role: Role, email: string, area: string) {
+function getRoleInvoices(invoices: Invoice[], role: Role, email: string, areas: string[]) {
   if (role === "Administrador" || role === "Consulta global") return invoices
   if (role === "Aprobador") {
     return invoices.filter((invoice) =>
       (invoice.currentRole === role &&
         (invoice.assignedTo?.toLowerCase() === email ||
           Boolean(
-            area &&
             invoice.approverAssignmentMode !== "individual" &&
-            invoice.approverArea?.trim().toLowerCase() === area.trim().toLowerCase(),
+            areas.some((area) => invoice.approverArea?.trim().toLowerCase() === area.trim().toLowerCase()),
           ))) ||
       (invoice.stage === "Archivada" &&
         Boolean(invoice.paymentProof) &&
@@ -542,7 +543,8 @@ export default function Home() {
   const activeUserEmail = session?.user?.email?.toLowerCase() ?? ""
   const [invoices, setInvoices] = useState<Invoice[]>([])
   const [approvers, setApprovers] = useState<AppUserOption[]>([])
-  const [activeUserProfile, setActiveUserProfile] = useState({ area: "", costCenter: "" })
+  const [activeUserProfile, setActiveUserProfile] = useState<{ areas: string[]; costCenter: string }>({ areas: [], costCenter: "" })
+  const [areaFilter, setAreaFilter] = useState("__all__")
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState("Todos")
   const [search, setSearch] = useState("")
@@ -604,19 +606,18 @@ export default function Home() {
   const isConsultationView = role === "Administrador" && activeTab === "Consulta"
   const isAdminUtilityView = isTrackingView || isConsultationView
   const pageTitle = isTrackingView ? "Indicadores de gestión" : isConsultationView ? "Consulta de documentos" : config.title
-  const activeApproverProfile = activeUserProfile
   const selected = invoices.find((invoice) => invoice.id === expandedId)
   const roleInvoices = useMemo(
-    () => getRoleInvoices(invoices, role, activeUserEmail, activeUserProfile.area),
-    [activeUserEmail, activeUserProfile.area, invoices, role],
+    () => getRoleInvoices(invoices, role, activeUserEmail, activeUserProfile.areas),
+    [activeUserEmail, activeUserProfile.areas, invoices, role],
   )
   const approvalAreas = useMemo(
-    () => [...new Set(approvers.map((approver) => approver.area.trim()).filter(Boolean))]
+    () => [...new Set(approvers.flatMap((approver) => approver.areas.map((area) => area.trim()).filter(Boolean)))]
       .sort((left, right) => left.localeCompare(right)),
     [approvers],
   )
   const selectedAreaApprovers = approvers.filter((approver) =>
-    approver.area.trim().toLowerCase() === assignment.trim().toLowerCase(),
+    approver.areas.some((area) => area.trim().toLowerCase() === assignment.trim().toLowerCase()),
   )
   const approverSelectValue = selectedApprover || "__all_approvers__"
   const tabs = tabsByRole[role]
@@ -631,13 +632,14 @@ export default function Home() {
             .join(" ")
             .toLowerCase()
             .includes(query)
-        return matchesTab(invoice, role, activeTab) && matchesSearch
+        const matchesArea = role !== "Aprobador" || matchesApprovalArea(invoice, areaFilter)
+        return matchesTab(invoice, role, activeTab) && matchesSearch && matchesArea
       })
       .sort((a, b) => {
         const difference = a.dueDate.localeCompare(b.dueDate)
         return sortAscending ? difference : difference * -1
       })
-  }, [activeTab, role, roleInvoices, search, sortAscending])
+  }, [activeTab, areaFilter, role, roleInvoices, search, sortAscending])
 
   const pendingCount = roleInvoices.filter((invoice) => invoice.stage !== "Archivada").length
   const selectedPaymentInvoices = invoices.filter((invoice) =>
@@ -866,12 +868,12 @@ export default function Home() {
     void fetch("/api/users", { cache: "no-store" })
       .then(async (response) => {
         if (!response.ok) throw new Error("No fue posible cargar los usuarios configurados.")
-        return response.json() as Promise<{ users?: AppUserOption[]; profile?: { area: string; costCenter: string } }>
+        return response.json() as Promise<{ users?: AppUserOption[]; profile?: { areas: string[]; costCenter: string } }>
       })
       .then((payload) => {
         const users = payload.users ?? []
         setApprovers(users)
-        setActiveUserProfile(payload.profile ?? { area: "", costCenter: "" })
+        setActiveUserProfile(payload.profile ?? { areas: [], costCenter: "" })
       })
       .catch(() => showToast("No fue posible cargar la configuración de usuarios.", "error"))
   }, [session?.user?.email, showToast])
@@ -1276,7 +1278,6 @@ export default function Home() {
     }
     updateSelected(
       {
-        area: activeApproverProfile.area,
         currentRole: "Contabilidad",
         stage: "En revisión",
         relatedDocumentReference: relatedDocumentDraft.trim() || undefined,
@@ -2331,7 +2332,7 @@ export default function Home() {
                 </div>
                 <div className="rounded-xl border border-[#d7e4e4] bg-[#f7fbfb] px-3 py-2.5">
                   <p className="text-xs text-[#84959a]">Área del Aprobador</p>
-                  <p className="mt-1 text-sm font-semibold text-[#36525a]">{activeApproverProfile.area}</p>
+                  <p className="mt-1 text-sm font-semibold text-[#36525a]">{invoice.approverArea || invoice.area || "Sin área"}</p>
                   <p className="mt-1 text-xs text-[#84959a]">Asociada a {activeUser}</p>
                 </div>
                 {isCreditNote && (
@@ -2784,6 +2785,12 @@ export default function Home() {
 
               <div className="flex flex-col gap-3 border-b border-[#e5eeee] px-5 py-4 sm:flex-row sm:items-center sm:px-6">
                 <div className="relative min-w-0 flex-1"><Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-[#8aa0a5]" /><Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar por proveedor, factura o NIT" className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] pl-9 text-sm shadow-none placeholder:text-[#93a5a9] focus-visible:ring-[#6ed1c2]/40" /></div>
+                {role === "Aprobador" && <label className="flex items-center gap-2 text-sm text-[#557079]">Área
+                  <select value={areaFilter} onChange={(event) => setAreaFilter(event.target.value)} className="h-10 rounded-xl border border-[#d7e4e4] bg-white px-3">
+                    <option value="__all__">Todas</option>
+                    {[...new Set(roleInvoices.map((invoice) => invoice.approverArea || invoice.area).filter(Boolean))].sort().map((area) => <option key={area} value={area}>{area}</option>)}
+                  </select>
+                </label>}
                 <Button variant="outline" className="h-10 rounded-xl border-[#d7e4e4] bg-white px-3.5 text-sm text-[#557079] shadow-none hover:bg-[#f2f7f7]"><Filter className="size-4" />Filtrar</Button>
               </div>
 
@@ -2810,7 +2817,7 @@ export default function Home() {
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[1040px] text-left">
                   <thead className="bg-[#f8fbfb] text-[11px] font-semibold uppercase tracking-[0.08em] text-[#83949a]">
-                    <tr><th className="w-16 px-4 py-3 text-center font-semibold">{role === "Preparación de pago" ? <input type="checkbox" checked={allVisiblePaymentInvoicesSelected} disabled={selectablePaymentInvoices.length === 0} onChange={toggleVisiblePaymentInvoices} aria-label="Seleccionar todos los documentos visibles para pago" className="size-4 accent-[#147c70] disabled:cursor-not-allowed disabled:opacity-40" /> : "N.º"}</th><th className="px-6 py-3 font-semibold">Factura</th><th className="px-4 py-3 font-semibold">Proveedor</th><th className="px-4 py-3 font-semibold">Bandeja actual</th><th className="px-4 py-3 font-semibold">Tiempo en bandeja</th><th className="px-4 py-3 font-semibold">Vencimiento</th><th className="px-4 py-3 font-semibold">Valor</th><th className="px-4 py-3 font-semibold">Estado</th><th className="px-4 py-3" /></tr>
+                    <tr><th className="w-16 px-4 py-3 text-center font-semibold">{role === "Preparación de pago" ? <input type="checkbox" checked={allVisiblePaymentInvoicesSelected} disabled={selectablePaymentInvoices.length === 0} onChange={toggleVisiblePaymentInvoices} aria-label="Seleccionar todos los documentos visibles para pago" className="size-4 accent-[#147c70] disabled:cursor-not-allowed disabled:opacity-40" /> : "N.º"}</th><th className="px-6 py-3 font-semibold">Factura</th><th className="px-4 py-3 font-semibold">Proveedor</th>{role === "Aprobador" && <th className="px-4 py-3 font-semibold">Área</th>}<th className="px-4 py-3 font-semibold">Bandeja actual</th><th className="px-4 py-3 font-semibold">Tiempo en bandeja</th><th className="px-4 py-3 font-semibold">Vencimiento</th><th className="px-4 py-3 font-semibold">Valor</th><th className="px-4 py-3 font-semibold">Estado</th><th className="px-4 py-3" /></tr>
                   </thead>
                   <tbody className="divide-y divide-[#edf2f2]">
                     {visibleInvoices.map((invoice, index) => {
@@ -2821,6 +2828,7 @@ export default function Home() {
                             <td className="w-16 px-4 py-4 text-center">{role === "Preparación de pago" ? <div className="flex items-center justify-center gap-2"><input type="checkbox" checked={selectedPaymentInvoiceIds.includes(invoice.id)} disabled={!isReadyForPaymentBatch(invoice)} onClick={(event) => event.stopPropagation()} onChange={() => togglePaymentInvoice(invoice.id)} aria-label={`Seleccionar documento ${invoice.number}`} className="size-4 accent-[#147c70] disabled:cursor-not-allowed disabled:opacity-40" /><span className="text-xs text-[#84959a]">{index + 1}</span></div> : <span className="inline-flex size-7 items-center justify-center rounded-full bg-[#eef4f4] text-xs font-semibold text-[#557079]">{index + 1}</span>}</td>
                             <td className="px-6 py-4"><div className="flex items-center gap-3"><span className={"flex size-9 items-center justify-center rounded-lg " + (isExpanded ? "bg-[#d7f0eb] text-[#147c70]" : "bg-[#eef4f4] text-[#6b8288]")}><FileText className="size-4" /></span><div><p className="text-sm font-semibold text-[#21414b]">{invoice.number}</p><p className="mt-0.5 text-xs text-[#84959a]">{invoice.documentType || "Factura electrónica"} · Recibida {invoice.received}</p></div></div></td>
                             <td className="max-w-[250px] px-4 py-4"><p className="truncate text-sm font-medium text-[#36525a]">{invoice.supplier}</p><p className="mt-0.5 text-xs text-[#84959a]">NIT {invoice.nit}</p></td>
+                            {role === "Aprobador" && <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.approverArea || invoice.area || "Sin área"}</td>}
                             <td className="px-4 py-4"><span className="text-sm text-[#36525a]">{invoice.currentRole}</span>{invoice.approverArea && invoice.currentRole === "Aprobador" ? <p className="mt-0.5 text-xs text-[#84959a]">Área: {invoice.approverArea}</p> : invoice.assignedTo && <p className="mt-0.5 text-xs text-[#84959a]">{invoice.assignedTo}</p>}</td>
                             <td className="px-4 py-4"><p className={"text-sm font-semibold " + (invoice.stage === "Archivada" ? "text-[#657b80]" : "text-[#147c70]")}>{invoice.stage === "Archivada" ? "Cerrada" : formatElapsedSince(invoice.stageEnteredAt)}</p><p className="mt-0.5 text-xs text-[#84959a]">{invoice.stage === "Archivada" ? "En Archivo" : `Desde ${formatDate(invoice.stageEnteredAt)}`}</p></td>
                             <td className="px-4 py-4"><p className="whitespace-nowrap text-sm font-semibold text-[#36525a]">{formatDate(invoice.dueDate)}</p><DueMark date={invoice.dueDate} archived={invoice.stage === "Archivada"} /></td>
@@ -2828,7 +2836,7 @@ export default function Home() {
                             <td className="px-4 py-4"><StageBadge stage={invoice.stage} />{invoice.paymentApprovalStatus === "En espera" && <p className="mt-1 text-[11px] font-medium text-[#a34b18]">En espera de aprobación</p>}</td>
                             <td className="px-4 py-4 text-right">{isExpanded ? <ChevronDown className="ml-auto size-4 text-[#147c70]" /> : <ChevronRight className="ml-auto size-4 text-[#b0bfc2]" />}</td>
                           </tr>
-                          {isExpanded && <tr><td colSpan={9} className="p-0">{renderExpanded(invoice)}</td></tr>}
+                          {isExpanded && <tr><td colSpan={role === "Aprobador" ? 10 : 9} className="p-0">{renderExpanded(invoice)}</td></tr>}
                         </Fragment>
                       )
                     })}

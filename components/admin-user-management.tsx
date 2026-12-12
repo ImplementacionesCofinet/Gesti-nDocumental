@@ -12,7 +12,7 @@ type ManagedUser = {
   email: string;
   roles: string[];
   active: boolean;
-  area: string;
+  areas: string[];
   costCenter: string;
 };
 
@@ -20,13 +20,44 @@ function toggleRole(current: string[], role: string) {
   return current.includes(role) ? current.filter((value) => value !== role) : [...current, role];
 }
 
+function AreaSelector({ selected, options, onChange, disabled = false }: {
+  selected: string[]; options: string[]; onChange: (areas: string[]) => void; disabled?: boolean;
+}) {
+  const [draft, setDraft] = useState("");
+  function addArea() {
+    const area = draft.trim();
+    if (area && !selected.some((item) => item.toLowerCase() === area.toLowerCase())) {
+      onChange([...selected, area]);
+    }
+    setDraft("");
+  }
+  const available = [...new Set([...options, ...selected])].sort((a, b) => a.localeCompare(b));
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap gap-3">
+        {available.map((area) => (
+          <label key={area} className="flex items-center gap-1 text-sm text-[#36525a]">
+            <input type="checkbox" checked={selected.includes(area)} disabled={disabled}
+              onChange={() => onChange(selected.includes(area) ? selected.filter((item) => item !== area) : [...selected, area])} />
+            {area}
+          </label>
+        ))}
+      </div>
+      {!disabled && <div className="flex gap-2">
+        <Input value={draft} maxLength={120} onChange={(event) => setDraft(event.target.value)} placeholder="Nueva área" aria-label="Nueva área" className="h-9" />
+        <Button type="button" variant="outline" onClick={addArea} disabled={!draft.trim()}>Agregar área</Button>
+      </div>}
+    </div>
+  );
+}
+
 export function AdminUserManagement() {
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [roleDrafts, setRoleDrafts] = useState<Record<string, string[]>>({});
-  const [areaDrafts, setAreaDrafts] = useState<Record<string, string>>({});
+  const [areaDrafts, setAreaDrafts] = useState<Record<string, string[]>>({});
   const [newEmail, setNewEmail] = useState("");
   const [newRoles, setNewRoles] = useState<string[]>([]);
-  const [newArea, setNewArea] = useState("");
+  const [newAreas, setNewAreas] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState("");
   const [feedback, setFeedback] = useState("");
@@ -40,7 +71,7 @@ export function AdminUserManagement() {
       const loaded = payload.users ?? [];
       setUsers(loaded);
       setRoleDrafts(Object.fromEntries(loaded.map((user) => [user.email, user.roles])));
-      setAreaDrafts(Object.fromEntries(loaded.map((user) => [user.email, user.area])));
+      setAreaDrafts(Object.fromEntries(loaded.map((user) => [user.email, user.areas])));
       setFeedback("");
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : "No fue posible consultar los usuarios.");
@@ -62,13 +93,13 @@ export function AdminUserManagement() {
       const response = await fetch("/api/users", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: newEmail, roles: newRoles, area: newArea }),
+        body: JSON.stringify({ email: newEmail, roles: newRoles, areas: newAreas }),
       });
       const payload = (await response.json()) as { error?: string };
       if (!response.ok) throw new Error(payload.error || "No fue posible crear el usuario.");
       setNewEmail("");
       setNewRoles([]);
-      setNewArea("");
+      setNewAreas([]);
       setFeedback("Usuario agregado.");
       await loadUsers();
     } catch (error) {
@@ -78,7 +109,7 @@ export function AdminUserManagement() {
     }
   }
 
-  async function updateUser(user: ManagedUser, changes: { roles?: string[]; active?: boolean; area?: string }) {
+  async function updateUser(user: ManagedUser, changes: { roles?: string[]; active?: boolean; areas?: string[] }) {
     if (saving || user.email === "automatizaciones.cofinet@cofinet.com.au") return;
     setSaving(user.email);
     try {
@@ -88,7 +119,7 @@ export function AdminUserManagement() {
         body: JSON.stringify({
           email: user.email,
           roles: roleDrafts[user.email] ?? user.roles,
-          area: areaDrafts[user.email] ?? user.area,
+          areas: areaDrafts[user.email] ?? user.areas,
           ...changes,
         }),
       });
@@ -102,6 +133,8 @@ export function AdminUserManagement() {
       setSaving("");
     }
   }
+
+  const areaOptions = [...new Set(users.flatMap((user) => user.areas))];
 
   function roleOptions(selected: string[], onChange: (roles: string[]) => void, disabled = false) {
     return (
@@ -138,11 +171,11 @@ export function AdminUserManagement() {
 
         <section className="mb-7 border-b border-[#dce7e7] pb-7" aria-labelledby="add-user-heading">
           <h2 id="add-user-heading" className="mb-4 text-base font-semibold text-[#21414b]">Agregar usuario</h2>
-          <p className="mb-4 text-sm leading-5 text-[#71858a]">Asigna el área a cada Aprobador. Los documentos enviados a un área aparecerán a todos sus aprobadores activos.</p>
+          <p className="mb-4 text-sm leading-5 text-[#71858a]">Asigna las áreas a cada Aprobador. Los documentos enviados al grupo de un área aparecerán a todos sus aprobadores activos.</p>
           <form onSubmit={addUser} className="space-y-4">
             <div className="grid gap-3 sm:grid-cols-[minmax(240px,1fr)_minmax(200px,0.7fr)_auto]">
               <Input type="email" required value={newEmail} onChange={(event) => setNewEmail(event.target.value)} placeholder="nombre@cofinet.com.au" aria-label="Correo del usuario" className="h-10 rounded-lg border-[#cbdada] bg-white" />
-              <Input value={newArea} onChange={(event) => setNewArea(event.target.value)} placeholder="Área (ej. Comercio exterior)" aria-label="Área del usuario" className="h-10 rounded-lg border-[#cbdada] bg-white" />
+              <AreaSelector selected={newAreas} options={areaOptions} onChange={setNewAreas} />
               <Button type="submit" disabled={saving === "new" || newRoles.length === 0} className="h-10 rounded-lg bg-[#147c70] text-white hover:bg-[#10685f] disabled:opacity-50">
                 {saving === "new" ? <LoaderCircle className="size-4 animate-spin" /> : <UserPlus className="size-4" />} Agregar usuario
               </Button>
@@ -170,20 +203,14 @@ export function AdminUserManagement() {
                     </div>
                     <div>{protectedUser ? <span className="text-sm font-medium text-[#147c70]">Administrador</span> : roleOptions(draft, (next) => setRoleDrafts((current) => ({ ...current, [user.email]: next })))}</div>
                     <div>
-                      <label htmlFor={`area-${user.email}`} className="mb-1.5 block text-xs font-semibold text-[#557079]">Área del usuario</label>
-                      <Input
-                        id={`area-${user.email}`}
-                        value={areaDrafts[user.email] ?? user.area}
-                        onChange={(event) => setAreaDrafts((current) => ({ ...current, [user.email]: event.target.value }))}
-                        disabled={protectedUser}
-                        placeholder="Ej. Comercio exterior"
-                        className="h-9 rounded-lg border-[#cbdada] bg-white text-sm"
-                      />
+                      <p className="mb-1.5 block text-xs font-semibold text-[#557079]">Áreas del usuario</p>
+                      <AreaSelector selected={areaDrafts[user.email] ?? user.areas} options={areaOptions} disabled={protectedUser}
+                        onChange={(areas) => setAreaDrafts((current) => ({ ...current, [user.email]: areas }))} />
                     </div>
                     <div className="flex flex-wrap gap-2 lg:justify-end">
                       {!protectedUser && (
                         <>
-                          <Button type="button" variant="outline" disabled={Boolean(saving)} onClick={() => void updateUser(user, { roles: draft, area: areaDrafts[user.email] ?? user.area })} className="h-9 rounded-lg border-[#cbdada] text-xs text-[#36525a]">
+                          <Button type="button" variant="outline" disabled={Boolean(saving)} onClick={() => void updateUser(user, { roles: draft, areas: areaDrafts[user.email] ?? user.areas })} className="h-9 rounded-lg border-[#cbdada] text-xs text-[#36525a]">
                             {saving === user.email ? <LoaderCircle className="size-4 animate-spin" /> : <Check className="size-4" />} Guardar cambios
                           </Button>
                           <Button type="button" variant="outline" disabled={Boolean(saving)} onClick={() => void updateUser(user, { active: !user.active })} className="h-9 rounded-lg border-[#cbdada] text-xs text-[#36525a]">

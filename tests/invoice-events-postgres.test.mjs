@@ -65,13 +65,8 @@ if (!connectionString) {
   const db = drizzle(client)
   mock.module(new URL("../db/index.ts", import.meta.url), { namedExports: { getDb: () => db } })
   mock.module(new URL("../lib/api-auth.ts", import.meta.url), { namedExports: { requireApiUser: async () => actor } })
-  mock.module(new URL("../lib/app-users.ts", import.meta.url), {
-    namedExports: {
-      rolesForEmail: async () => [actor.role],
-      areaForEmail: async () => "Datos",
-      approverEmailsForArea: async () => [],
-      isAssignedToApproverGroup: () => true,
-    },
+  mock.module(new URL("../auth.ts", import.meta.url), {
+    namedExports: { roleAssignments: () => ({}), userProfiles: () => ({}) },
   })
   mock.module(new URL("../lib/document-storage.ts", import.meta.url), {
     namedExports: {
@@ -107,6 +102,10 @@ if (!connectionString) {
   const { POST: preparePayment } = await import("../app/api/payment-batches/route.ts")
   const { POST: syncInbox } = await import("../app/api/inbox/sync/route.ts")
   const { POST: conciliate } = await import("../app/api/dian/conciliate/route.ts")
+  const { GET: listInvoices } = await import("../app/api/invoices/route.ts")
+  const { GET: listEvents } = await import("../app/api/invoices/[invoiceId]/events/route.ts")
+  const { GET: listUsers, POST: createUser, PATCH: editUser } = await import("../app/api/users/route.ts")
+  const { matchesApprovalArea } = await import("../lib/approval-area-filter.ts")
 
   test.before(async () => {
     const existing = await pool.query(`SELECT count(*)::int AS n FROM pg_class c
@@ -116,8 +115,34 @@ if (!connectionString) {
     const dir = new URL("../drizzle/postgres/", import.meta.url)
     // 0008 adds a foreign key before its supporting unique index; 0009 removes both.
     for (const name of (await readdir(dir)).filter((name) => /^\d{4}.*\.sql$/.test(name) && !name.startsWith("0008_")).sort()) {
+      if (name.startsWith("0012_")) {
+        await pool.query(`INSERT INTO app_users (email, roles, area) VALUES ('migrado@example.test', '["Aprobador"]', ' Datos ')`)
+        await pool.query(`INSERT INTO invoice_records
+          (id, source_key, number, folio, supplier, cufe, received_at, recipient_name, recipient_nit, mailbox, source_message_id, source_attachment_id)
+          VALUES ('historica', 'historica', 'H1', 'H1', 'Proveedor', 'cufe-historica', '2026-12-01', 'Receptor', '901373083', 'test', 'test', 'test')`)
+        await pool.query(`INSERT INTO factura_eventos (factura_id, tipo_evento, fecha_hora) VALUES
+          ('historica', 'reporte_dian_cargado', '2026-12-05T12:00:00Z'),
+          ('historica', 'reporte_dian_cargado', '2026-12-01T10:00:00Z')`)
+        await pool.query(await readFile(new URL("../drizzle/verify/0012_multiarea_dian_before.sql", import.meta.url), "utf8"))
+      }
       await pool.query(await readFile(new URL(name, dir), "utf8"))
     }
+    const verification = await pool.query(await readFile(new URL("../drizzle/verify/0012_multiarea_dian_after.sql", import.meta.url), "utf8"))
+    assert.equal(verification[1].rows[0].is_nullable, "YES")
+    assert.match(verification[1].rows[0].column_default, /''/)
+    assert.equal(verification[2].rowCount, 0)
+    assert.deepEqual(verification.at(-1).rows[0], { confirmaciones_faltantes: "0", confirmaciones_extra: "0", fechas_distintas: "0" })
+    assert.deepEqual((await pool.query("SELECT area FROM app_user_areas WHERE user_email = 'migrado@example.test'")).rows, [{ area: "Datos" }])
+    assert.equal((await pool.query("SELECT area FROM app_users WHERE email = 'migrado@example.test'")).rows[0].area, " Datos ")
+    assert.equal((await pool.query("SELECT confirmed_at FROM dian_report_confirmations WHERE invoice_id = 'historica'")).rows[0].confirmed_at.toISOString(), "2026-12-01T10:00:00.000Z")
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM dian_report_confirmations WHERE invoice_id = 'historica'")).rows[0].n, 1)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = 'historica'")).rows[0].n, 2)
+    await pool.query(`INSERT INTO app_users (email, roles) VALUES
+      ('radicador@example.test', '["Radicador"]'),
+      ('aprobador@example.test', '["Aprobador"]'),
+      ('pagos@example.test', '["Preparación de pago"]'),
+      ('contabilidad@example.test', '["Contabilidad"]')`)
+    await pool.query(`INSERT INTO app_user_areas (user_email, area) VALUES ('aprobador@example.test', 'Datos')`)
     await pool.query(`
       CREATE FUNCTION test_fail_document_event() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
@@ -241,6 +266,18 @@ if (!connectionString) {
     assert.ok((await eventTypes(id)).includes("envio_legalizaciones"))
   })
 
+  test("envío a preparación tiene tipo distinto aun si incluye causación", async () => {
+    const id = await create("110")
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Contabilidad', stage = 'En revisión' WHERE id = $1`, [id])
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+    const response = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { currentRole: "Preparación de pago", stage: "En revisión", causationDocument: "CP-123" } }),
+    }), { params: Promise.resolve({ invoiceId: id }) })
+    assert.equal(response.status, 200, await response.text())
+    assert.ok((await eventTypes(id)).includes("envio_preparacion_pago"))
+  })
+
   async function readyForPayment(id) {
     await pool.query(`UPDATE invoice_records SET "current_role" = 'Preparación de pago', stage = 'En revisión',
       workflow_state = '{"causationDocument":"CP-123"}' WHERE id = $1`, [id])
@@ -259,8 +296,8 @@ if (!connectionString) {
     actor = { email: "pagos@example.test", name: "Pagos", role: "Preparación de pago" }
     const ok = await preparePayment(paymentRequest([one, two]))
     assert.equal(ok.status, 200, await ok.text())
-    assert.ok((await eventTypes(one)).includes("preparacion_pago"))
-    assert.ok((await eventTypes(two)).includes("preparacion_pago"))
+    assert.ok((await eventTypes(one)).includes("creacion_lote_pago"))
+    assert.ok((await eventTypes(two)).includes("creacion_lote_pago"))
 
     const three = await create("107")
     const four = await create("108")
@@ -272,7 +309,7 @@ if (!connectionString) {
     assert.equal(conflict.status, 409, await conflict.text())
     const row = await pool.query('SELECT "current_role" FROM invoice_records WHERE id = $1', [three])
     assert.equal(row.rows[0].current_role, "Preparación de pago")
-    assert.ok(!(await eventTypes(three)).includes("preparacion_pago"))
+    assert.ok(!(await eventTypes(three)).includes("creacion_lote_pago"))
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM payment_batch_items WHERE invoice_id = ANY($1::text[])", [[three, four]])).rows[0].n, 0)
   })
 
@@ -304,7 +341,34 @@ if (!connectionString) {
       const refresh = await syncInbox(new Request("http://localhost/api/inbox/sync", { method: "POST" }))
       const refreshBody = await refresh.json()
       assert.equal(refreshBody.processed, 1, JSON.stringify(refreshBody.errors))
-      assert.ok((await eventTypes(result.rows[0].invoice_id)).includes("actualizacion_factura"))
+      assert.ok((await eventTypes(result.rows[0].invoice_id)).includes("actualizacion_metadatos_xml"))
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test("buzón registra específicamente la asignación del consecutivo de cuenta de cobro", async () => {
+    await pool.query(`INSERT INTO invoice_records
+      (id, source_key, number, folio, supplier, received_at, recipient_name, recipient_nit, mailbox, source_message_id, source_attachment_id, document_type)
+      VALUES ('cuenta-historica', 'support:cuenta-test:pdf-test', 'anterior', '123', 'Proveedor', '2026-12-11',
+        'Receptor', '901373083', 'test', 'cuenta-test', 'pdf-test', 'Cuenta de cobro')`)
+    globalThis.fetch = async (input) => {
+      const target = String(input)
+      if (target.includes("/mailFolders/inbox/")) return Response.json({ value: [{
+        id: "cuenta-test", subject: "CUENTA DE COBRO | RECEPTOR_NIT=901373083 | PROVEEDOR_NIT=900123456 | PROVEEDOR=Prueba | REF=123",
+        receivedDateTime: "2026-12-11T00:00:00Z", hasAttachments: true,
+      }] })
+      if (target.includes("/mailFolders/junkemail/")) return Response.json({ value: [] })
+      if (target.includes("/attachments/pdf-test")) return Response.json({ id: "pdf-test", name: "cuenta.pdf", contentBytes: Buffer.from("%PDF-1.4").toString("base64") })
+      if (target.includes("/attachments?")) return Response.json({ value: [{ id: "pdf-test", name: "cuenta.pdf" }] })
+      throw new Error(`Llamada no prevista: ${target}`)
+    }
+    actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+    try {
+      const response = await syncInbox(new Request("http://localhost/api/inbox/sync", { method: "POST" }))
+      const result = await response.json()
+      assert.equal(result.processed, 1, JSON.stringify(result))
+      assert.ok((await eventTypes("cuenta-historica")).includes("asignacion_consecutivo_cuenta_cobro"))
     } finally {
       globalThis.fetch = originalFetch
     }
@@ -316,10 +380,174 @@ if (!connectionString) {
     const sheet = workbook.addWorksheet("DIAN")
     sheet.addRow(["Tipo de documento", "CUFE/CUDE", "Folio", "Prefijo", "NIT Emisor", "Nombre Emisor", "NIT Receptor", "Nombre Receptor", "Total"])
     sheet.addRow(["Factura electrónica", "cufe-109", "109", "", "900123456", "Proveedor prueba", "901373083", "Receptor", 100])
+    sheet.addRow(["Factura electrónica", "cufe-historica", "H1", "", "900123456", "Proveedor", "901373083", "Receptor", 100])
+    sheet.addRow(["Factura electrónica", "cufe-109", "109", "", "900123456", "Proveedor prueba", "901373083", "Receptor", 100])
+    const bytes = await workbook.xlsx.writeBuffer()
+    function request() {
+      const form = new FormData()
+      form.set("file", new File([bytes], "reporte.xlsx"))
+      return new Request("http://localhost/api/dian/conciliate", { method: "POST", body: form })
+    }
+    const responses = await Promise.all([conciliate(request()), conciliate(request())])
+    for (const response of responses) assert.equal(response.status, 200, await response.text())
+    assert.equal((await eventTypes(id)).filter((type) => type === "reporte_dian_cargado").length, 1)
+    assert.equal((await pool.query(`SELECT c.confirmed_at = min(e.fecha_hora) AS coincide
+      FROM dian_report_confirmations c JOIN factura_eventos e ON e.factura_id = c.invoice_id
+      WHERE c.invoice_id = $1 AND e.tipo_evento = 'reporte_dian_cargado'
+      GROUP BY c.confirmed_at`, [id])).rows[0].coincide, true)
+    assert.equal((await eventTypes("historica")).filter((type) => type === "reporte_dian_cargado").length, 2)
+    const repeated = await conciliate(request())
+    assert.equal(repeated.status, 200, await repeated.text())
+    assert.equal((await eventTypes(id)).filter((type) => type === "reporte_dian_cargado").length, 1)
+  })
+
+  test("reconcilia un evento DIAN escrito por el código anterior después de la migración", async () => {
+    const id = await create("112")
+    await pool.query(`INSERT INTO factura_eventos (factura_id, tipo_evento, fecha_hora)
+      VALUES ($1, 'reporte_dian_cargado', '2026-12-06T09:00:00Z')`, [id])
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet("DIAN")
+    sheet.addRow(["Tipo de documento", "CUFE/CUDE", "Folio", "Prefijo", "NIT Emisor", "Nombre Emisor", "NIT Receptor", "Nombre Receptor", "Total"])
+    sheet.addRow(["Factura electrónica", "cufe-112", "112", "", "900123456", "Proveedor", "901373083", "Receptor", 100])
     const form = new FormData()
     form.set("file", new File([await workbook.xlsx.writeBuffer()], "reporte.xlsx"))
     const response = await conciliate(new Request("http://localhost/api/dian/conciliate", { method: "POST", body: form }))
     assert.equal(response.status, 200, await response.text())
-    assert.ok((await eventTypes(id)).includes("reporte_dian_cargado"))
+    assert.equal((await eventTypes(id)).filter((type) => type === "reporte_dian_cargado").length, 1)
+    assert.equal((await pool.query("SELECT confirmed_at FROM dian_report_confirmations WHERE invoice_id = $1", [id])).rows[0].confirmed_at.toISOString(), "2026-12-06T09:00:00.000Z")
+  })
+
+  test("fallo del evento DIAN revierte la marca de confirmación", async () => {
+    const id = await create("111")
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet("DIAN")
+    sheet.addRow(["Tipo de documento", "CUFE/CUDE", "Folio", "Prefijo", "NIT Emisor", "Nombre Emisor", "NIT Receptor", "Nombre Receptor", "Total"])
+    sheet.addRow(["Factura electrónica", "cufe-111", "111", "", "900123456", "Proveedor", "901373083", "Receptor", 100])
+    const bytes = await workbook.xlsx.writeBuffer()
+    function request() {
+      const form = new FormData()
+      form.set("file", new File([bytes], "reporte.xlsx"))
+      return new Request("http://localhost/api/dian/conciliate", { method: "POST", body: form })
+    }
+    await pool.query(`CREATE FUNCTION test_fail_dian_event() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.tipo_evento = 'reporte_dian_cargado' THEN RAISE EXCEPTION 'fallo DIAN'; END IF; RETURN NEW; END $$`)
+    await pool.query("CREATE TRIGGER test_fail_dian BEFORE INSERT ON factura_eventos FOR EACH ROW EXECUTE FUNCTION test_fail_dian_event()")
+    try {
+      assert.equal((await conciliate(request())).status, 500)
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM dian_report_confirmations WHERE invoice_id = $1", [id])).rows[0].n, 0)
+    } finally {
+      await pool.query("DROP TRIGGER test_fail_dian ON factura_eventos")
+      await pool.query("DROP FUNCTION test_fail_dian_event()")
+    }
+    assert.equal((await conciliate(request())).status, 200)
+    assert.equal((await eventTypes(id)).filter((type) => type === "reporte_dian_cargado").length, 1)
+  })
+
+  test("usuarios multiárea, bandeja, filtro, notificaciones y permisos conservan eventos", async () => {
+    process.env.APP_ADMIN_EMAIL = "admin@example.test"
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    const userRequest = (method, body) => new Request("http://localhost/api/users", {
+      method, headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    })
+    for (const [email, areas] of [
+      ["multi@example.test", ["Datos", "Producción"]],
+      ["simple@example.test", ["Producción"]],
+      ["externo@example.test", ["Otra"]],
+    ]) {
+      const response = await createUser(userRequest("POST", { email, roles: ["Aprobador"], areas }))
+      assert.equal(response.status, 201, await response.text())
+    }
+    const usersResponse = await listUsers()
+    const users = (await usersResponse.json()).users
+    assert.deepEqual(users.find((user) => user.email === "multi@example.test").areas.sort(), ["Datos", "Producción"])
+    assert.equal(users.find((user) => user.email === "multi@example.test").legacyArea, undefined)
+    let response = await editUser(userRequest("PATCH", { email: "migrado@example.test", areas: ["Datos", "Producción"] }))
+    assert.equal(response.status, 200, await response.text())
+    assert.equal((await pool.query("SELECT area FROM app_users WHERE email = 'migrado@example.test'")).rows[0].area, " Datos ")
+    response = await editUser(userRequest("PATCH", { email: "migrado@example.test", areas: ["Datos"] }))
+    assert.equal(response.status, 200, await response.text())
+    assert.equal((await pool.query("SELECT area FROM app_users WHERE email = 'multi@example.test'")).rows[0].area, "")
+
+    const ids = [await create("201"), await create("202"), await create("203")]
+    async function assign(id, area, assignedTo = "") {
+      const response = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+        method: "PATCH", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ updates: { currentRole: "Aprobador", stage: "En revisión", area, assignedTo } }),
+      }), { params: Promise.resolve({ invoiceId: id }) })
+      assert.equal(response.status, 200, await response.text())
+      assert.ok((await eventTypes(id)).includes("asignacion"))
+    }
+    await assign(ids[0], "Datos")
+    await assign(ids[1], "Producción")
+    await assign(ids[2], "Producción", "simple@example.test")
+    const notified = await pool.query("SELECT recipient_email FROM workflow_notifications WHERE invoice_id = $1 ORDER BY recipient_email", [ids[1]])
+    assert.deepEqual(notified.rows.map((row) => row.recipient_email), ["multi@example.test", "simple@example.test"])
+
+    actor = { email: "multi@example.test", name: "Multi", role: "Aprobador" }
+    response = await listInvoices()
+    let invoices = (await response.json()).invoices.filter((invoice) => ids.includes(invoice.id))
+    assert.deepEqual(invoices.map((invoice) => invoice.id).sort(), ids.slice(0, 2).sort())
+    assert.deepEqual(invoices.filter((invoice) => matchesApprovalArea(invoice, "Producción")).map((invoice) => invoice.id), [ids[1]])
+    assert.equal((await listEvents(new Request("http://localhost"), { params: Promise.resolve({ invoiceId: ids[2] }) })).status, 403)
+    assert.equal((await uploadFile(fileRequest("area.pdf"), { params: Promise.resolve({ invoiceId: ids[1] }) })).status, 201)
+    assert.ok((await eventTypes(ids[1])).includes("documento_cargado"))
+    const approval = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { currentRole: "Contabilidad", stage: "En revisión", comments: [{ text: "Aprobada" }] } }),
+    }), { params: Promise.resolve({ invoiceId: ids[0] }) })
+    assert.equal(approval.status, 200, await approval.text())
+    assert.ok((await eventTypes(ids[0])).includes("aprobacion"))
+    assert.equal((await pool.query("SELECT area FROM invoice_records WHERE id = $1", [ids[0]])).rows[0].area, "Datos")
+
+    actor = { email: "simple@example.test", name: "Simple", role: "Aprobador" }
+    response = await listInvoices()
+    invoices = (await response.json()).invoices.filter((invoice) => ids.includes(invoice.id))
+    assert.deepEqual(invoices.map((invoice) => invoice.id).sort(), ids.slice(1).sort())
+    actor = { email: "externo@example.test", name: "Externo", role: "Aprobador" }
+    assert.equal((await listEvents(new Request("http://localhost"), { params: Promise.resolve({ invoiceId: ids[1] }) })).status, 403)
+
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    response = await editUser(userRequest("PATCH", { email: "multi@example.test", areas: ["Datos"] }))
+    assert.equal(response.status, 200, await response.text())
+    actor = { email: "multi@example.test", name: "Multi", role: "Aprobador" }
+    assert.equal((await listEvents(new Request("http://localhost"), { params: Promise.resolve({ invoiceId: ids[1] }) })).status, 403)
+  })
+
+  test("reversión protege áreas y restaura NOT NULL sin borrar eventos", async () => {
+    const rollback = await readFile(new URL("../drizzle/rollback/0012_multiarea_dian.sql", import.meta.url), "utf8")
+    const migration = await readFile(new URL("../drizzle/postgres/0012_multiarea_dian.sql", import.meta.url), "utf8")
+    const before = await readFile(new URL("../drizzle/verify/0012_multiarea_dian_rollback_before.sql", import.meta.url), "utf8")
+    const after = await readFile(new URL("../drizzle/verify/0012_multiarea_dian_rollback_after.sql", import.meta.url), "utf8")
+    await pool.query("INSERT INTO app_user_areas (user_email, area) VALUES ('multi@example.test', 'Producción')")
+    const connection = await pool.connect()
+    try {
+      await assert.rejects(connection.query(rollback), /usuarios con varias áreas/)
+      await connection.query("ROLLBACK")
+      await connection.query("DELETE FROM app_user_areas WHERE user_email = 'multi@example.test' AND area = 'Producción'")
+      await assert.rejects(connection.query(rollback), /áreas nuevas distintas/)
+      await connection.query("ROLLBACK")
+      await connection.query(`UPDATE app_users SET area = CASE email
+        WHEN 'multi@example.test' THEN 'Datos'
+        WHEN 'simple@example.test' THEN 'Producción'
+        WHEN 'externo@example.test' THEN 'Otra'
+        WHEN 'aprobador@example.test' THEN 'Datos'
+        ELSE area END`)
+      await connection.query("UPDATE app_users SET area = NULL WHERE email = 'radicador@example.test'")
+      await assert.rejects(connection.query(rollback), /valores NULL/)
+      await connection.query("ROLLBACK")
+      await connection.query("UPDATE app_users SET area = '' WHERE email = 'radicador@example.test'")
+      const beforeResults = await connection.query(before)
+      assert.deepEqual(beforeResults.slice(0, 3).map((result) => result.rowCount), [0, 0, 0])
+      await connection.query(rollback)
+      const verification = await connection.query(after)
+      assert.deepEqual(verification.at(-1).rows[0], { relacion: null, confirmaciones: null })
+      assert.equal((await connection.query("SELECT area FROM app_users WHERE email = 'multi@example.test'")).rows[0].area, "Datos")
+      assert.equal((await connection.query("SELECT area FROM app_users WHERE email = 'migrado@example.test'")).rows[0].area, " Datos ")
+      assert.equal((await connection.query(`SELECT is_nullable FROM information_schema.columns WHERE table_name = 'app_users' AND column_name = 'area'`)).rows[0].is_nullable, "NO")
+      assert.equal((await connection.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = 'historica'")).rows[0].n, 2)
+      await connection.query(migration)
+    } finally {
+      connection.release()
+    }
   })
 }

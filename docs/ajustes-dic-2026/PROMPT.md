@@ -5,6 +5,11 @@ Este repositorio es el aplicativo de gestión de facturas de proveedores de Inve
 
 Los usuarios finales son de habla hispana: todos los textos visibles en la interfaz deben quedar en español.
 
+## Base de datos: cómo se aplican los cambios
+- Los cambios de esquema y datos los aplica JP manualmente desde el SQL Editor de Neon. Producción NO tiene historial de migraciones de Drizzle (drizzle.__drizzle_migrations no existe).
+- Nunca propongas ni ejecutes pnpm db:migrate ni drizzle-kit push contra producción. Para cada cambio entrega el archivo SQL listo para pegar (envuelto en BEGIN; … COMMIT;), su reversión, una consulta de verificación previa y una posterior.
+- Estado al 10 de diciembre de 2026: 0010 y 0011 aplicadas en producción desde el SQL Editor; el código de las fases 1, 1B y 2 está integrado en main y publicado.
+
 ## Cómo quiero que trabajes
 1. **Antes de modificar nada**, explora el repositorio y entrega un resumen corto con: stack (frontend, backend, ORM, migraciones), modelo de datos de usuarios, roles, áreas, facturas, bandejas/estados y lotes de pago, y dónde se generan los informes. Luego propón un plan por fases con los archivos que vas a tocar y **espera mi confirmación**.
 2. Trabaja **una fase a la vez** y haz un commit por requerimiento, con un mensaje claro (ej. `feat(radicador): enviar a legalizaciones`).
@@ -13,7 +18,7 @@ Los usuarios finales son de habla hispana: todos los textos visibles en la inter
 5. Valida los permisos **en el backend**, no solo ocultando botones en el frontend.
 6. No pongas credenciales, secretos ni cadenas de conexión en el código. Usa las variables de entorno que ya existen.
 7. Si un requerimiento es ambiguo o choca con algo que ya existe, pregúntame antes de suponer.
-8. Los permisos de cada rol ya se configuran desde el módulo de roles del Administrador (por ejemplo, al Radicador ya se le quitó el rechazo manual por esa vía). Para las acciones nuevas de este prompt, regístralas como permisos configurables en ese mismo módulo, en vez de dejarlas fijas en el código, y no cambies los permisos que ya están configurados.
+8. En "Usuarios y roles", el administrador asigna roles por usuario con casillas (Radicador, Aprobador, Contabilidad, Consulta global, Aprobación de pago, Preparación de pago, Rechazos DIAN manuales, Tesorería, Legalizaciones). Un usuario puede tener varios roles. No hay permisos por acción y no se va a crear ese sistema ahora. Cada acción nueva queda disponible para el rol que le corresponde y se valida en el backend contra los roles del usuario. No cambies las asignaciones de roles existentes.
 9. Agrega o actualiza pruebas en los puntos críticos: permisos, multi-área, parseo de nombres de archivo y comprobante por lote.
 
 ---
@@ -111,6 +116,7 @@ Cambio requerido: aceptar también **`NIT_FOLIO`** (dos segmentos) para facturas
 Yo reviso ese Excel y, si hace falta, corrijo la columna de acción a mano.
 
 *Paso 2 — Ejecutar.* El script lee el Excel revisado y aplica las acciones en una transacción. Borra también los archivos de las facturas marcadas `BORRAR` en el almacenamiento.
+- Al borrar facturas de prueba, elimina previamente sus filas en `dian_report_confirmations`; la clave foránea hacia `invoice_records` usa `ON DELETE RESTRICT`.
 - Conserva **todos** los datos maestros: usuarios (incluidos los de prueba: **no se borran usuarios**), roles, permisos, áreas, relación usuario–área, catálogos y configuración.
 - Conserva los reportes DIAN reales cargados.
 - Por defecto corre en `--dry-run`. La ejecución real exige confirmación explícita (ej. escribir el nombre de la base).

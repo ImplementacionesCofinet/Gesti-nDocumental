@@ -85,6 +85,13 @@
       "when": 1796953367803,
       "tag": "0011_factura_eventos",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797087610545,
+      "tag": "0012_multiarea_dian",
+      "breakpoints": true
     }
   ]
 }

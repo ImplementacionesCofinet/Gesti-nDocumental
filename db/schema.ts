@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { bigint, boolean, index, integer, jsonb, pgTable, primaryKey, serial, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { bigint, boolean, check, index, integer, jsonb, pgTable, primaryKey, serial, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import type { InvoiceEventType } from "@/lib/invoice-event-types";
 
 export const paymentBatches = pgTable("payment_batches", {
@@ -132,10 +132,25 @@ export const appUsers = pgTable("app_users", {
   email: text("email").primaryKey(),
   roles: jsonb("roles").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
   active: boolean("active").notNull().default(true),
-  area: text("area").notNull().default(""),
+  legacyArea: text("area").default(""),
   costCenter: text("cost_center").notNull().default(""),
   createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
   updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+});
+
+export const appUserAreas = pgTable("app_user_areas", {
+  userEmail: text("user_email").notNull().references(() => appUsers.email, { onDelete: "cascade" }),
+  area: text("area").notNull(),
+}, (table) => ({
+  primaryKey: primaryKey({ columns: [table.userEmail, table.area] }),
+  validArea: check("app_user_areas_area_check", sql`${table.area} = btrim(${table.area}) AND ${table.area} <> ''`),
+  normalizedUnique: uniqueIndex("uq_app_user_areas_normalized").on(table.userEmail, sql`lower(${table.area})`),
+  areaIndex: index("idx_app_user_areas_area").on(sql`lower(${table.area})`),
+}));
+
+export const dianReportConfirmations = pgTable("dian_report_confirmations", {
+  invoiceId: text("invoice_id").primaryKey().references(() => invoiceRecords.id, { onDelete: "restrict" }),
+  confirmedAt: timestamp("confirmed_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
 });
 
 export const workflowNotifications = pgTable(

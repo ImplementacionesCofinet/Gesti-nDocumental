@@ -221,9 +221,9 @@ function subjectField(subject: string, names: string[]) {
 
 function parseSupportSubject(subject: string): SupportMetadata | null {
   const normalized = subject.trim();
-  if (!/(?:\\[GD\\])?\\s*(?:\\[SOPORTE\\]|CUENTA(?:[_\\s]+DE)?[_\\s]+COBRO|DOCUMENTO[_\\s]+SOPORTE)/i.test(normalized)) return null;
-  const documentType = /DOCUMENTO[_\\s]+SOPORTE/i.test(normalized) && !/CUENTA(?:[_\\s]+DE)?[_\\s]+COBRO/i.test(normalized) ? "Documento soporte" : "Cuenta de cobro";
-  const destination = /DESTINO\\s*[:=]\\s*LEGALIZACIONES/i.test(normalized) ? "LEGALIZACIONES" : "CXP";
+  if (!/(?:\[GD\])?\s*(?:\[SOPORTE\]|CUENTA(?:[_\s]+DE)?[_\s]+COBRO|DOCUMENTO[_\s]+SOPORTE)/i.test(normalized)) return null;
+  const documentType = /DOCUMENTO[_\s]+SOPORTE/i.test(normalized) && !/CUENTA(?:[_\s]+DE)?[_\s]+COBRO/i.test(normalized) ? "Documento soporte" : "Cuenta de cobro";
+  const destination = /DESTINO\s*[:=]\s*LEGALIZACIONES/i.test(normalized) ? "LEGALIZACIONES" : "CXP";
   return {
     documentType,
     recipientNit: normalizeNit(subjectField(normalized, ["RECEPTOR_NIT", "NIT_RECEPTOR", "DESTINATARIO_NIT"])),
@@ -426,7 +426,7 @@ async function ingestZip(
       },
       where: and(eq(invoiceRecords.id, existing.id), eq(invoiceRecords.updatedAt, existing.updatedAt)),
       event: {
-        type: invoiceEventTypes.invoiceUpdated,
+        type: invoiceEventTypes.xmlMetadataUpdated,
         actor: { email: null, name: "Recepción automática", role: "Sistema" },
         fromStage: existing.stage,
         fromRole: existing.currentRole,
@@ -569,7 +569,7 @@ async function ingestSupport(
       set: { number: internalNumber, internalNumber, updatedAt: now.toISOString() },
       where: and(eq(invoiceRecords.id, invoiceId), eq(invoiceRecords.updatedAt, existing.updatedAt)),
       event: {
-        type: invoiceEventTypes.invoiceUpdated,
+        type: invoiceEventTypes.collectionNumberAssigned,
         actor: { email: null, name: "Recepción automática", role: "Sistema" },
         fromStage: existing.stage,
         fromRole: existing.currentRole,

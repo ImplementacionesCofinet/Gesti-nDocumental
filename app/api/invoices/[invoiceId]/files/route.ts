@@ -3,7 +3,7 @@ import { getDb } from "@/db";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { deleteDocument, uploadDocument } from "@/lib/document-storage";
-import { areaForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
+import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { insertInvoiceFileWithUpdateEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { isRolledBackDatabaseError } from "@/lib/db-errors";
@@ -71,7 +71,7 @@ export async function POST(
     if (user.role !== "Administrador" && invoice.currentRole !== user.role) {
       return Response.json({ error: "Esta factura no está en tu bandeja." }, { status: 403 });
     }
-    const approverArea = user.role === "Aprobador" ? await areaForEmail(user.email) : "";
+    const approverArea = user.role === "Aprobador" ? await areasForEmail(user.email) : [];
     if (
       user.role === "Aprobador" &&
       invoice.assignedTo?.toLowerCase() !== user.email.toLowerCase() &&

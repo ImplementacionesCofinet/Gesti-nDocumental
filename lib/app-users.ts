@@ -1,6 +1,6 @@
 import { eq } from "drizzle-orm";
 import { getDb } from "@/db";
-import { appUsers } from "@/db/schema";
+import { appUserAreas, appUsers } from "@/db/schema";
 
 export const appRoles = [
   "Administrador",
@@ -16,7 +16,15 @@ export const appRoles = [
 ] as const;
 
 export type AppRoleName = (typeof appRoles)[number];
-export type ManagedAppUser = typeof appUsers.$inferSelect;
+export const appUserColumns = {
+  email: appUsers.email,
+  roles: appUsers.roles,
+  active: appUsers.active,
+  costCenter: appUsers.costCenter,
+  createdAt: appUsers.createdAt,
+  updatedAt: appUsers.updatedAt,
+};
+export type ManagedAppUser = Omit<typeof appUsers.$inferSelect, "legacyArea">;
 
 export function environmentUserProfiles(): Record<string, { area: string; costCenter: string }> {
   try {
@@ -66,7 +74,7 @@ export function validUserRoles(value: unknown, allowAdministrator = false): AppR
 
 export async function findManagedUser(email: string): Promise<ManagedAppUser | undefined> {
   try {
-    const [user] = await getDb().select().from(appUsers).where(eq(appUsers.email, email.toLowerCase())).limit(1);
+    const [user] = await getDb().select(appUserColumns).from(appUsers).where(eq(appUsers.email, email.toLowerCase())).limit(1);
     return user;
   } catch {
     return undefined;
@@ -81,11 +89,17 @@ export async function rolesForEmail(email: string): Promise<string[]> {
   return environmentRoleAssignments()[normalizedEmail] ?? [];
 }
 
-export async function areaForEmail(email: string): Promise<string> {
+export async function areasForEmail(email: string): Promise<string[]> {
   const normalizedEmail = email.trim().toLowerCase();
   const user = await findManagedUser(normalizedEmail);
-  if (user) return user.active ? user.area.trim() : "";
-  return environmentUserProfiles()[normalizedEmail]?.area ?? "";
+  if (user) {
+    if (!user.active) return [];
+    const areas = await getDb().select({ area: appUserAreas.area }).from(appUserAreas)
+      .where(eq(appUserAreas.userEmail, normalizedEmail));
+    return areas.map(({ area }) => area);
+  }
+  const area = environmentUserProfiles()[normalizedEmail]?.area;
+  return area ? [area] : [];
 }
 
 export async function approverEmailsForArea(area: string): Promise<string[]> {
@@ -97,16 +111,19 @@ export async function approverEmailsForArea(area: string): Promise<string[]> {
     email,
     roles,
     active: true,
-    area: profiles[email]?.area ?? "",
+    areas: profiles[email]?.area ? [profiles[email].area] : [],
   }]));
   try {
     const storedUsers = await getDb().select({
       email: appUsers.email,
       roles: appUsers.roles,
       active: appUsers.active,
-      area: appUsers.area,
     }).from(appUsers);
-    for (const user of storedUsers) users.set(user.email.toLowerCase(), user);
+    const storedAreas = await getDb().select().from(appUserAreas);
+    for (const user of storedUsers) users.set(user.email.toLowerCase(), {
+      ...user,
+      areas: storedAreas.filter((area) => area.userEmail === user.email).map((area) => area.area),
+    });
   } catch (error) {
     if ((error as { code?: string })?.code !== "42P01") throw error;
   }
@@ -115,7 +132,7 @@ export async function approverEmailsForArea(area: string): Promise<string[]> {
     .filter((user) =>
       user.active &&
       user.roles.includes("Aprobador") &&
-      user.area.trim().toLowerCase() === normalizedArea,
+      user.areas.some((area) => area.trim().toLowerCase() === normalizedArea),
     )
     .map((user) => user.email)
     .sort((left, right) => left.localeCompare(right));
@@ -123,11 +140,11 @@ export async function approverEmailsForArea(area: string): Promise<string[]> {
 
 export function isAssignedToApproverGroup(
   workflowState: Record<string, unknown>,
-  approverArea: string,
+  approverAreas: string[],
 ) {
   const assignedArea = typeof workflowState.approverArea === "string"
     ? workflowState.approverArea.trim().toLowerCase()
     : "";
   return workflowState.approverAssignmentMode !== "individual" &&
-    Boolean(assignedArea && approverArea.trim().toLowerCase() === assignedArea);
+    Boolean(assignedArea && approverAreas.some((area) => area.trim().toLowerCase() === assignedArea));
 }

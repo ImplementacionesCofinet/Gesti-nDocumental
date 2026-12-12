@@ -11,13 +11,16 @@ export const invoiceEventTypes = {
   documentReplaced: "documento_reemplazado",
   causation: "causacion",
   legalization: "legalizacion",
-  paymentPreparation: "preparacion_pago",
+  sentToPaymentPreparation: "envio_preparacion_pago",
+  paymentBatchCreated: "creacion_lote_pago",
   paymentApproval: "aprobacion_pago",
   paymentApprovalReturn: "devolucion_aprobador_pago",
   payment: "pago",
   paymentProofUploaded: "comprobante_pago",
   adminMove: "movimiento_administrador",
   invoiceUpdated: "actualizacion_factura",
+  xmlMetadataUpdated: "actualizacion_metadatos_xml",
+  collectionNumberAssigned: "asignacion_consecutivo_cuenta_cobro",
 } as const;
 
 export type InvoiceEventType = (typeof invoiceEventTypes)[keyof typeof invoiceEventTypes];

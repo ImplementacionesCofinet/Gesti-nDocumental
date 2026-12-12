@@ -1,7 +1,7 @@
 import { and, DrizzleQueryError, eq, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
-import { approverEmailsForArea, areaForEmail, isAssignedToApproverGroup, rolesForEmail } from "@/lib/app-users";
+import { approverEmailsForArea, areasForEmail, isAssignedToApproverGroup, rolesForEmail } from "@/lib/app-users";
 import type { AppRole } from "@/lib/api-auth";
 import { invoiceFiles, invoiceRecords, paymentBatchItems, workflowNotifications } from "@/db/schema";
 import { updateInvoiceWithEvent } from "@/lib/invoice-events";
@@ -173,13 +173,17 @@ export async function PATCH(
     if (user.role !== "Administrador" && invoice.currentRole !== user.role && !isGlobalPaymentApproval) {
       return Response.json({ error: "Esta factura no está en tu bandeja." }, { status: 403 });
     }
-    const approverArea = user.role === "Aprobador" ? await areaForEmail(user.email) : "";
+    const approverArea = user.role === "Aprobador" ? await areasForEmail(user.email) : [];
     if (
       user.role === "Aprobador" &&
       invoice.assignedTo?.toLowerCase() !== user.email.toLowerCase() &&
       !isAssignedToApproverGroup(invoice.workflowState, approverArea)
     ) {
       return Response.json({ error: "Esta factura está asignada a otro aprobador." }, { status: 403 });
+    }
+    if (user.role === "Aprobador" && updates.area !== undefined &&
+      (typeof updates.area !== "string" || updates.area.trim().toLowerCase() !== invoice.area.trim().toLowerCase())) {
+      return Response.json({ error: "El aprobador no puede cambiar el área asignada." }, { status: 403 });
     }
 
     const documentUpdates: {
@@ -632,6 +636,8 @@ export async function PATCH(
                 : invoice.currentRole === "Radicador" && targetRole === "Aprobador" &&
                   (moved || assignmentOrAreaChanged)
                   ? invoiceEventTypes.assignment
+                  : targetRole === "Preparación de pago" && moved
+                    ? invoiceEventTypes.sentToPaymentPreparation
                   : stateUpdates.causationDocument !== undefined
                         ? invoiceEventTypes.causation
                         : stateUpdates.legalizationDocument !== undefined
@@ -640,9 +646,7 @@ export async function PATCH(
                         ? invoiceEventTypes.approval
                         : targetRole === "Legalizaciones" && moved
                           ? invoiceEventTypes.sentToLegalizations
-                          : targetRole === "Preparación de pago" && moved
-                            ? invoiceEventTypes.paymentPreparation
-                            : targetRole === "Tesorería" && moved
+                          : targetRole === "Tesorería" && moved
                               ? invoiceEventTypes.paymentApproval
                               : targetStage === "Archivada" && invoice.currentRole === "Tesorería"
                                 ? invoiceEventTypes.payment

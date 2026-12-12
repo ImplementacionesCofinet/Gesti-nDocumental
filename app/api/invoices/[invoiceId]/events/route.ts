@@ -2,7 +2,7 @@ import { desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { invoiceEvents, invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
-import { areaForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
+import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 
 const archiveRoles = new Set([
   "Contabilidad",
@@ -30,7 +30,7 @@ export async function GET(
     if (!canRead && invoice.currentRole === user.role) {
       canRead = true;
       if (user.role === "Aprobador") {
-        const approverArea = await areaForEmail(user.email);
+        const approverArea = await areasForEmail(user.email);
         canRead = invoice.assignedTo?.toLowerCase() === user.email.toLowerCase() ||
           isAssignedToApproverGroup(invoice.workflowState, approverArea);
       }

@@ -1,9 +1,9 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { getDb } from "@/db";
-import { appUsers } from "@/db/schema";
+import { appUserAreas, appUsers } from "@/db/schema";
 import { roleAssignments, userProfiles } from "@/auth";
 import { requireApiUser } from "@/lib/api-auth";
-import { findManagedUser, fixedAdminEmail, validUserRoles } from "@/lib/app-users";
+import { appUserColumns, areasForEmail, findManagedUser, fixedAdminEmail, validUserRoles } from "@/lib/app-users";
 
 function isFixedAdmin(email: string) {
   return email.toLowerCase() === fixedAdminEmail();
@@ -15,11 +15,17 @@ function validEmail(value: unknown): value is string {
 
 async function storedUsers() {
   try {
-    return await getDb().select().from(appUsers);
+    return await getDb().select(appUserColumns).from(appUsers);
   } catch (error) {
     if ((error as { code?: string })?.code === "42P01") return [];
     throw error;
   }
+}
+
+function validAreas(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.some((area) => typeof area !== "string" || !area.trim() || area.trim().length > 120)) return null;
+  const areas = value.map((area: string) => area.trim());
+  return new Set(areas.map((area: string) => area.toLowerCase())).size === areas.length ? areas : null;
 }
 
 export async function GET() {
@@ -30,26 +36,30 @@ export async function GET() {
     const assignments = roleAssignments();
     const profiles = userProfiles();
     const databaseUsers = await storedUsers();
+    const storedAreas = await getDb().select().from(appUserAreas);
     const usersByEmail = new Map(Object.entries(assignments).map(([email, roles]) => [email, {
       email,
       roles,
       active: true,
-      area: profiles[email]?.area ?? "",
+      areas: profiles[email]?.area ? [profiles[email].area] : [],
       costCenter: profiles[email]?.costCenter ?? "",
     }]));
-    for (const stored of databaseUsers) usersByEmail.set(stored.email, stored);
+    for (const stored of databaseUsers) usersByEmail.set(stored.email, {
+      ...stored,
+      areas: storedAreas.filter((area) => area.userEmail === stored.email).map((area) => area.area),
+    });
     usersByEmail.set(fixedAdminEmail(), {
       email: fixedAdminEmail(),
       roles: ["Administrador"],
       active: true,
-      area: "",
+      areas: [],
       costCenter: "",
     });
 
     const currentProfile = await findManagedUser(user.email);
     const profile = currentProfile
-      ? { area: currentProfile.area, costCenter: currentProfile.costCenter }
-      : profiles[user.email.toLowerCase()] ?? { area: "", costCenter: "" };
+      ? { areas: await areasForEmail(user.email), costCenter: currentProfile.costCenter }
+      : { areas: profiles[user.email.toLowerCase()]?.area ? [profiles[user.email.toLowerCase()].area] : [], costCenter: profiles[user.email.toLowerCase()]?.costCenter ?? "" };
 
     if (isFixedAdmin(user.email)) {
       const users = [...usersByEmail.values()].sort((left, right) => left.email.localeCompare(right.email));
@@ -59,13 +69,13 @@ export async function GET() {
     const approvers = user.role === "Administrador" || user.role === "Radicador"
       ? [...usersByEmail.values()]
           .filter((candidate) => candidate.active && candidate.roles.includes("Aprobador"))
-          .map(({ email, area, costCenter }) => ({ email, area, costCenter }))
+          .map(({ email, areas, costCenter }) => ({ email, areas, costCenter }))
           .sort((left, right) => left.email.localeCompare(right.email))
       : [];
     return Response.json({ users: approvers, profile });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "No fue posible consultar los usuarios.";
-    return Response.json({ error: message }, { status: 500 });
+    console.error("No fue posible consultar los usuarios:", error);
+    return Response.json({ error: "No fue posible consultar los usuarios." }, { status: 500 });
   }
 }
 
@@ -75,28 +85,32 @@ export async function POST(request: Request) {
   if (!isFixedAdmin(user.email)) return Response.json({ error: "Solo el administrador principal puede gestionar usuarios." }, { status: 403 });
 
   try {
-    const payload = (await request.json()) as { email?: unknown; roles?: unknown; area?: unknown; costCenter?: unknown };
+    const payload = (await request.json()) as { email?: unknown; roles?: unknown; areas?: unknown; costCenter?: unknown };
     if (!validEmail(payload.email)) return Response.json({ error: "Escribe un correo electrónico válido." }, { status: 400 });
     const email = payload.email.trim().toLowerCase();
     if (isFixedAdmin(email)) return Response.json({ error: "La cuenta administradora principal está protegida." }, { status: 400 });
     const roles = validUserRoles(payload.roles);
     if (roles.length === 0) return Response.json({ error: "Asigna al menos un rol operativo." }, { status: 400 });
+    const areas = validAreas(payload.areas);
+    if (!areas) return Response.json({ error: "Selecciona áreas válidas sin duplicados." }, { status: 400 });
 
     const db = getDb();
     const [existing] = await db.select({ email: appUsers.email }).from(appUsers).where(eq(appUsers.email, email)).limit(1);
     if (existing) return Response.json({ error: "Ese usuario ya existe; edita su registro." }, { status: 409 });
 
-    const [created] = await db.insert(appUsers).values({
+    const [createdRows] = await db.batch([db.insert(appUsers).values({
       email,
       roles,
       active: true,
-      area: typeof payload.area === "string" ? payload.area.trim().slice(0, 120) : "",
       costCenter: typeof payload.costCenter === "string" ? payload.costCenter.trim().slice(0, 120) : "",
-    }).returning();
-    return Response.json({ user: created }, { status: 201 });
+    }).returning(appUserColumns), db.execute(sql`
+      INSERT INTO ${appUserAreas} (user_email, area)
+      SELECT ${email}, value FROM jsonb_array_elements_text(${JSON.stringify(areas)}::jsonb)
+    `)]);
+    return Response.json({ user: { ...createdRows[0], areas } }, { status: 201 });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "No fue posible crear el usuario.";
-    return Response.json({ error: message }, { status: 500 });
+    console.error("No fue posible crear el usuario:", error);
+    return Response.json({ error: "No fue posible crear el usuario." }, { status: 500 });
   }
 }
 
@@ -106,7 +120,7 @@ export async function PATCH(request: Request) {
   if (!isFixedAdmin(user.email)) return Response.json({ error: "Solo el administrador principal puede gestionar usuarios." }, { status: 403 });
 
   try {
-    const payload = (await request.json()) as { email?: unknown; roles?: unknown; active?: unknown; area?: unknown; costCenter?: unknown };
+    const payload = (await request.json()) as { email?: unknown; roles?: unknown; active?: unknown; areas?: unknown; costCenter?: unknown };
     if (!validEmail(payload.email)) return Response.json({ error: "Correo electrónico inválido." }, { status: 400 });
     const email = payload.email.trim().toLowerCase();
     if (isFixedAdmin(email)) return Response.json({ error: "La cuenta administradora principal no se puede modificar ni inactivar." }, { status: 400 });
@@ -118,6 +132,12 @@ export async function PATCH(request: Request) {
       ? existing?.roles ?? assignments[email] ?? []
       : validUserRoles(payload.roles);
     const active = typeof payload.active === "boolean" ? payload.active : existing?.active ?? true;
+    const areas = payload.areas === undefined
+      ? existing
+        ? (await getDb().select({ area: appUserAreas.area }).from(appUserAreas).where(eq(appUserAreas.userEmail, email))).map(({ area }) => area)
+        : await areasForEmail(email)
+      : validAreas(payload.areas);
+    if (!areas) return Response.json({ error: "Selecciona áreas válidas sin duplicados." }, { status: 400 });
     if (active && roles.length === 0) return Response.json({ error: "Un usuario activo debe tener al menos un rol." }, { status: 400 });
     if (roles.some((role) => role === "Administrador")) return Response.json({ error: "No se puede asignar el rol de administrador principal." }, { status: 400 });
 
@@ -126,17 +146,19 @@ export async function PATCH(request: Request) {
       email,
       roles,
       active,
-      area: typeof payload.area === "string" ? payload.area.trim().slice(0, 120) : existing?.area ?? profiles[email]?.area ?? "",
       costCenter: typeof payload.costCenter === "string" ? payload.costCenter.trim().slice(0, 120) : existing?.costCenter ?? profiles[email]?.costCenter ?? "",
       updatedAt: new Date().toISOString(),
     };
-    const [updated] = await db.insert(appUsers).values(values).onConflictDoUpdate({
+    const [updatedRows] = await db.batch([db.insert(appUsers).values(values).onConflictDoUpdate({
       target: appUsers.email,
       set: values,
-    }).returning();
-    return Response.json({ user: updated });
+    }).returning(appUserColumns), db.delete(appUserAreas).where(eq(appUserAreas.userEmail, email)), db.execute(sql`
+      INSERT INTO ${appUserAreas} (user_email, area)
+      SELECT ${email}, value FROM jsonb_array_elements_text(${JSON.stringify(areas)}::jsonb)
+    `)]);
+    return Response.json({ user: { ...updatedRows[0], areas } });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "No fue posible actualizar el usuario.";
-    return Response.json({ error: message }, { status: 500 });
+    console.error("No fue posible actualizar el usuario:", error);
+    return Response.json({ error: "No fue posible actualizar el usuario." }, { status: 500 });
   }
 }
