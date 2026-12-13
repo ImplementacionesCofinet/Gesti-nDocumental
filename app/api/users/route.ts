@@ -3,7 +3,7 @@ import { getDb } from "@/db";
 import { appUserAreas, appUsers } from "@/db/schema";
 import { roleAssignments, userProfiles } from "@/auth";
 import { requireApiUser } from "@/lib/api-auth";
-import { appUserColumns, areasForEmail, findManagedUser, fixedAdminEmail, validUserRoles } from "@/lib/app-users";
+import { activeManagedUserRoles, appUserColumns, areasForEmail, findManagedUser, fixedAdminEmail, validUserRoles } from "@/lib/app-users";
 
 function isFixedAdmin(email: string) {
   return email.toLowerCase() === fixedAdminEmail();
@@ -37,6 +37,13 @@ export async function GET() {
     const profiles = userProfiles();
     const databaseUsers = await storedUsers();
     const storedAreas = await getDb().select().from(appUserAreas);
+    const areaRoles = user.role === "Administrador"
+      ? storedAreas.flatMap(({ userEmail, area }) => {
+          const stored = databaseUsers.find((candidate) => candidate.email === userEmail);
+          const roles = stored ? activeManagedUserRoles(stored) : [];
+          return roles.length ? [{ area, roles }] : [];
+        })
+      : undefined;
     const usersByEmail = new Map(Object.entries(assignments).map(([email, roles]) => [email, {
       email,
       roles,
@@ -63,7 +70,7 @@ export async function GET() {
 
     if (isFixedAdmin(user.email)) {
       const users = [...usersByEmail.values()].sort((left, right) => left.email.localeCompare(right.email));
-      return Response.json({ users, profile, availableRoles: ["Radicador", "Aprobador", "Contabilidad", "Consulta global", "Aprobación de pago", "Preparación de pago", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones", "Dirección contable"] });
+      return Response.json({ users, profile, areaRoles, availableRoles: ["Radicador", "Aprobador", "Contabilidad", "Consulta global", "Aprobación de pago", "Preparación de pago", "Rechazos DIAN manuales", "Tesorería", "Legalizaciones", "Dirección contable"] });
     }
 
     const approvers = user.role === "Administrador" || user.role === "Radicador"
@@ -72,7 +79,7 @@ export async function GET() {
           .map(({ email, areas, costCenter }) => ({ email, areas, costCenter }))
           .sort((left, right) => left.email.localeCompare(right.email))
       : [];
-    return Response.json({ users: approvers, profile });
+    return Response.json({ users: approvers, profile, areaRoles });
   } catch (error) {
     console.error("No fue posible consultar los usuarios:", error);
     return Response.json({ error: "No fue posible consultar los usuarios." }, { status: 500 });

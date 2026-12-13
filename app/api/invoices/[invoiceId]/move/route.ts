@@ -4,6 +4,7 @@ import { requireApiUser } from "@/lib/api-auth";
 import type { AppRole } from "@/lib/api-auth";
 import {
   appUserAreas,
+  appUsers,
   invoiceFiles,
   invoiceRecords,
   workflowNotifications,
@@ -11,7 +12,7 @@ import {
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
 import { updateInvoiceWithEvent } from "@/lib/invoice-events";
-import { rolesForEmail } from "@/lib/app-users";
+import { activeManagedUserRoles, rolesForEmail } from "@/lib/app-users";
 
 const validRoles = new Set<AppRole>([
   "Administrador",
@@ -76,6 +77,9 @@ export async function POST(
     if (!destValue || typeof destValue !== "string") {
       return Response.json({ error: "destValue requerido" }, { status: 400 });
     }
+    if (destArea !== undefined && typeof destArea !== "string") {
+      return Response.json({ error: "Área destino inválida" }, { status: 400 });
+    }
     if (!reasonCategory || typeof reasonCategory !== "string" || !validReasonCategories.has(reasonCategory)) {
       return Response.json({ error: "reasonCategory inválida" }, { status: 400 });
     }
@@ -125,21 +129,11 @@ export async function POST(
         if (!destArea?.trim()) {
           return Response.json({ error: `Se requiere área para ${destRole}` }, { status: 400 });
         }
-        destAreaName = destArea;
       }
+      if (destArea) destAreaName = destArea;
     } else if (destType === "area") {
       if (!destValue.trim()) {
         return Response.json({ error: "Área requerida" }, { status: 400 });
-      }
-
-      const [areaExists] = await db
-        .select()
-        .from(appUserAreas)
-        .where(eq(appUserAreas.area, destValue))
-        .limit(1);
-
-      if (!areaExists) {
-        return Response.json({ error: `Área "${destValue}" no existe` }, { status: 400 });
       }
 
       destAreaName = destValue;
@@ -167,6 +161,20 @@ export async function POST(
       destRole = "Aprobador";
       if (!(await rolesForEmail(destUserEmail)).includes(destRole)) {
         return Response.json({ error: `Usuario no tiene el rol ${destRole}` }, { status: 400 });
+      }
+    }
+
+    if ((destType === "role" || destType === "area") && destAreaName && destRole) {
+      const areaUsers = await db
+        .select({ email: appUsers.email, roles: appUsers.roles, active: appUsers.active })
+        .from(appUserAreas)
+        .innerJoin(appUsers, eq(appUserAreas.userEmail, appUsers.email))
+        .where(eq(appUserAreas.area, destAreaName));
+      if (areaUsers.length === 0) {
+        return Response.json({ error: `El área "${destAreaName}" no existe.` }, { status: 400 });
+      }
+      if (!areaUsers.some((user) => activeManagedUserRoles(user).includes(destRole))) {
+        return Response.json({ error: `El área "${destAreaName}" no tiene usuarios activos con el rol ${destRole}.` }, { status: 400 });
       }
     }
 

@@ -107,6 +107,7 @@ La Fase 5.1 permite al Administrador mover una factura a otra bandeja, área o u
    - Valida rol Administrador (bloqueado en servidor)
    - Valida que el destino sea uno de: área (grupo), usuario específico, o bandeja/etapa
    - Valida que si se elige usuario, el área es obligatoria, el usuario pertenece a `app_user_areas` y tiene el rol de la etapa destino
+   - Al indicar un área para una bandeja o grupo, exige coincidencia exacta y al menos un usuario activo del área con el rol destino
    - Para Preparación de pago valida el número y el PDF vigente asociado a la factura; no admite Aprobación de pago ni Tesorería como destinos
    - Valida que si la factura está en un lote, se rechaza con «La factura está en el lote X; retírela del lote primero»
    - Valida factura pre-corte (1-dic-2026) → 404 (como en Fase 0A)
@@ -117,6 +118,7 @@ La Fase 5.1 permite al Administrador mover una factura a otra bandeja, área o u
    - Visible solo para rol Administrador
    - Formulario con campos: tipo destino (bandeja/área/usuario), destino (selectable según tipo), área (si se elige usuario), categoría motivo (dropdown), texto libre motivo
    - Comprueba los campos obligatorios y muestra los errores de validación devueltos por el servidor
+   - El área se selecciona de una lista filtrada por usuarios activos con el rol de destino
 
 3. **Categorías de motivo:** "Área no corresponde", "Usuario no disponible (vacaciones/ausencia)", "Error de radicación", "Corrección de flujo", "Otro" (si se elige «Otro», texto libre es obligatorio)
 
@@ -124,7 +126,7 @@ La Fase 5.1 permite al Administrador mover una factura a otra bandeja, área o u
 
 ### Pruebas de aceptación
 
-El arnés `tests/invoice-events-postgres.test.mjs` invoca el POST con autenticación simulada y esquema PostgreSQL real: cubre permisos, corte, lote, causación y PDF, usuario y área, destinos reservados, movimiento y evento, conflicto 409 y reversión de la factura al fallar la inserción del evento.
+El arnés `tests/invoice-events-postgres.test.mjs` invoca el POST con autenticación simulada y esquema PostgreSQL real: cubre permisos, corte, lote, causación y PDF, usuario y área (existencia exacta y rol activo), destinos reservados, movimiento y evento, conflicto 409 y reversión de la factura al fallar la inserción del evento.
 
 ### Cambios de código
 
@@ -132,6 +134,7 @@ El arnés `tests/invoice-events-postgres.test.mjs` invoca el POST con autenticac
 |---|---|---|
 | `app/api/invoices/[invoiceId]/move/route.ts` | Nuevo | Endpoint POST para mover factura |
 | `app/page.tsx` | Modificado | Botón y diálogo de movimiento |
+| `app/api/users/route.ts`, `lib/app-users.ts` | Modificados | Áreas y roles activos para el selector administrativo |
 | `tests/invoice-events-postgres.test.mjs` | Modificado | Pruebas de integración con PostgreSQL |
 
 ### Cambios de base de datos
@@ -146,7 +149,7 @@ Las notificaciones se intentan después de confirmar el movimiento; sus errores 
 
 ### Verificación
 
-- Pruebas PostgreSQL: 24/24 pasaron en Docker aislado con el arnés existente, que omite 0008 al preparar el esquema de prueba.
+- Pruebas PostgreSQL: 25/25 pasaron en Docker aislado con el arnés existente, que omite 0008 al preparar el esquema de prueba.
 
 ### Verificación y límites
 

@@ -657,6 +657,7 @@ export default function Home() {
   const [moveDestinationArea, setMoveDestinationArea] = useState("")
   const [moveDestinationUser, setMoveDestinationUser] = useState("")
   const [moveDestinationRole, setMoveDestinationRole] = useState<Role | "">("")
+  const [moveAreaRoles, setMoveAreaRoles] = useState<{ area: string; roles: string[] }[]>([])
   const [moveReasonCategory, setMoveReasonCategory] = useState("")
   const [moveReasonText, setMoveReasonText] = useState("")
   const [mailboxState, setMailboxState] = useState<MailboxState>({
@@ -692,6 +693,11 @@ export default function Home() {
       .sort((left, right) => left.localeCompare(right)),
     [approvers],
   )
+  const moveAreas = useMemo(() => {
+    const destinationRole = moveDestinationType === "role" ? moveDestinationRole : "Aprobador"
+    return [...new Set(moveAreaRoles.filter(({ roles }) => roles.includes(destinationRole)).map(({ area }) => area))]
+      .sort((left, right) => left.localeCompare(right))
+  }, [moveAreaRoles, moveDestinationRole, moveDestinationType])
   const selectedAreaApprovers = approvers.filter((approver) =>
     approver.areas.some((area) => area.trim().toLowerCase() === assignment.trim().toLowerCase()),
   )
@@ -1001,15 +1007,16 @@ export default function Home() {
     void fetch("/api/users", { cache: "no-store" })
       .then(async (response) => {
         if (!response.ok) throw new Error("No fue posible cargar los usuarios configurados.")
-        return response.json() as Promise<{ users?: AppUserOption[]; profile?: { areas: string[]; costCenter: string } }>
+        return response.json() as Promise<{ users?: AppUserOption[]; areaRoles?: { area: string; roles: string[] }[]; profile?: { areas: string[]; costCenter: string } }>
       })
       .then((payload) => {
         const users = payload.users ?? []
         setApprovers(users)
+        setMoveAreaRoles(payload.areaRoles ?? [])
         setActiveUserProfile(payload.profile ?? { areas: [], costCenter: "" })
       })
       .catch(() => showToast("No fue posible cargar la configuración de usuarios.", "error"))
-  }, [session?.user?.email, showToast])
+  }, [session?.user?.email, role, showToast])
 
   async function switchRole(nextRole: string) {
     if (switchingRole || !assignedRoles.includes(nextRole as Role) || nextRole === role) return
@@ -3319,7 +3326,10 @@ export default function Home() {
                   {["area", "user", "role"].map((type) => (
                     <button
                       key={type}
-                      onClick={() => setMoveDestinationType(type as "area" | "user" | "role")}
+                      onClick={() => {
+                        setMoveDestinationType(type as "area" | "user" | "role")
+                        setMoveDestinationArea("")
+                      }}
                       className={`rounded-lg border-2 px-3 py-2 text-sm font-medium transition ${
                         moveDestinationType === type
                           ? "border-[#147c70] bg-[#f0faf7] text-[#147c70]"
@@ -3335,30 +3345,23 @@ export default function Home() {
               </div>
 
               {/* Area Selection */}
-              {moveDestinationType === "area" && (
+              {(moveDestinationType === "area" || moveDestinationType === "user") && (
                 <div>
                   <label className="text-sm font-semibold text-[#1b4f4c]">Selecciona el área</label>
-                  <Input
+                  <select
                     value={moveDestinationArea}
                     onChange={(e) => setMoveDestinationArea(e.target.value)}
-                    placeholder="Nombre del área"
-                    className="mt-2 rounded-lg border-[#d7e4e4]"
-                  />
+                    className="mt-2 w-full rounded-lg border border-[#d7e4e4] bg-white px-3 py-2 text-sm"
+                  >
+                    <option value="">-- Selecciona un área --</option>
+                    {moveAreas.map((area) => <option key={area} value={area}>{area}</option>)}
+                  </select>
                 </div>
               )}
 
               {/* User Selection */}
               {moveDestinationType === "user" && (
                 <>
-                  <div>
-                    <label className="text-sm font-semibold text-[#1b4f4c]">Área (requerida)</label>
-                    <Input
-                      value={moveDestinationArea}
-                      onChange={(e) => setMoveDestinationArea(e.target.value)}
-                      placeholder="Nombre del área"
-                      className="mt-2 rounded-lg border-[#d7e4e4]"
-                    />
-                  </div>
                   <div>
                     <label className="text-sm font-semibold text-[#1b4f4c]">Email del usuario</label>
                     <Input
@@ -3379,7 +3382,10 @@ export default function Home() {
                     <label className="text-sm font-semibold text-[#1b4f4c]">Selecciona la bandeja/etapa</label>
                     <select
                       value={moveDestinationRole}
-                      onChange={(e) => setMoveDestinationRole(e.target.value as Role | "")}
+                      onChange={(e) => {
+                        setMoveDestinationRole(e.target.value as Role | "")
+                        setMoveDestinationArea("")
+                      }}
                       className="mt-2 w-full rounded-lg border border-[#d7e4e4] bg-white px-3 py-2 text-sm"
                     >
                       <option value="">-- Selecciona una bandeja --</option>
@@ -3393,12 +3399,14 @@ export default function Home() {
                     {["Aprobador", "Contabilidad", "Preparación de pago"].includes(moveDestinationRole) && (
                       <div className="mt-3">
                         <label className="text-sm font-semibold text-[#1b4f4c]">Área (requerida para este rol)</label>
-                        <Input
+                        <select
                           value={moveDestinationArea}
                           onChange={(e) => setMoveDestinationArea(e.target.value)}
-                          placeholder="Nombre del área"
-                          className="mt-2 rounded-lg border-[#d7e4e4]"
-                        />
+                          className="mt-2 w-full rounded-lg border border-[#d7e4e4] bg-white px-3 py-2 text-sm"
+                        >
+                          <option value="">-- Selecciona un área --</option>
+                          {moveAreas.map((area) => <option key={area} value={area}>{area}</option>)}
+                        </select>
                       </div>
                     )}
                   </div>

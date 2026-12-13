@@ -73,6 +73,13 @@ export function validUserRoles(value: unknown, allowAdministrator = false): AppR
   ))];
 }
 
+export function activeManagedUserRoles(user: Pick<ManagedAppUser, "email" | "active" | "roles">): AppRoleName[] {
+  if (!user.active) return [];
+  return user.email.toLowerCase() === fixedAdminEmail()
+    ? ["Administrador"]
+    : validUserRoles(user.roles, true);
+}
+
 export async function findManagedUser(email: string): Promise<ManagedAppUser | undefined> {
   try {
     const [user] = await getDb().select(appUserColumns).from(appUsers).where(eq(appUsers.email, email.toLowerCase())).limit(1);

@@ -958,6 +958,8 @@ if (!connectionString) {
   test("movimiento a Preparación exige número de causación y PDF vigente de la factura", async () => {
     await seedFollowUpInvoice({ id: "move-payment", currentRole: "Contabilidad" })
     await seedFollowUpInvoice({ id: "move-other" })
+    await pool.query("UPDATE app_users SET area = 'Datos' WHERE email = 'pagos@example.test'")
+    await pool.query("INSERT INTO app_user_areas (user_email, area) VALUES ('pagos@example.test', 'Datos')")
     actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
     const target = { destType: "role", destValue: "Preparación de pago", destArea: "Datos" }
     let response = await move("move-payment", target)
@@ -1028,6 +1030,57 @@ if (!connectionString) {
     actor = { email: "move-approver@example.test", name: "Aprobador", role: "Aprobador" }
     const listed = await listInvoices()
     assert.ok((await listed.json()).invoices.some((invoice) => invoice.id === "move-group"))
+  })
+
+  test("movimiento por área o bandeja exige área exacta y usuario activo con rol destino", async () => {
+    await seedFollowUpInvoice({ id: "move-area-validation", currentRole: "Radicador" })
+    await pool.query(`INSERT INTO app_users (email, roles, active, area) VALUES
+      ('area-accounting@example.test', '["Contabilidad"]', true, 'Solo Contabilidad'),
+      ('area-inactive@example.test', '["Aprobador"]', false, 'Solo Contabilidad'),
+      ('area-approver@example.test', '["Aprobador"]', true, 'Solo Aprobador'),
+      ('area-inactive-accounting@example.test', '["Contabilidad"]', false, 'Solo Aprobador')`)
+    await pool.query(`INSERT INTO app_user_areas (user_email, area)
+      SELECT email, area FROM app_users WHERE email IN
+        ('area-accounting@example.test', 'area-inactive@example.test', 'area-approver@example.test', 'area-inactive-accounting@example.test')`)
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    const original = (await pool.query("SELECT * FROM invoice_records WHERE id = 'move-area-validation'")).rows[0]
+    for (const body of [
+      { destType: "area", destValue: "datos" },
+      { destType: "role", destValue: "Contabilidad", destArea: "Contabilida" },
+    ]) {
+      const response = await move("move-area-validation", body)
+      assert.equal(response.status, 400)
+      assert.match((await response.json()).error, /no existe/)
+    }
+    for (const body of [
+      { destType: "area", destValue: "Solo Contabilidad" },
+      { destType: "role", destValue: "Contabilidad", destArea: "Solo Aprobador" },
+    ]) {
+      const response = await move("move-area-validation", body)
+      assert.equal(response.status, 400)
+      assert.match((await response.json()).error, /usuarios activos con el rol/)
+    }
+    assert.deepEqual((await pool.query("SELECT * FROM invoice_records WHERE id = 'move-area-validation'")).rows[0], original)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = 'move-area-validation'")).rows[0].n, 0)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM workflow_notifications WHERE invoice_id = 'move-area-validation'")).rows[0].n, 0)
+    const areas = (await (await listUsers()).json()).areaRoles
+    assert.ok(areas.some(({ area, roles }) => area === "Solo Contabilidad" && roles.includes("Contabilidad")))
+    assert.ok(!areas.some(({ area, roles }) => area === "Solo Contabilidad" && roles.includes("Aprobador")))
+    actor = { email: "otro-admin@example.test", name: "Admin", role: "Administrador" }
+    assert.ok((await (await listUsers()).json()).areaRoles.some(({ area }) => area === "Solo Contabilidad"))
+    actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+    assert.equal((await (await listUsers()).json()).areaRoles, undefined)
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    let response = await move("move-area-validation", {
+      destType: "role", destValue: "Contabilidad", destArea: "Solo Contabilidad",
+    })
+    assert.equal(response.status, 200, await response.text())
+    response = await move("move-area-validation", { destType: "area", destValue: "Solo Aprobador" })
+    assert.equal(response.status, 200, await response.text())
+    const invoice = (await pool.query(`SELECT area, "current_role" FROM invoice_records WHERE id = 'move-area-validation'`)).rows[0]
+    assert.deepEqual(invoice, { area: "Solo Aprobador", current_role: "Aprobador" })
+    assert.equal((await pool.query(`SELECT count(*)::int AS n FROM factura_eventos
+      WHERE factura_id = 'move-area-validation' AND tipo_evento = 'movimiento_administrador'`)).rows[0].n, 2)
   })
 
   test("fallo del evento revierte el movimiento y actualización sin filas devuelve 409", async () => {
