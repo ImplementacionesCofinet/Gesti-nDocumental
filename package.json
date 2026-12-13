@@ -13,7 +13,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "documents:standardize-names": "node --env-file-if-exists=.env.local scripts/standardize-document-names.mjs",
-    "events:backfill": "node --experimental-strip-types --env-file-if-exists=.env.local scripts/backfill-eventos.ts"
+    "events:backfill": "node --experimental-strip-types --env-file-if-exists=.env.local scripts/backfill-eventos.ts",
+    "reports:phase0": "node --import tsx --env-file-if-exists=.env.local scripts/reporte-informativo.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.7.0",
