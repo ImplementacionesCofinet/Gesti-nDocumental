@@ -1,8 +1,9 @@
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { invoiceEvents, invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
+import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
 
 const archiveRoles = new Set([
   "Contabilidad",
@@ -22,11 +23,14 @@ export async function GET(
     const { invoiceId } = await params;
     const db = getDb();
     const [invoice] = await db.select().from(invoiceRecords)
-      .where(eq(invoiceRecords.id, invoiceId))
+      .where(and(
+        eq(invoiceRecords.id, invoiceId),
+        invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+      ))
       .limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
 
-    let canRead = user.role === "Administrador" || user.role === "Consulta global";
+    let canRead = user.role === "Administrador" || user.role === "Consulta global" || user.role === "Dirección contable";
     if (!canRead && invoice.currentRole === user.role) {
       canRead = true;
       if (user.role === "Aprobador") {

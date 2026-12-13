@@ -1,7 +1,8 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { getDb } from "@/db";
-import { workflowNotifications } from "@/db/schema";
+import { invoiceRecords, workflowNotifications } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
+import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
 
 export async function GET() {
   const user = await requireApiUser();
@@ -12,7 +13,14 @@ export async function GET() {
     const notifications = await db
       .select()
       .from(workflowNotifications)
-      .where(eq(workflowNotifications.recipientEmail, user.email.toLowerCase()))
+      .where(and(
+        eq(workflowNotifications.recipientEmail, user.email.toLowerCase()),
+        sql`EXISTS (
+          SELECT 1 FROM ${invoiceRecords}
+          WHERE ${invoiceRecords.id} = ${workflowNotifications.invoiceId}
+            AND ${invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt)}
+        )`,
+      ))
       .orderBy(desc(workflowNotifications.createdAt))
       .limit(50);
 

@@ -1,10 +1,11 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { getDb } from "@/db";
-import { invoiceRecords, paymentBatchItems, paymentBatches } from "@/db/schema";
+import { invoiceFiles, invoiceRecords, paymentBatchItems, paymentBatches } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { updateInvoiceWithEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { databaseErrorCode } from "@/lib/db-errors";
+import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
 
 function parseHistory(value: string): string[] {
   try {
@@ -46,18 +47,37 @@ export async function POST(request: Request) {
     const invoiceIds = payload.invoiceIds as string[];
     const db = getDb();
     const invoices = await db.select().from(invoiceRecords)
-      .where(inArray(invoiceRecords.id, invoiceIds));
+      .where(and(
+        inArray(invoiceRecords.id, invoiceIds),
+        invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+      ));
     if (invoices.length !== invoiceIds.length) {
       return Response.json({ error: "Uno o más documentos seleccionados ya no están disponibles." }, { status: 409 });
     }
+    const causationFileIds = invoices
+      .map((invoice) => invoice.workflowState.causationDocumentFileId)
+      .filter((id): id is string => typeof id === "string");
+    const causationFiles = causationFileIds.length
+      ? await db.select({
+          id: invoiceFiles.id,
+          invoiceId: invoiceFiles.invoiceId,
+        }).from(invoiceFiles).where(and(
+          inArray(invoiceFiles.id, causationFileIds),
+          eq(invoiceFiles.fileKind, "causation_document"),
+          eq(invoiceFiles.contentType, "application/pdf"),
+        ))
+      : [];
+    const causationFilesById = new Map(causationFiles.map((file) => [file.id, file.invoiceId]));
     const notReady = invoices.find((invoice) =>
       invoice.currentRole !== "Preparación de pago" ||
       invoice.stage !== "En revisión" ||
       typeof invoice.workflowState.causationDocument !== "string" ||
-      !/^[A-Z]{2,5}-\d+(?:-\d+)*$/i.test(invoice.workflowState.causationDocument.trim())
+      !/^[A-Z]{2,5}-\d+(?:-\d+)*$/i.test(invoice.workflowState.causationDocument.trim()) ||
+      typeof invoice.workflowState.causationDocumentFileId !== "string" ||
+      causationFilesById.get(invoice.workflowState.causationDocumentFileId) !== invoice.id
     );
     if (notReady) {
-      return Response.json({ error: "Todos los documentos deben estar en Preparación de pago y tener causación válida." }, { status: 409 });
+      return Response.json({ error: "Todos los documentos deben estar en Preparación de pago y tener número y PDF de causación válidos." }, { status: 409 });
     }
 
     const batchId = crypto.randomUUID();

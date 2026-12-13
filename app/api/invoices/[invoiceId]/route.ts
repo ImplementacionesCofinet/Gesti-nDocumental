@@ -11,6 +11,7 @@ import { legalizationOrigin } from "@/lib/legalization-routing";
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { renameInvoiceStorage } from "@/lib/document-storage";
 import { sendMicrosoftGraphMail } from "@/lib/microsoft-graph";
+import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
 
 const workflowFieldsByRole: Record<AppRole, Set<string>> = {
   Administrador: new Set([
@@ -45,6 +46,7 @@ const workflowFieldsByRole: Record<AppRole, Set<string>> = {
   Legalizaciones: new Set([
     "stage", "currentRole", "assignedTo", "legalizationDocument", "legalizationReturnReason", "returnReasonCategory", "comments", "lastMovement",
   ]),
+  "Dirección contable": new Set(),
   "Rechazos DIAN manuales": new Set([
     "stage", "comments", "lastMovement",
   ]),
@@ -77,6 +79,7 @@ const allowedTransitions: Record<AppRole, Set<AppRole>> = {
   "Preparación de pago": new Set(),
   Tesorería: new Set(["Contabilidad"]),
   Legalizaciones: new Set(["Radicador", "Contabilidad"]),
+  "Dirección contable": new Set(),
   "Rechazos DIAN manuales": new Set(),
 };
 const stagesByRole: Record<AppRole, Set<string>> = {
@@ -89,6 +92,7 @@ const stagesByRole: Record<AppRole, Set<string>> = {
   "Preparación de pago": new Set(["En revisión"]),
   Tesorería: new Set(["En pago", "Archivada"]),
   Legalizaciones: new Set(["En revisión", "Archivada"]),
+  "Dirección contable": new Set(),
   "Rechazos DIAN manuales": new Set(["Por rechazar", "Archivada"]),
 };
 
@@ -128,8 +132,14 @@ export async function PATCH(
     }
 
     const db = getDb();
-    const [invoice] = await db.select().from(invoiceRecords).where(eq(invoiceRecords.id, invoiceId)).limit(1);
+    const [invoice] = await db.select().from(invoiceRecords).where(and(
+      eq(invoiceRecords.id, invoiceId),
+      invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+    )).limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
+    if (user.role === "Dirección contable") {
+      return Response.json({ error: "Dirección contable es un rol de solo lectura." }, { status: 403 });
+    }
     const hasPaymentBatch = typeof invoice.workflowState.paymentBatchId === "string" &&
       Boolean(invoice.workflowState.paymentBatchId.trim());
     if (invoice.stage === "Archivada" && user.role !== "Administrador") {
@@ -301,12 +311,30 @@ export async function PATCH(
       }
     }
     if (
-      user.role === "Contabilidad" &&
-      invoice.currentRole === "Contabilidad" &&
       targetRole === "Preparación de pago" &&
-      !causationDocumentPattern.test(String(updates.causationDocument ?? invoice.workflowState.causationDocument ?? "").trim().toUpperCase())
+      (invoice.currentRole === "Contabilidad" || invoice.currentRole === "Aprobación de pago")
     ) {
-      return Response.json({ error: "Registra una causación válida antes de enviar a Preparación de pago." }, { status: 400 });
+      const causationDocument = String(
+        updates.causationDocument ?? invoice.workflowState.causationDocument ?? "",
+      ).trim().toUpperCase();
+      if (!causationDocumentPattern.test(causationDocument)) {
+        return Response.json({ error: "Falta el número del documento de causación. Regístralo antes de enviar a Preparación de pago." }, { status: 400 });
+      }
+      const existingCausationDocument = String(invoice.workflowState.causationDocument ?? "").trim().toUpperCase();
+      const causationFileId = typeof invoice.workflowState.causationDocumentFileId === "string"
+        ? invoice.workflowState.causationDocumentFileId
+        : "";
+      const [causationFile] = causationDocument === existingCausationDocument && causationFileId
+        ? await db.select({ id: invoiceFiles.id }).from(invoiceFiles).where(and(
+            eq(invoiceFiles.id, causationFileId),
+            eq(invoiceFiles.invoiceId, invoice.id),
+            eq(invoiceFiles.fileKind, "causation_document"),
+            eq(invoiceFiles.contentType, "application/pdf"),
+          )).limit(1)
+        : [];
+      if (!causationFile) {
+        return Response.json({ error: "Falta el PDF del documento de causación. Adjunta y guarda el PDF antes de enviar a Preparación de pago." }, { status: 400 });
+      }
     }
     if (
       user.role === "Aprobación de pago" &&
@@ -458,6 +486,12 @@ export async function PATCH(
 
     const previousState = invoice.workflowState;
     const workflowState = { ...previousState, ...stateUpdates };
+    if (
+      typeof stateUpdates.causationDocument === "string" &&
+      stateUpdates.causationDocument !== String(previousState.causationDocument ?? "")
+    ) {
+      workflowState.causationDocumentFileId = null;
+    }
     if (targetApproverArea) {
       workflowState.approverArea = targetApproverArea;
       workflowState.approverAssignmentMode = targetApproverMode || "group";

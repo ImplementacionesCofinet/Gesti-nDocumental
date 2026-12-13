@@ -5,8 +5,10 @@ import { downloadDocument } from "@/lib/document-storage";
 import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
 import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
+import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
 
 const globalArchiveRoles = new Set(["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"]);
+const globalReadRoles = new Set(["Administrador", "Consulta global", "Dirección contable"]);
 
 function safeHeaderFilename(filename: string) {
   return filename.replace(/[\r\n"\\]/g, "_");
@@ -25,7 +27,10 @@ export async function GET(
     const db = getDb();
     const [file] = await db.select().from(invoiceFiles).where(eq(invoiceFiles.id, fileId)).limit(1);
     if (!file) return Response.json({ error: "Archivo no encontrado." }, { status: 404 });
-    const [invoice] = await db.select().from(invoiceRecords).where(eq(invoiceRecords.id, file.invoiceId)).limit(1);
+    const [invoice] = await db.select().from(invoiceRecords).where(and(
+      eq(invoiceRecords.id, file.invoiceId),
+      invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+    )).limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
     const canViewGlobalArchive = globalArchiveRoles.has(user.role) && invoice.stage === "Archivada";
     const approverArea = user.role === "Aprobador" ? await areasForEmail(user.email) : [];
@@ -47,8 +52,7 @@ export async function GET(
       getPaymentApproverEmail(invoice.workflowState) === user.email.toLowerCase() &&
       paymentProof?.id === paymentProofId;
     if (
-      user.role !== "Administrador" &&
-      user.role !== "Consulta global" &&
+      !globalReadRoles.has(user.role) &&
       invoice.currentRole !== user.role &&
       !canViewGlobalArchive &&
       !isCurrentAreaApprover &&

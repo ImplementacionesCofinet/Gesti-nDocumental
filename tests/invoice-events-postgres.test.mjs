@@ -21,6 +21,7 @@ if (!connectionString) {
   let actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
   const uploads = []
   const deletions = []
+  const downloads = []
 
   function execute(connection, query) {
     if (eventConnectionFailure && query.text.includes('"updated_invoice"') && query.text.includes('insert into "factura_eventos"')) {
@@ -86,6 +87,10 @@ if (!connectionString) {
         }
       },
       deleteDocument: async (key) => { deletions.push(key) },
+      downloadDocument: async (key) => {
+        downloads.push(key)
+        return { body: Buffer.from("%PDF-1.4 test") }
+      },
       renameInvoiceStorage: async () => [],
     },
   })
@@ -112,6 +117,8 @@ if (!connectionString) {
   const { GET: listPendingApprovals } = await import("../app/api/accounting/pending-approvals/route.ts")
   const { GET: listApprovedByMe } = await import("../app/api/approver/approved-invoices/route.ts")
   const { GET: listEvents } = await import("../app/api/invoices/[invoiceId]/events/route.ts")
+  const { GET: downloadInvoiceFile } = await import("../app/api/inbox/files/[fileId]/route.ts")
+  const { GET: listNotifications } = await import("../app/api/notifications/route.ts")
   const { GET: listUsers, POST: createUser, PATCH: editUser } = await import("../app/api/users/route.ts")
   const { matchesApprovalArea } = await import("../lib/approval-area-filter.ts")
 
@@ -151,6 +158,25 @@ if (!connectionString) {
       ('pagos@example.test', '["Preparación de pago"]'),
       ('contabilidad@example.test', '["Contabilidad"]')`)
     await pool.query(`INSERT INTO app_user_areas (user_email, area) VALUES ('aprobador@example.test', 'Datos')`)
+    await pool.query(`INSERT INTO invoice_records
+      (id, source_key, number, prefix, folio, supplier, supplier_nit, received_at, area, recipient_name, recipient_nit,
+       stage, "current_role", cufe, history, workflow_state, mailbox, source_message_id, source_attachment_id)
+      VALUES ('prelaunch-invoice', 'cufe-prelaunch', 'PRE-1', 'PRE', '1', 'Proveedor histórico', '900123456',
+       '2026-11-30T12:00:00-05:00', 'Datos', 'Receptor', '901373083', 'En revisión', 'Aprobador',
+       'cufe-prelaunch', '[]',
+       '{"approverArea":"Datos","approverAssignmentMode":"group","causationDocument":"CP-OLD","causationDocumentFileId":"prelaunch-causation-pdf"}',
+       'test', 'prelaunch-message', 'prelaunch-attachment')`)
+    await pool.query(`INSERT INTO invoice_files
+      (id, invoice_id, filename, file_kind, content_type, object_key, size)
+      VALUES ('prelaunch-causation-pdf', 'prelaunch-invoice', 'CP-OLD.pdf', 'causation_document',
+       'application/pdf', 'invoices/prelaunch/causation.pdf', 12)`)
+    await pool.query(`INSERT INTO factura_eventos (factura_id, tipo_evento, usuario_id, rol, fecha_hora) VALUES
+      ('prelaunch-invoice', 'radicacion', 'radicador@example.test', 'Radicador', '2026-11-30T12:00:00-05:00'),
+      ('prelaunch-invoice', 'aprobacion', 'aprobador@example.test', 'Aprobador', '2026-11-30T13:00:00-05:00')`)
+    await pool.query(`INSERT INTO dian_report_confirmations (invoice_id, confirmed_at)
+      VALUES ('prelaunch-invoice', '2026-11-30T13:00:00-05:00')`)
+    await pool.query(`INSERT INTO workflow_notifications (recipient_email, invoice_id, title, message)
+      VALUES ('aprobador@example.test', 'prelaunch-invoice', 'Factura antigua', 'Notificación histórica')`)
     await pool.query(`
       CREATE FUNCTION test_fail_document_event() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
@@ -189,6 +215,12 @@ if (!connectionString) {
     form.set("kind", "support")
     form.set("file", new File(["%PDF-1.4 soporte"], name, { type: "application/pdf" }))
     return new Request("http://localhost/api/invoices/test/files", { method: "POST", body: form })
+  }
+  function causationFileRequest(invoiceId, name = "causacion.pdf") {
+    const form = new FormData()
+    form.set("kind", "causation_document")
+    form.set("file", new File(["%PDF-1.4 causacion"], name, { type: "application/pdf" }))
+    return new Request(`http://localhost/api/invoices/${invoiceId}/files`, { method: "POST", body: form })
   }
   async function eventTypes(id) {
     const result = await pool.query("SELECT tipo_evento FROM factura_eventos WHERE factura_id = $1 ORDER BY fecha_hora, id", [id])
@@ -264,6 +296,183 @@ if (!connectionString) {
     assert.equal(deletions.length, deletedBefore + 2, "Un resultado incierto no debe borrar el archivo.")
   })
 
+  test("PDF de causación es obligatorio, reemplazable, auditable y visible en solo lectura", async () => {
+    const id = await create("causacion-001")
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Contabilidad', stage = 'En revisión' WHERE id = $1`, [id])
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+    const params = { params: Promise.resolve({ invoiceId: id }) }
+    const sendWithoutNumber = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { currentRole: "Preparación de pago", stage: "En revisión" } }),
+    }), params)
+    assert.equal(sendWithoutNumber.status, 400)
+    assert.match((await sendWithoutNumber.json()).error, /Falta el número/)
+    const sendWithoutPdf = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { currentRole: "Preparación de pago", stage: "En revisión", causationDocument: "CP-113" } }),
+    }), params)
+    assert.equal(sendWithoutPdf.status, 400)
+    assert.match((await sendWithoutPdf.json()).error, /Falta el PDF/)
+
+    const firstUpload = await uploadFile(causationFileRequest(id, "primera-causacion.pdf"), params)
+    const first = await firstUpload.json()
+    assert.equal(firstUpload.status, 201, JSON.stringify(first))
+    const replaceUpload = await uploadFile(causationFileRequest(id, "segunda-causacion.pdf"), params)
+    const replacement = await replaceUpload.json()
+    assert.equal(replaceUpload.status, 201, JSON.stringify(replacement))
+    assert.notEqual(first.id, replacement.id)
+    assert.deepEqual((await pool.query(`SELECT tipo_evento FROM factura_eventos
+      WHERE factura_id = $1 AND metadata->>'fileKind' = 'causation_document'
+        AND tipo_evento IN ('documento_cargado', 'documento_reemplazado')
+      ORDER BY fecha_hora, id`, [id])).rows.map((row) => row.tipo_evento), ["documento_cargado", "documento_reemplazado"])
+    assert.equal((await pool.query(`SELECT count(*)::int AS n FROM invoice_files
+      WHERE invoice_id = $1 AND file_kind = 'causation_document'`, [id])).rows[0].n, 2)
+
+    const changeNumber = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { causationDocument: "CP-114" } }),
+    }), params)
+    assert.equal(changeNumber.status, 200, await changeNumber.text())
+    assert.equal((await pool.query(`SELECT workflow_state->>'causationDocumentFileId' AS file_id
+      FROM invoice_records WHERE id = $1`, [id])).rows[0].file_id, null)
+    const sendWithoutCurrentPdf = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { currentRole: "Preparación de pago", stage: "En revisión" } }),
+    }), params)
+    assert.equal(sendWithoutCurrentPdf.status, 400)
+    assert.match((await sendWithoutCurrentPdf.json()).error, /Falta el PDF/)
+
+    const finalUpload = await uploadFile(causationFileRequest(id, "causacion-correcta.pdf"), params)
+    const currentFile = await finalUpload.json()
+    assert.equal(finalUpload.status, 201, JSON.stringify(currentFile))
+    const sendWithPdf = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { currentRole: "Preparación de pago", stage: "En revisión" } }),
+    }), params)
+    assert.equal(sendWithPdf.status, 200, await sendWithPdf.text())
+
+    actor = { email: "pagos@example.test", name: "Preparador", role: "Preparación de pago" }
+    const paymentList = await listInvoices()
+    const paymentBody = await paymentList.json()
+    const paymentInvoice = paymentBody.invoices.find((invoice) => invoice.id === id)
+    assert.equal(paymentInvoice.causationDocument, "CP-114")
+    assert.equal(paymentInvoice.causationDocumentHistory.length, 3)
+    assert.equal(paymentInvoice.causationDocumentHistory.filter((file) => file.current).length, 1)
+    assert.equal(paymentInvoice.causationDocumentPdfUrl, `/api/inbox/files/${currentFile.id}`)
+    const prepDownload = await downloadInvoiceFile(new Request(`http://localhost/api/inbox/files/${currentFile.id}`), {
+      params: Promise.resolve({ fileId: currentFile.id }),
+    })
+    assert.equal(prepDownload.status, 200)
+
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Tesorería' WHERE id = $1`, [id])
+    actor = { email: "tesoreria@example.test", name: "Tesorería", role: "Tesorería" }
+    const treasuryDownload = await downloadInvoiceFile(new Request(`http://localhost/api/inbox/files/${currentFile.id}`), {
+      params: Promise.resolve({ fileId: currentFile.id }),
+    })
+    assert.equal(treasuryDownload.status, 200)
+
+    actor = { email: "direccion@example.test", name: "Dirección", role: "Dirección contable" }
+    const directionList = await listInvoices()
+    const directionBody = await directionList.json()
+    const directionInvoice = directionBody.invoices.find((invoice) => invoice.id === id)
+    assert.ok(directionInvoice)
+    assert.equal(directionBody.invoices.some((invoice) => invoice.id === "prelaunch-invoice"), false)
+    const directionDownload = await downloadInvoiceFile(new Request(`http://localhost/api/inbox/files/${currentFile.id}`), {
+      params: Promise.resolve({ fileId: currentFile.id }),
+    })
+    assert.equal(directionDownload.status, 200)
+    const readOnlyUpdate = await updateInvoice(new Request(`http://localhost/api/invoices/${id}`, {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { comments: [] } }),
+    }), { params: Promise.resolve({ invoiceId: id }) })
+    assert.equal(readOnlyUpdate.status, 403)
+  })
+
+  test("el corte excluye facturas previas de bandejas, seguimientos, archivos, eventos y notificaciones sin alterarlas", async () => {
+    actor = { email: "direccion@example.test", name: "Dirección", role: "Dirección contable" }
+    const listResponse = await listInvoices()
+    const listBody = await listResponse.json()
+    assert.equal(listResponse.status, 200)
+    assert.equal(listBody.invoices.some((invoice) => invoice.id === "prelaunch-invoice"), false)
+
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+    const pendingResponse = await listPendingApprovals()
+    assert.equal((await pendingResponse.json()).invoices.some((invoice) => invoice.id === "prelaunch-invoice"), false)
+
+    actor = { email: "aprobador@example.test", name: "Aprobador", role: "Aprobador" }
+    const approvedResponse = await listApprovedByMe()
+    assert.equal((await approvedResponse.json()).invoices.some((invoice) => invoice.id === "prelaunch-invoice"), false)
+    const notificationsResponse = await listNotifications()
+    assert.deepEqual((await notificationsResponse.json()).notifications, [])
+
+    actor = { email: "direccion@example.test", name: "Dirección", role: "Dirección contable" }
+    const eventResponse = await listEvents(new Request("http://localhost/api/invoices/prelaunch-invoice/events"), {
+      params: Promise.resolve({ invoiceId: "prelaunch-invoice" }),
+    })
+    assert.equal(eventResponse.status, 404)
+    const downloadsBefore = downloads.length
+    const fileResponse = await downloadInvoiceFile(new Request("http://localhost/api/inbox/files/prelaunch-causation-pdf"), {
+      params: Promise.resolve({ fileId: "prelaunch-causation-pdf" }),
+    })
+    assert.equal(fileResponse.status, 404)
+    assert.equal(downloads.length, downloadsBefore)
+
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_records WHERE id = 'prelaunch-invoice'")).rows[0].n, 1)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_files WHERE id = 'prelaunch-causation-pdf'")).rows[0].n, 1)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = 'prelaunch-invoice'")).rows[0].n, 2)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM dian_report_confirmations WHERE invoice_id = 'prelaunch-invoice'")).rows[0].n, 1)
+  })
+
+  test("los controles internos de buzón, radicación manual/carga masiva y conciliación detectan duplicados anteriores al corte", async () => {
+    actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+    const manual = manualForm("PRE-1")
+    manual.set("prefix", "PRE")
+    manual.set("folio", "1")
+    manual.set("cufe", "cufe-prelaunch")
+    const manualResponse = await createInvoice(new Request("http://localhost/api/invoices", { method: "POST", body: manual }))
+    assert.equal(manualResponse.status, 409)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_records WHERE cufe = 'cufe-prelaunch'")).rows[0].n, 1)
+
+    const xml = `<Invoice><ID>PRE-1</ID><IssueDate>2026-11-29</IssueDate><UUID>cufe-prelaunch</UUID>
+      <AccountingSupplierParty><RegistrationName>Proveedor histórico</RegistrationName><CompanyID>900123456</CompanyID></AccountingSupplierParty>
+      <AccountingCustomerParty><RegistrationName>Receptor</RegistrationName><CompanyID>901373083</CompanyID></AccountingCustomerParty>
+      <InvoiceLine><Description>Servicio</Description></InvoiceLine></Invoice>`
+    const zip = zipSync({ "documento.xml": strToU8(xml), "documento.pdf": strToU8("%PDF-1.4") })
+    globalThis.fetch = async (input) => {
+      const target = String(input)
+      if (target.includes("/mailFolders/inbox/")) return Response.json({ value: [{ id: "correo-prelaunch-dup", receivedDateTime: "2026-12-11T00:00:00Z", hasAttachments: true }] })
+      if (target.includes("/mailFolders/junkemail/")) return Response.json({ value: [] })
+      if (target.includes("/attachments/adjunto-prelaunch")) return Response.json({ id: "adjunto-prelaunch", name: "archivo.zip", contentBytes: Buffer.from(zip).toString("base64") })
+      if (target.includes("/attachments?")) return Response.json({ value: [{ id: "adjunto-prelaunch", name: "archivo.zip" }] })
+      throw new Error(`Llamada no prevista: ${target}`)
+    }
+    try {
+      const syncResponse = await syncInbox(new Request("http://localhost/api/inbox/sync", { method: "POST" }))
+      const syncBody = await syncResponse.json()
+      assert.equal(syncResponse.status, 200, JSON.stringify(syncBody))
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_records WHERE cufe = 'cufe-prelaunch'")).rows[0].n, 1)
+      assert.equal((await pool.query('SELECT stage, "current_role" FROM invoice_records WHERE id = \'prelaunch-invoice\'')).rows[0].current_role, "Aprobador")
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet("DIAN")
+    sheet.addRow(["Tipo de documento", "CUFE/CUDE", "Folio", "Prefijo", "NIT Emisor", "Nombre Emisor", "NIT Receptor", "Nombre Receptor", "Total", "Fecha Recepción"])
+    sheet.addRow(["Factura electrónica", "cufe-prelaunch", "1", "PRE", "900123456", "Proveedor histórico", "901373083", "Receptor", 100, "2026-12-02"])
+    sheet.addRow(["Factura electrónica", "cufe-old-unmatched", "2", "PRE", "900123456", "Proveedor antiguo", "901373083", "Receptor", 100, "2026-11-30"])
+    const form = new FormData()
+    form.set("file", new File([await workbook.xlsx.writeBuffer()], "reporte-prelaunch.xlsx"))
+    const conciliation = await conciliate(new Request("http://localhost/api/dian/conciliate", { method: "POST", body: form }))
+    const conciliationBody = await conciliation.json()
+    assert.equal(conciliation.status, 200, JSON.stringify(conciliationBody))
+    assert.equal(conciliationBody.totalRows, 0)
+    assert.equal(conciliationBody.invoiceRows, 0)
+    assert.equal(conciliationBody.missingDocuments, 0)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM dian_report_confirmations WHERE invoice_id = 'prelaunch-invoice'")).rows[0].n, 1)
+    assert.equal((await eventTypes("prelaunch-invoice")).length, 2)
+  })
+
   test("actualización de factura guarda su evento transaccional", async () => {
     const id = await create("104")
     const response = await updateInvoice(new Request("http://localhost/api/invoices/test", {
@@ -278,17 +487,37 @@ if (!connectionString) {
     const id = await create("110")
     await pool.query(`UPDATE invoice_records SET "current_role" = 'Contabilidad', stage = 'En revisión' WHERE id = $1`, [id])
     actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
-    const response = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+    const params = { params: Promise.resolve({ invoiceId: id }) }
+    const missingPdf = await updateInvoice(new Request("http://localhost/api/invoices/test", {
       method: "PATCH", headers: { "content-type": "application/json" },
       body: JSON.stringify({ updates: { currentRole: "Preparación de pago", stage: "En revisión", causationDocument: "CP-123" } }),
-    }), { params: Promise.resolve({ invoiceId: id }) })
+    }), params)
+    assert.equal(missingPdf.status, 400)
+    const saveNumber = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { causationDocument: "CP-123" } }),
+    }), params)
+    assert.equal(saveNumber.status, 200, await saveNumber.text())
+    await uploadFile(causationFileRequest(id), params)
+    const response = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { currentRole: "Preparación de pago", stage: "En revisión" } }),
+    }), params)
     assert.equal(response.status, 200, await response.text())
     assert.ok((await eventTypes(id)).includes("envio_preparacion_pago"))
   })
 
   async function readyForPayment(id) {
+    const causationFileId = `causation-${id}`
+    await pool.query(`INSERT INTO invoice_files
+      (id, invoice_id, filename, file_kind, content_type, object_key, size)
+      VALUES ($1, $2, 'causacion.pdf', 'causation_document', 'application/pdf', $3, 10)`,
+    [causationFileId, id, `invoices/${id}/causacion.pdf`])
     await pool.query(`UPDATE invoice_records SET "current_role" = 'Preparación de pago', stage = 'En revisión',
-      workflow_state = '{"causationDocument":"CP-123"}' WHERE id = $1`, [id])
+      workflow_state = $2::jsonb WHERE id = $1`, [
+      id,
+      JSON.stringify({ causationDocument: "CP-123", causationDocumentFileId: causationFileId }),
+    ])
   }
   function paymentRequest(ids) {
     return new Request("http://localhost/api/payment-batches", {

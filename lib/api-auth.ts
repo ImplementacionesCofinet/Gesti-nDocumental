@@ -10,7 +10,8 @@ export type AppRole =
   | "Preparación de pago"
   | "Rechazos DIAN manuales"
   | "Tesorería"
-  | "Legalizaciones";
+  | "Legalizaciones"
+  | "Dirección contable";
 
 export async function requireApiUser(allowedRoles?: AppRole[], request?: Request) {
   if (request) {

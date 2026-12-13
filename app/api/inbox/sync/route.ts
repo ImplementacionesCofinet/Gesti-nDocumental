@@ -9,6 +9,7 @@ import { normalizeZip64EntryHeaders } from "@/lib/zip64";
 import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery, updateInvoiceWithEvent } from "@/lib/invoice-events";
 import { databaseErrorCode } from "@/lib/db-errors";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
+import { invoiceStartDate } from "@/lib/invoice-visibility";
 import { normalizeNit } from "@/lib/dian-identifiers";
 import { inspectReceivedDocument } from "@/lib/received-document-xml";
 import { documentCounters, ingestionMessages, invoiceFiles, invoiceRecords } from "@/db/schema";
@@ -87,7 +88,7 @@ function configuration() {
     tenantId: process.env.GRAPH_TENANT_ID?.trim() || "",
     clientId: process.env.GRAPH_CLIENT_ID?.trim() || "",
     clientSecret: process.env.GRAPH_CLIENT_SECRET?.trim() || "",
-    mailboxStartDate: process.env.INVOICE_MAILBOX_START_DATE?.trim() || "2026-12-01",
+    mailboxStartDate: invoiceStartDate,
   };
 }
 

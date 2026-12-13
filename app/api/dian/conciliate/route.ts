@@ -6,6 +6,7 @@ import { databaseErrorCode } from "@/lib/db-errors"
 import { readDianWorkbook, type DianRow } from "@/lib/dian-xlsx"
 import { invoiceEventTypes } from "@/lib/invoice-event-types"
 import { isApplicationResponse, isSupportedDianDocument, normalizeNit } from "@/lib/dian-identifiers"
+import { isInvoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility"
 
 const expectedRecipientNit = "901373083"
 
@@ -45,6 +46,9 @@ export async function POST(request: Request) {
     const parsed = readDianWorkbook(new Uint8Array(await file.arrayBuffer()))
     const db = getDb()
     const reportUploadedAt = new Date()
+    const reportRows = parsed.rows.filter((row) => {
+      return !row.receivedAt || isInvoiceReceivedOnOrAfterStartDate(row.receivedAt)
+    })
     const existing = await db.select().from(invoiceRecords)
       .where(and(
         notLike(invoiceRecords.sourceKey, "pdf:%"),
@@ -70,8 +74,9 @@ export async function POST(request: Request) {
       rowNumber: number; matchedBy: string
     }>()
     const matchedBy = { cufe: 0, supplierDocument: 0 }
+    let visibleRowCount = 0
 
-    for (const row of parsed.rows) {
+    for (const row of reportRows) {
       const summary = rowSummary(row)
       if (isApplicationResponse(row.documentType)) {
         omittedResponses.push(summary)
@@ -88,6 +93,8 @@ export async function POST(request: Request) {
       const cufeMatch = row.cufe ? byCufe.get(row.cufe.trim().toLowerCase()) : undefined
       const documentMatch = bySupplierDocument.get(invoiceKey(row.supplierNit, row.prefix, row.folio))
       const match = cufeMatch ?? documentMatch
+      if (match && !isInvoiceReceivedOnOrAfterStartDate(match.receivedAt)) continue
+      visibleRowCount += 1
       if (match) {
         if (!reportEvents.has(match.id)) reportEvents.set(match.id, {
           invoiceId: match.id,
@@ -144,7 +151,7 @@ export async function POST(request: Request) {
       fileName: file.name,
       uploadedAt: reportUploadedAt.toISOString(),
       expectedRecipientNit,
-      totalRows: parsed.rows.length,
+      totalRows: visibleRowCount,
       invoiceRows: alreadyRadicated.length + missingDocuments.length + invalidRecipient.length,
       alreadyRadicated: alreadyRadicated.length,
       missingDocuments: missingDocuments.length,

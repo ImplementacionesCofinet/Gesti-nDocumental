@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
@@ -7,6 +7,7 @@ import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { insertInvoiceFileWithUpdateEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { isRolledBackDatabaseError } from "@/lib/db-errors";
+import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
 
 const maxFileSize = 4 * 1024 * 1024;
 
@@ -22,6 +23,7 @@ const fileKinds = {
   support: { roles: null, contentTypes: ["application/pdf", "image/jpeg", "image/png"] },
   rejection_credit_note: { roles: ["Aprobador"], contentTypes: ["application/pdf"] },
   payment_proof: { roles: ["Tesorería"], contentTypes: ["application/pdf", "image/jpeg", "image/png"] },
+  causation_document: { roles: ["Contabilidad"], contentTypes: ["application/pdf"] },
 } as const;
 
 function safeFilename(value: string) {
@@ -61,9 +63,15 @@ export async function POST(
     if (file.size < 1 || file.size > maxFileSize) {
       return Response.json({ error: "El archivo debe pesar como máximo 4 MB." }, { status: 413 });
     }
+    if (kind === "causation_document" && !file.name.toLowerCase().endsWith(".pdf")) {
+      return Response.json({ error: "El documento de causación debe tener extensión .pdf." }, { status: 415 });
+    }
 
     const db = getDb();
-    const [invoice] = await db.select().from(invoiceRecords).where(eq(invoiceRecords.id, invoiceId)).limit(1);
+    const [invoice] = await db.select().from(invoiceRecords).where(and(
+      eq(invoiceRecords.id, invoiceId),
+      invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+    )).limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
     if (invoice.stage === "Archivada" && user.role !== "Administrador") {
       return Response.json({ error: "No se pueden cargar documentos a una factura archivada." }, { status: 403 });
@@ -84,6 +92,25 @@ export async function POST(
       if (existingFiles.length >= 6) {
         return Response.json({ error: "Este expediente ya tiene el máximo de seis archivos." }, { status: 409 });
       }
+    }
+    const previousCausationFileId = kind === "causation_document" &&
+      typeof invoice.workflowState.causationDocumentFileId === "string"
+      ? invoice.workflowState.causationDocumentFileId
+      : null;
+    const [previousCausationFile] = previousCausationFileId
+      ? await db.select({ id: invoiceFiles.id }).from(invoiceFiles).where(and(
+          eq(invoiceFiles.id, previousCausationFileId),
+          eq(invoiceFiles.invoiceId, invoiceId),
+          eq(invoiceFiles.fileKind, "causation_document"),
+        )).limit(1)
+      : kind === "causation_document"
+        ? await db.select({ id: invoiceFiles.id }).from(invoiceFiles).where(and(
+            eq(invoiceFiles.invoiceId, invoiceId),
+            eq(invoiceFiles.fileKind, "causation_document"),
+          )).orderBy(desc(invoiceFiles.createdAt)).limit(1)
+        : [];
+    if (previousCausationFileId && !previousCausationFile) {
+      return Response.json({ error: "No se encontró el PDF de causación actual en el historial. Actualiza la factura antes de reemplazarlo." }, { status: 409 });
     }
 
     const bytes = new Uint8Array(await file.arrayBuffer());
@@ -112,6 +139,8 @@ export async function POST(
         ? "rejectionCreditNote"
         : kind === "payment_proof"
             ? "paymentProof"
+            : kind === "causation_document"
+              ? "causationDocumentFileId"
             : null;
       const now = new Date().toISOString();
       const updatedWorkflowState = stateField
@@ -139,7 +168,9 @@ export async function POST(
         event: {
           type: kind === "payment_proof"
             ? invoiceEventTypes.paymentProofUploaded
-            : invoiceEventTypes.documentUploaded,
+            : kind === "causation_document" && previousCausationFile
+              ? invoiceEventTypes.documentReplaced
+              : invoiceEventTypes.documentUploaded,
           actor: { email: user.email, name: user.name, role: user.role },
           fromStage: invoice.stage,
           fromRole: invoice.currentRole,
@@ -153,6 +184,7 @@ export async function POST(
             fileId,
             filename,
             fileKind: kind,
+            previousFileId: previousCausationFile?.id ?? null,
             contentType,
             size: bytes.byteLength,
             paymentBatchId: invoice.workflowState.paymentBatchId ?? null,

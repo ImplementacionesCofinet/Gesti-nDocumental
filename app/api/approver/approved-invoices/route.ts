@@ -4,6 +4,7 @@ import { invoiceEvents, invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { invoiceCurrentLocation } from "@/lib/follow-up-views";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
+import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
 
 const acceptedDocumentTypes = [
   "Factura electrónica",
@@ -25,6 +26,11 @@ export async function GET() {
       ${invoiceEvents.eventType} = ${invoiceEventTypes.approval}
       AND ${invoiceEvents.role} = 'Aprobador'
       AND lower(${invoiceEvents.userId}) = ${user.email.toLowerCase()}
+      AND EXISTS (
+        SELECT 1 FROM ${invoiceRecords}
+        WHERE ${invoiceRecords.id} = ${invoiceEvents.invoiceId}
+          AND ${invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt)}
+      )
     `).orderBy(desc(invoiceEvents.occurredAt));
 
     const latestApprovalByInvoice = new Map<string, Date>();
@@ -47,6 +53,7 @@ export async function GET() {
       workflowState: invoiceRecords.workflowState,
     }).from(invoiceRecords).where(sql`
       ${inArray(invoiceRecords.id, invoiceIds)}
+      AND ${invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt)}
       AND ${notLike(invoiceRecords.sourceKey, "pdf:%")}
       AND ${inArray(invoiceRecords.documentType, acceptedDocumentTypes)}
     `);

@@ -13,6 +13,7 @@ export const appRoles = [
   "Rechazos DIAN manuales",
   "Tesorería",
   "Legalizaciones",
+  "Dirección contable",
 ] as const;
 
 export type AppRoleName = (typeof appRoles)[number];

@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, notLike, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, notLike, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { isDocumentStorageConfigured, uploadDocument } from "@/lib/document-storage";
@@ -9,6 +9,7 @@ import { invoiceFiles, invoiceRecords } from "@/db/schema";
 import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { normalizeNit } from "@/lib/dian-identifiers";
+import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
 
 type InvoiceFileRow = typeof invoiceFiles.$inferSelect;
 const acceptedDocumentTypes = [
@@ -19,6 +20,14 @@ const acceptedDocumentTypes = [
   "Cuenta de cobro",
 ];
 const globalArchiveRoles = ["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"] as const;
+const causationPdfReadRoles = new Set([
+  "Administrador",
+  "Consulta global",
+  "Contabilidad",
+  "Preparación de pago",
+  "Tesorería",
+  "Dirección contable",
+]);
 
 function parseHistory(value: string): string[] {
   try {
@@ -35,19 +44,17 @@ export async function GET() {
 
   try {
     const db = getDb();
-    const visibleFrom = process.env.INVOICE_MAILBOX_START_DATE?.trim() || "2026-12-01";
-    const receivedSince = new Date(`${visibleFrom}T00:00:00-05:00`).toISOString();
     const approverArea = user.role === "Aprobador" ? await areasForEmail(user.email) : [];
     const [rows, fileRows] = await Promise.all([
-      (user.role === "Administrador" || user.role === "Consulta global"
+      (user.role === "Administrador" || user.role === "Consulta global" || user.role === "Dirección contable"
         ? db.select().from(invoiceRecords).where(and(
-            gte(invoiceRecords.receivedAt, receivedSince),
+            invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
             notLike(invoiceRecords.sourceKey, "pdf:%"),
             inArray(invoiceRecords.documentType, acceptedDocumentTypes),
           ))
         : user.role === "Aprobador"
           ? db.select().from(invoiceRecords).where(and(
-              gte(invoiceRecords.receivedAt, receivedSince),
+              invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
               notLike(invoiceRecords.sourceKey, "pdf:%"),
               inArray(invoiceRecords.documentType, acceptedDocumentTypes),
               or(
@@ -76,7 +83,7 @@ export async function GET() {
               ),
             ))
           : db.select().from(invoiceRecords).where(and(
-              gte(invoiceRecords.receivedAt, receivedSince),
+              invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
               globalArchiveRoles.includes(user.role as (typeof globalArchiveRoles)[number])
                 ? or(eq(invoiceRecords.currentRole, user.role), eq(invoiceRecords.stage, "Archivada"))
                 : eq(invoiceRecords.currentRole, user.role),
@@ -108,6 +115,23 @@ export async function GET() {
       : rows;
     const invoices = visibleRows.map((row) => {
       const files = filesByInvoice.get(row.id) ?? [];
+      const causationDocumentFiles = files
+        .filter((file) => file.fileKind === "causation_document")
+        .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+      const causationDocumentFileId = typeof row.workflowState.causationDocumentFileId === "string"
+        ? row.workflowState.causationDocumentFileId
+        : undefined;
+      const currentCausationDocument = causationDocumentFiles.find((file) => file.id === causationDocumentFileId);
+      const canReadCausationPdf = causationPdfReadRoles.has(user.role);
+      const causationDocumentHistory = canReadCausationPdf
+        ? causationDocumentFiles.map((file) => ({
+            id: file.id,
+            filename: file.filename,
+            url: `/api/inbox/files/${file.id}`,
+            createdAt: file.createdAt,
+            current: file.id === currentCausationDocument?.id,
+          }))
+        : undefined;
       const sourceFiles = files.filter((file) => file.fileKind === "pdf" || file.fileKind === "xml");
       const supportFiles = files.filter((file) => file.fileKind === "support");
       const sourceFileUrls = Object.fromEntries(sourceFiles.map((file) => [file.filename, `/api/inbox/files/${file.id}`]));
@@ -168,6 +192,10 @@ export async function GET() {
         rejectionCertificateUrl: rejectionCertificateFile ? `/api/inbox/files/${rejectionCertificateFile.id}` : undefined,
         paymentProof: paymentProofFile?.filename,
         paymentProofUrl: paymentProofFile ? `/api/inbox/files/${paymentProofFile.id}` : undefined,
+        causationDocumentFileId: canReadCausationPdf ? currentCausationDocument?.id : undefined,
+        causationDocumentPdf: canReadCausationPdf ? currentCausationDocument?.filename : undefined,
+        causationDocumentPdfUrl: canReadCausationPdf && currentCausationDocument ? `/api/inbox/files/${currentCausationDocument.id}` : undefined,
+        causationDocumentHistory,
         cufe: row.cufe ?? undefined,
         comments: Array.isArray(row.workflowState.comments) ? row.workflowState.comments : [],
         history: parseHistory(row.history),

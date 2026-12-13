@@ -1,6 +1,37 @@
 # Avance de ajustes — diciembre de 2026
 
-Fuente: [prompt completo](./PROMPT.md). Alcance de esta entrega: revisión de eventos y fase 3.1; no se trabaja en 3.2 ni fases posteriores. «Hecho localmente» no implica despliegue ni validación manual en producción.
+Fuente: [prompt completo](./PROMPT.md). Alcance de esta entrega: Fase 0, Parte A (A1 y A2). Se detiene aquí para revisión; la Parte B y las demás fases no se inician. «Hecho localmente» no implica despliegue ni validación manual en producción.
+
+## Fase 0 — Parte A: código
+
+| Requisito | Estado | Archivos y migraciones |
+|---|---|---|
+| A1. Corte de visibilidad desde 1-dic-2026 | Hecho localmente; sin despliegue | `lib/invoice-visibility.ts`; bandejas y exportaciones en `app/api/invoices/route.ts`; seguimiento 3.2 en `app/api/accounting/pending-approvals/route.ts`; seguimiento 3.3 en `app/api/approver/approved-invoices/route.ts`; vistas de detalle, archivos, descarga, eventos, notificaciones y lotes; conciliación DIAN; sincronización del buzón. |
+| A2. PDF obligatorio de causación | Hecho localmente; sin despliegue | `app/page.tsx`, `app/api/invoices/[invoiceId]/route.ts`, `app/api/invoices/[invoiceId]/files/route.ts`, `app/api/inbox/files/[fileId]/route.ts`, `lib/api-auth.ts`, `lib/app-users.ts`, `app/api/users/route.ts`. Sin migración nueva ni SQL para Neon. |
+
+### A1 — Qué hacía el corte y qué cambió
+
+Antes, `INVOICE_MAILBOX_START_DATE` (por defecto `2026-12-01`) solo limitaba qué mensajes del buzón se procesaban durante la sincronización. No era un filtro global de lectura: las facturas históricas que ya estaban en la base podían aparecer en bandejas, seguimientos, detalles, archivos y eventos, ni se limitaban consistentemente los resultados de DIAN y las notificaciones.
+
+Ahora `lib/invoice-visibility.ts` centraliza la fecha inclusiva y el predicado de consulta. Se usa en la API de facturas (que alimenta las bandejas y sus exportaciones), las vistas 3.2 y 3.3, el acceso a detalles/archivos/eventos, las notificaciones, la creación de lotes y los resultados de conciliación DIAN. La conciliación conserva la búsqueda interna global para detectar coincidencias antiguas, pero no las devuelve ni las modifica. El buzón y la radicación manual también mantienen sus comprobaciones globales de duplicados. Los reportes de Fase 7 deberán reutilizar el helper compartido.
+
+Las facturas recibidas antes del 1-dic-2026 permanecen en la base sin modificación, pero se excluyen de la interfaz, conteos y resultados visibles. Las pruebas PostgreSQL comprueban que una factura pre-corte no se expone ni altera esos datos y que los controles internos siguen detectando duplicados históricos.
+
+### A2 — Documento de causación
+
+Contabilidad carga PDF de máximo 4 MB en «Revisión contable». El servidor verifica extensión y firma del archivo; sustituir el PDF crea un adjunto nuevo, conserva el anterior en el historial y registra `documento_cargado` o `documento_reemplazado`. Enviar a Preparación de pago se rechaza con mensaje explícito si falta el número o el PDF vigente; también se comprueba al preparar un lote. Preparación de pago, Tesorería y Dirección contable pueden consultarlo y descargarlo en solo lectura. La bandeja de Contabilidad muestra el indicador/filtro «Falta PDF de causación».
+
+Se reutilizan `invoice_files.file_kind = 'causation_document'` y `workflow_state.causationDocumentFileId`; no se requiere cambio de esquema ni SQL para el SQL Editor de Neon. Se agregó «Dirección contable» como rol de consulta global, con operaciones de escritura bloqueadas.
+
+### Verificación y límites
+
+- `pnpm lint`: pasó.
+- `pnpm exec tsc --noEmit`: pasó.
+- Pruebas contra PostgreSQL 16 local aislado: 18/18 pasaron, incluidas las pruebas del corte, duplicados históricos, causación, reemplazo, bitácora y permisos de solo lectura.
+- Las pruebas de unidad enfocadas del corte y de eventos también pasaron (4/4).
+- No se accedió a producción, no se ejecutó SQL en Neon, no se iniciaron scripts de la Parte B y no se creó commit.
+
+**Punto de pausa:** revisar la Parte A antes de iniciar la Parte B. No continuar a otras fases en esta entrega.
 
 ## Fase 1 — Textos e informes
 

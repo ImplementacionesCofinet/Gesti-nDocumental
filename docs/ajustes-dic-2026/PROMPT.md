@@ -25,12 +25,9 @@ Los usuarios finales son de habla hispana: todos los textos visibles en la inter
 
 
 ## Orden de trabajo y salida a producción
-El aplicativo **sale a producción el lunes 14 de diciembre de 2026**. Hasta ahora ha estado en pruebas, pero existe **una sola base de datos** (Neon), que tiene facturas, documentos y flujos de prueba mezclados con facturas reales. El orden de trabajo es:
-1. Fase 1 (ya hecha).
-2. **Fase 1B — Bitácora de eventos.** Va primero para que todas las acciones nuevas de las fases siguientes registren su evento desde que se construyen.
-3. **Fases 2, 3, 4 y 5**, más el **0.5 (PDF de causación)**, que debe estar listo antes del lunes.
-4. **Fase 0 (0.2, 0.3, 0.4 y 0.6):** backup, scripts de limpieza e importación, y checklist. Se escriben **al final**, sobre el modelo de datos ya definitivo (multi-área, lotes, PDF de causación), y se ejecutan el fin de semana del 12–13 de diciembre.
-5. **Fases 6 y 7** (manuales y reportería). Pueden salir después del lunes, porque usan los eventos que se acumulen desde el arranque.
+El aplicativo **arranca el lunes 14 de diciembre de 2026**. Al 13 de diciembre no hay usuarios operando en el aplicativo. Hay una sola base Neon con facturas reales y acciones de prueba mezcladas: **todas las facturas son reales** y ninguna se elimina. El orden inmediato de la Fase 0 es: primero Parte A (código y verificación aislada); detenerse para revisión; después Parte B (reportes y scripts que ejecutará JP, nunca el agente). No continuar con otras fases en esta entrega.
+
+La Fase 1, 1B y las fases 2–5 están descritas como trabajo previo ya realizado o acordado en las secciones siguientes. El PDF obligatorio de causación (0.5) debe estar listo para el arranque. Las fases 6 y 7 pueden salir después del lunes; los reportes de la Fase 7 deben excluir las facturas anteriores al inicio y los eventos `origen = migracion_excel` de métricas de tiempo.
 
 Las migraciones de cualquier fase que salga después del lunes no pueden perder datos reales.
 
@@ -103,33 +100,20 @@ Cambio requerido: aceptar también **`NIT_FOLIO`** (dos segmentos) para facturas
 - Se notifica al área o usuario de destino, si el sistema ya maneja notificaciones.
 - Solo disponible para el rol Administrador, validado en el backend.
 
-## Fase 0 — Preparación para producción (se escribe al final, se ejecuta el fin de semana)
-**0.2 Copia de seguridad antes de limpiar.** Antes de borrar cualquier cosa, dame los pasos para crear una **branch o snapshot en Neon** con el estado actual, y una copia de los archivos almacenados. Identifica dónde se guardan los documentos (R2, S3, blob, la propia base, etc.).
+## Fase 0 — Preparación para producción (arranque 14-dic-2026)
+**0.2 Copia de seguridad antes de limpiar.** Antes de cambiar cualquier dato, dame los pasos para crear una **branch o snapshot en Neon** con el estado actual, y una copia de los archivos almacenados. Identifica dónde se guardan los documentos (R2, S3, blob, la propia base, etc.).
 
-**0.3 Limpieza selectiva de datos de prueba (NO es un reinicio total).** ⚠️ En la misma base conviven **datos de prueba** (documentos de ejemplo y flujos que yo probé) con **facturas reales**: el radicador ya cargó todas las facturas reales con corte al 10 de diciembre de 2026 a las 4:00 p. m., incluidas las que faltaban del reporte DIAN. **Las facturas reales no se pueden perder.** Por eso el script (ej. `scripts/limpieza-pruebas.ts`) trabaja en dos pasos:
+**A1. Fecha de arranque y visibilidad.** Centraliza el corte inclusivo del **1-dic-2026** en una sola constante o configuración, y aplícalo a todas las lecturas visibles para usuarios: bandejas, búsquedas, vistas 3.2 y 3.3, detalles, archivos, eventos, notificaciones, exportaciones a Excel, conciliación DIAN e informes futuros de Fase 7. Las facturas recibidas antes de esa fecha se conservan intactas, pero no deben aparecer ni contarse en ninguna parte del aplicativo. Documenta dónde estaba aplicado el corte y dónde faltaba. No filtres con este corte las comprobaciones internas de duplicados del buzón, radicación manual/carga masiva ni la búsqueda de coincidencias de conciliación DIAN: deben detectar también registros históricos sin exponerlos ni modificarlos.
 
-*Paso 1 — Clasificar (solo lectura).* Genera un `.xlsx` con **cada factura** y estas columnas: id, NIT, proveedor, No. de documento, CUFE, fecha de creación, usuario que la creó, ¿está en algún reporte DIAN cargado?, estado o bandeja actual, cantidad de eventos o movimientos, archivos asociados y **acción propuesta**:
-- `BORRAR`: documento de prueba (no es una factura real: archivo de ejemplo, NIT o folio inventado, o no cruza con el reporte DIAN). [CONFIRMAR: criterio exacto para identificar pruebas, por ejemplo usuario creador, rango de fechas o no estar en el reporte DIAN]
-- `CONSERVAR`: factura real sin movimientos de prueba.
-- `CONSERVAR Y REVERTIR`: factura real que pasó por flujos de prueba. Vuelve al estado en que la dejó el radicador. Se borran los comentarios, aprobaciones, causaciones, lotes y eventos de prueba, pero se conservan la radicación y la asignación hechas por el radicador. [CONFIRMAR: a qué estado debe volver]
+**0.3 Reversión de mis pruebas sobre facturas reales (NO se borra ninguna factura).** Todas las filas de facturas son reales: fueron sincronizadas del buzón o radicadas. Lo que se deshace son las acciones de prueba de `juan.garcia@cofinet.com.au` sobre esas facturas. Para las acciones desde el 10-dic se usa `factura_eventos`; para las anteriores al 10-dic se reconstruyen con `history` y `workflow_state`. Se conservan sin modificación todas las facturas recibidas antes del 1-dic-2026 (aproximadamente 880) y ningún script las incluye.
 
-Yo reviso ese Excel y, si hace falta, corrijo la columna de acción a mano.
+Cada factura afectada por mis pruebas vuelve a la bandeja del Radicador, en estado inicial como recién radicada, sin asignación de área ni usuario. Se revierten mis cambios de estado/asignación, aprobaciones, causaciones, lotes de pago, comentarios, archivos añadidos, devoluciones y envíos a Legalizaciones. Se eliminan mis comentarios, el documento de causación, los lotes de pago de prueba creados por mí y sus ítems, y los eventos de mis acciones. La reversión de eventos usa `SET LOCAL app.mantenimiento_eventos = 'on'`.
 
-*Paso 2 — Ejecutar.* El script lee el Excel revisado y aplica las acciones en una transacción. Borra también los archivos de las facturas marcadas `BORRAR` en el almacenamiento.
-- Al borrar facturas de prueba, elimina previamente sus filas en `dian_report_confirmations`; la clave foránea hacia `invoice_records` usa `ON DELETE RESTRICT`.
-- Conserva **todos** los datos maestros: usuarios (incluidos los de prueba: **no se borran usuarios**), roles, permisos, áreas, relación usuario–área, catálogos y configuración.
-- Conserva los reportes DIAN reales cargados.
-- Por defecto corre en `--dry-run`. La ejecución real exige confirmación explícita (ej. escribir el nombre de la base).
-- Lo corro yo. Tú no lo ejecutas.
-- Al terminar muestra los conteos de antes y después por tabla y por acción.
+Se conservan siempre: la factura; sus archivos originales de sincronización o radicación; el evento de radicación; su fila en `dian_report_confirmations`; y toda acción, comentario, archivo, evento o dato de otros usuarios. Los archivos que yo subí a SharePoint **no se borran**: se mueven a la carpeta `_limpieza_2026-12-13`. El script es idempotente, transaccional y no modifica confirmaciones DIAN ni facturas anteriores al corte. Su `--dry-run` genera un `.xlsx` con cada factura afectada, mis acciones identificadas, qué se eliminaría y el estado inicial al que volvería. JP lo ejecuta; el agente no lo corre contra producción.
 
-*Eventos de arranque.* Las facturas reales que se cargaron antes de que existiera la bitácora (Fase 1B) reciben un evento de radicación (y de asignación, si aplica) con su fecha real de creación y `origen = backfill`, para que su línea de tiempo empiece bien.
-
-**Cuándo se corre:** el fin de semana del 12–13 de diciembre, sin movimiento en el aplicativo. Orden: backup (0.2) → limpieza (0.3) → importación del Excel (0.4) → verificación.
-
-**0.4 Migración del histórico desde el Excel de aprobaciones.** Antes del aplicativo, las facturas se aprobaban en un Excel. Hay que traer al aplicativo la decisión de cada factura (aprobada o rechazada), con sus observaciones, para que los aprobadores no repitan el trabajo.
+**0.4 Migración del histórico desde el Excel de aprobaciones.** Antes del aplicativo, las facturas se aprobaban en un Excel. Hay que traer al aplicativo la decisión de cada factura (aprobada o rechazada), con sus observaciones, para que los aprobadores no repitan el trabajo. El script lee `datos/Reporte_Facturacion_DIAN_DICIEMBRE_2026.xlsx`, hoja **`REPORTE DIAN DIC`**; no crea facturas. Ninguna fila que corresponda a una factura recibida antes del 1-dic-2026 se procesa.
 - Crea un script de importación (ej. `scripts/importar-historico-excel.ts`) que reciba la ruta del Excel como argumento.
-- **Estructura del Excel** (archivo `Reporte_Facturación_Electrónica_DIAN_-_DICIEMBRE_2026.xlsx`, hoja **`REPORTE DIAN DIC`**, encabezados en la fila 1, unas 208 filas; la hoja `BD` es un resumen y se ignora):
+- **Estructura del Excel** (archivo `datos/Reporte_Facturacion_DIAN_DICIEMBRE_2026.xlsx`, hoja **`REPORTE DIAN DIC`**, encabezados en la fila 1; la hoja `BD` es un resumen y se ignora):
 
   | Columna Excel | Uso |
   |---|---|
@@ -143,35 +127,26 @@ Yo reviso ese Excel y, si hace falta, corrijo la columna de acción a mano.
   | `Area` | Área asignada en el Excel |
   | `Nombre aprobador` | Casi siempre vacío |
   | `ESTADO` | `APROBADO`, `PENDIENTE`, `RECHAZADO` o vacío |
-  | `Cbte` | Documento de causación, en formatos inconsistentes: `CP8244`, `cp8190`, `CF 948 ok`, `CF-950 OK`, `OE 1234`, `NB1017` |
+  | `Cbte` | Referencia/documento adicional, en formatos inconsistentes: `CP8244`, `cp8190`, `CF 948 ok`, `CF-950 OK`, `OE 1234`, `NB1017` |
   | `OBSERVACIONES` | Texto libre; a veces una sola letra (`A`, `C`) o la palabra `LEGALIZACIONES` |
   | `FORMA DE PAGO`, `ESTADO DEL PAGO` | Vacías: ignorar |
 
 - **Cruce con las facturas del aplicativo** (no hay CUFE en el Excel):
   1. Facturas: **NIT + prefijo + folio**, normalizados (texto, mayúsculas, sin espacios ni guiones; NIT sin puntos ni DV). Prefijo vacío = sin prefijo.
   2. Cuentas de cobro sin folio: **NIT + Total** (y fecha de emisión para desempatar). Hay un NIT con dos cuentas de cobro de valores distintos.
-  3. Filas vacías, sin NIT o con `ESTADO` vacío: se omiten y van al reporte.
-  4. Filas duplicadas de la misma factura (ej. NIT 7545605, FES-24127, aparece dos veces): se aplican una sola vez, uniendo las observaciones.
+  3. Filas vacías, sin `NIT` o con `ESTADO` vacío: se reportan y no se aplican.
+  4. Filas duplicadas se aplican una sola vez, uniendo sus observaciones.
 - **Qué hacer según `ESTADO`:**
-  - `PENDIENTE` → no se toca la factura. Solo se reporta si el área del Excel no coincide con la del aplicativo.
-  - `APROBADO` → **bandeja de Contabilidad**. Tratamiento de `Cbte` según su prefijo:
-    - **`CP` y `CF`** (documentos de causación): se normalizan a `PREFIJO-NÚMERO`, sin el texto "ok" (ej. `CF 948 ok` → `CF-948`, `cp8190` → `CP-8190`), y se guardan en el campo **Documento de causación**.
-    - **`OE`** (legalización de servicios de trilla y marcación) y **`NB`** (documentos de cuentas por pagar): son **documentos adicionales**. **No** van en Documento de causación, que queda vacío. Se agregan al comentario de migración, ej. "Documento adicional: OE-1234".
-    - Cualquier otro prefijo: va al comentario y se reporta.
-    - En todos los casos, el texto original de `Cbte` queda en el comentario de migración.
-  - Aunque el Documento de causación venga diligenciado, **Contabilidad debe subir el PDF de ese documento** antes de enviar la factura a preparación de pago (ver 0.5).
-  - `RECHAZADO` → ver abajo.
-- **Observaciones:** se guardan como comentario de migración, salvo los valores de una sola letra. [CONFIRMAR: significado de `A` y `C`]
-- **Área distinta:** si el área del Excel no coincide con la del aplicativo, no se cambia automáticamente. Se reporta en una hoja aparte.
-- **Las facturas ya existen en el aplicativo** (las cargó el radicador). La importación **no crea facturas**: solo actualiza las que encuentra. Las filas del Excel sin factura en el aplicativo van al reporte para revisión manual.
-- Por cada fila que cruce:
-  - **Aprobada** → la factura pasa directamente a la **bandeja de Contabilidad**.
-  - **Rechazada** → la factura queda rechazada, con el motivo y las observaciones del Excel. [CONFIRMAR: si debe volver al radicador o quedar cerrada]
-  - Guarda las observaciones como comentario y registra un evento con `origen = migracion_excel`, el aprobador que aparece en el Excel (o el usuario de migración si no aparece) y la fecha del Excel.
-- No toques facturas que ya avanzaron en el aplicativo más allá de la aprobación del área. Repórtalas como conflicto.
-- Modo `--dry-run` con reporte en `.xlsx`: filas que cruzaron, filas sin factura en el aplicativo, filas duplicadas y filas con datos incompletos. Nada se importa a ciegas.
-- Que sea idempotente: correrlo dos veces no debe duplicar comentarios ni eventos.
-- Los eventos con `origen = migracion_excel` se **excluyen de los indicadores de tiempos** de la Fase 7, porque no reflejan tiempos reales del aplicativo.
+  - `APROBADO` → bandeja de Contabilidad. `OBSERVACIONES` se guarda en **Observación para Contabilidad**, como la que escribe el aprobador. **Documento de causación queda vacío** para que Contabilidad lo registre y adjunte su PDF al revisar la factura.
+  - `PENDIENTE` sin observación → bandeja del Aprobador, asignada al área de la columna `Area`.
+  - `PENDIENTE` con observación → se agrega la observación como comentario y la factura vuelve a la bandeja del Radicador.
+  - `RECHAZADO` → bandeja de rechazo manual; la observación se usa como motivo o comentario.
+- Observaciones de una sola letra (`A`, `C`) se ignoran.
+- `Cbte` nunca se copia al campo Documento de causación. Para `CP` y `CF` se agrega un comentario de ayuda con referencia normalizada y texto original, por ejemplo `Referencia del Excel de aprobaciones: CF-948 (original: 'CF 948 ok')`. `OE` y `NB` se agregan como `Documento adicional: OE-1234` (normalizado y con el original). Otros prefijos se reportan y se agregan como comentario.
+- Mapeo propuesto desde las áreas del Excel —`COMERCIO EXTERIOR`, `PRODUCCION`, `CONTABILIDAD`, `GESTION HUMANA`, `COMPRA CAFÉ (PRODUCCION)`, `COMPRA CAFÉ (BENEFICIO)`, `COMPRAS SUMINISTROS Y OTROS`, `COMPRA NO CAFÉ`, `SISTEMAS`, `TRANSPORTE`— a las áreas del aplicativo. El `--dry-run` incluye la tabla propuesta y las áreas sin coincidencia; **no aplicar hasta que JP confirme el mapeo**.
+- Si una factura fue movida por un usuario real distinto de Juan García a un estado diferente del Excel, no se modifica y se informa como conflicto.
+- Los eventos llevan `origen = migracion_excel`, actor `Migración Excel` (o el aprobador indicado en el Excel) y fecha del Excel. Se excluyen de indicadores de tiempos de Fase 7.
+- El `--dry-run` genera un `.xlsx` con hojas de cruzadas, sin factura en el aplicativo, duplicadas, conflictos y mapeo de áreas. Es idempotente; no duplica comentarios ni eventos. No importa a ciegas.
 
 **0.5 PDF obligatorio del documento de causación.** En la sección **"Revisión contable"**, junto al campo Documento de causación, Contabilidad debe poder **adjuntar el PDF** de ese documento.
 - Revisa si ya existe un adjunto para esto. Si existe, ajústalo; si no, créalo.
