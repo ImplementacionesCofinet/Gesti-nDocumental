@@ -493,18 +493,71 @@ if (!connectionString) {
       body: JSON.stringify({ updates: { currentRole: "Preparación de pago", stage: "En revisión", causationDocument: "CP-123" } }),
     }), params)
     assert.equal(missingPdf.status, 400)
+    const rejectedHistoryField = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { causationDocument: "CP-123", causationDocumentHistory: [] } }),
+    }), params)
+    assert.equal(rejectedHistoryField.status, 400)
+    assert.match((await rejectedHistoryField.json()).error, /campos no permitidos/)
     const saveNumber = await updateInvoice(new Request("http://localhost/api/invoices/test", {
       method: "PATCH", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ updates: { causationDocument: "CP-123" } }),
+      body: JSON.stringify({
+        updates: { causationDocument: "CP-123", lastMovement: "Documento de causación guardado: CP-123" },
+      }),
     }), params)
     assert.equal(saveNumber.status, 200, await saveNumber.text())
     await uploadFile(causationFileRequest(id), params)
     const response = await updateInvoice(new Request("http://localhost/api/invoices/test", {
       method: "PATCH", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ updates: { currentRole: "Preparación de pago", stage: "En revisión" } }),
+      body: JSON.stringify({
+        updates: {
+          currentRole: "Preparación de pago",
+          stage: "En revisión",
+          lastMovement: "Documento causado y enviado a Preparación de pago.",
+        },
+      }),
     }), params)
     assert.equal(response.status, 200, await response.text())
     assert.ok((await eventTypes(id)).includes("envio_preparacion_pago"))
+  })
+
+  test("Contabilidad puede enviar a Legalizaciones y devolver al Aprobador con campos permitidos", async () => {
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+
+    const legalizationId = await create("contabilidad-legalizaciones")
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Contabilidad', stage = 'En revisión' WHERE id = $1`, [legalizationId])
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+    const sendToLegalizations = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        updates: {
+          currentRole: "Legalizaciones",
+          stage: "En revisión",
+          lastMovement: "Documento enviado a Legalizaciones.",
+        },
+      }),
+    }), { params: Promise.resolve({ invoiceId: legalizationId }) })
+    assert.equal(sendToLegalizations.status, 200, await sendToLegalizations.text())
+    assert.ok((await eventTypes(legalizationId)).includes("envio_legalizaciones"))
+
+    const returnId = await create("contabilidad-devolver-aprobador")
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Contabilidad', stage = 'En revisión',
+      workflow_state = '{"approverArea":"Datos","approverAssignmentMode":"group"}'::jsonb WHERE id = $1`, [returnId])
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+    const returnToApprover = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        updates: {
+          currentRole: "Aprobador",
+          stage: "En revisión",
+          accountingReturnReason: "Falta soporte del aprobador.",
+          returnReasonCategory: "Falta de documentos o soportes",
+          lastMovement: "Factura devuelta al Aprobador por Contabilidad.",
+        },
+      }),
+    }), { params: Promise.resolve({ invoiceId: returnId }) })
+    assert.equal(returnToApprover.status, 200, await returnToApprover.text())
+    assert.ok((await eventTypes(returnId)).includes("devolucion"))
   })
 
   async function readyForPayment(id) {

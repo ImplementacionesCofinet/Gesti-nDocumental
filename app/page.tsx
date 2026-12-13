@@ -1507,17 +1507,7 @@ export default function Home() {
     }
     const changed = causationDocument !== normalizeCausationDocument(selected?.causationDocument ?? "")
     updateSelected(
-      {
-        causationDocument,
-        ...(changed
-          ? {
-              causationDocumentFileId: undefined,
-              causationDocumentPdf: undefined,
-              causationDocumentPdfUrl: undefined,
-              causationDocumentHistory: [],
-            }
-          : {}),
-      },
+      { causationDocument },
       "Documento de causación guardado: " + causationDocument,
     )
     if (changed) setCausationPdfDraft("")

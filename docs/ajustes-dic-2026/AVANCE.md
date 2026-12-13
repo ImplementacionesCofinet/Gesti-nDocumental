@@ -23,11 +23,13 @@ Contabilidad carga PDF de máximo 4 MB en «Revisión contable». El servidor ve
 
 Se reutilizan `invoice_files.file_kind = 'causation_document'` y `workflow_state.causationDocumentFileId`; no se requiere cambio de esquema ni SQL para el SQL Editor de Neon. Se agregó «Dirección contable» como rol de consulta global, con operaciones de escritura bloqueadas.
 
+Tras el error reportado en producción al guardar la causación, se encontró que el frontend enviaba también `causationDocumentHistory: []`, un campo de presentación que no pertenece a los campos editables de Contabilidad. Se quitó del PATCH; ahora solo envía el número de causación y el movimiento, y la respuesta actualizada repone los datos del PDF desde el servidor. No se amplió la lista de campos permitidos. La integración con PostgreSQL verifica el rechazo del campo de historial, el flujo correcto guardar número → subir PDF → enviar a Preparación, el reemplazo del PDF, el envío a Legalizaciones y la devolución al Aprobador.
+
 ### Verificación y límites
 
 - `pnpm lint`: pasó.
 - `pnpm exec tsc --noEmit`: pasó.
-- Pruebas contra PostgreSQL 16 local aislado: 18/18 pasaron, incluidas las pruebas del corte, duplicados históricos, causación, reemplazo, bitácora y permisos de solo lectura.
+- Pruebas contra PostgreSQL 16 local aislado: 19/19 pasaron, incluidas las pruebas del corte, duplicados históricos, causación, reemplazo, bitácora, permisos de solo lectura y las acciones contables revisadas.
 - Las pruebas de unidad enfocadas del corte y de eventos también pasaron (4/4).
 - No se accedió a producción, no se ejecutó SQL en Neon, no se iniciaron scripts de la Parte B y no se creó commit.
 
