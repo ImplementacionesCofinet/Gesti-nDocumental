@@ -64,7 +64,13 @@ if (!connectionString) {
   }
   const db = drizzle(client)
   mock.module(new URL("../db/index.ts", import.meta.url), { namedExports: { getDb: () => db } })
-  mock.module(new URL("../lib/api-auth.ts", import.meta.url), { namedExports: { requireApiUser: async () => actor } })
+  mock.module(new URL("../lib/api-auth.ts", import.meta.url), {
+    namedExports: {
+      requireApiUser: async (allowedRoles) => allowedRoles && !allowedRoles.includes(actor.role)
+        ? Response.json({ error: "No tienes permiso para esta operación." }, { status: 403 })
+        : actor,
+    },
+  })
   mock.module(new URL("../auth.ts", import.meta.url), {
     namedExports: { roleAssignments: () => ({}), userProfiles: () => ({}) },
   })
@@ -103,6 +109,8 @@ if (!connectionString) {
   const { POST: syncInbox } = await import("../app/api/inbox/sync/route.ts")
   const { POST: conciliate } = await import("../app/api/dian/conciliate/route.ts")
   const { GET: listInvoices } = await import("../app/api/invoices/route.ts")
+  const { GET: listPendingApprovals } = await import("../app/api/accounting/pending-approvals/route.ts")
+  const { GET: listApprovedByMe } = await import("../app/api/approver/approved-invoices/route.ts")
   const { GET: listEvents } = await import("../app/api/invoices/[invoiceId]/events/route.ts")
   const { GET: listUsers, POST: createUser, PATCH: editUser } = await import("../app/api/users/route.ts")
   const { matchesApprovalArea } = await import("../lib/approval-area-filter.ts")
@@ -511,6 +519,121 @@ if (!connectionString) {
     assert.equal(response.status, 200, await response.text())
     actor = { email: "multi@example.test", name: "Multi", role: "Aprobador" }
     assert.equal((await listEvents(new Request("http://localhost"), { params: Promise.resolve({ invoiceId: ids[1] }) })).status, 403)
+  })
+
+  async function seedFollowUpInvoice({
+    id,
+    currentRole = "Aprobador",
+    stage = "En revisión",
+    area = "Datos",
+    assignedTo = null,
+    history = [],
+    workflowState = {},
+    createdAt = "2026-12-01T10:00:00.000Z",
+  }) {
+    await pool.query(`INSERT INTO invoice_records
+      (id, source_key, number, folio, supplier, supplier_nit, received_at, recipient_name, recipient_nit,
+       stage, "current_role", assigned_to, area, history, workflow_state, mailbox, source_message_id,
+       source_attachment_id, created_at)
+      VALUES ($1, $1, $1, $1, 'Proveedor seguimiento', '900123456', $2, 'Receptor', '901373083',
+       $3, $4, $5, $6, $7, $8, 'test', $1, $1, $9)`,
+    [id, createdAt, stage, currentRole, assignedTo, area, JSON.stringify(history), JSON.stringify(workflowState), createdAt])
+  }
+
+  test("Contabilidad consulta pendientes globales con responsable y fecha estimada de respaldo", async () => {
+    await seedFollowUpInvoice({
+      id: "pending-event",
+      assignedTo: "aprobador@example.test",
+      workflowState: { approverArea: "Datos", approverAssignmentMode: "individual" },
+    })
+    await pool.query(`INSERT INTO factura_eventos
+      (factura_id, tipo_evento, fecha_hora, usuario_id, rol, area, bandeja_destino, metadata)
+      VALUES ('pending-event', 'asignacion', '2026-12-09T10:00:00Z', 'radicador@example.test', 'Radicador', 'Datos', 'Aprobador', '{}'),
+             ('pending-event', 'asignacion', '2026-12-10T11:00:00Z', 'radicador@example.test', 'Radicador', 'Datos', 'Aprobador', '{}')`)
+    await seedFollowUpInvoice({
+      id: "pending-history",
+      history: [
+        "2026-12-08T11:00:00.000Z · Radicador · Asignada",
+        "2026-12-07T08:00:00.000Z · Radicador · Recibida",
+      ],
+      workflowState: { approverArea: "Producción", approverAssignmentMode: "group", stageEnteredAt: "2026-12-09T12:00:00.000Z" },
+      area: "Producción",
+    })
+    await seedFollowUpInvoice({
+      id: "pending-created",
+      history: ["Documento anterior sin fecha de movimiento"],
+      workflowState: { approverArea: "Datos", approverAssignmentMode: "group" },
+    })
+
+    actor = { email: "aprobador@example.test", name: "Aprobador", role: "Aprobador" }
+    assert.equal((await listPendingApprovals()).status, 403)
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+    const response = await listPendingApprovals()
+    const payload = await response.json()
+    assert.equal(response.status, 200, JSON.stringify(payload))
+    const rows = new Map(payload.invoices.map((invoice) => [invoice.id, invoice]))
+    assert.equal(rows.get("pending-event").assignedAt, "2026-12-10T11:00:00.000Z")
+    assert.equal(rows.get("pending-event").assignmentDateEstimated, false)
+    assert.equal(rows.get("pending-event").assignment, "aprobador@example.test")
+    assert.equal(rows.get("pending-history").assignedAt, "2026-12-09T12:00:00.000Z")
+    assert.equal(rows.get("pending-history").assignmentDateEstimated, true)
+    assert.equal(rows.get("pending-history").assignment, "Grupo · Producción")
+    assert.equal(rows.get("pending-created").assignedAt, "2026-12-01T10:00:00.000Z")
+    assert.equal(rows.get("pending-created").assignmentDateEstimated, true)
+    assert.ok(rows.get("pending-created").daysPending >= 0)
+    assert.deepEqual(payload.areas, ["Datos", "Producción"])
+  })
+
+  test("Aprobador consulta solo sus aprobaciones en varias áreas y la ubicación actual", async () => {
+    const fixtures = [
+      { id: "approved-contabilidad", currentRole: "Contabilidad", stage: "En revisión", area: "Datos", location: "En Contabilidad" },
+      { id: "approved-preparacion", currentRole: "Preparación de pago", stage: "En revisión", area: "Producción", location: "En preparación de pago" },
+      { id: "approved-tesoreria", currentRole: "Tesorería", stage: "En pago", area: "Datos", location: "En tesorería" },
+      { id: "approved-paid", currentRole: "Tesorería", stage: "Archivada", area: "Producción", location: "Pagada", workflowState: { paymentProof: "payment-proof-id" } },
+      { id: "approved-other-user", currentRole: "Contabilidad", stage: "En revisión", area: "Datos", location: "En Contabilidad" },
+    ]
+    for (const fixture of fixtures) {
+      await seedFollowUpInvoice({
+        id: fixture.id,
+        currentRole: fixture.currentRole,
+        stage: fixture.stage,
+        area: fixture.area,
+        workflowState: fixture.workflowState ?? {},
+      })
+      await pool.query(`INSERT INTO factura_eventos
+        (factura_id, tipo_evento, fecha_hora, usuario_id, rol, area, bandeja_destino)
+        VALUES ($1, 'aprobacion', '2026-12-10T10:00:00Z', $2, 'Aprobador', $3, 'Contabilidad')`,
+      [fixture.id, fixture.id === "approved-other-user" ? "otro@example.test" : "aprobador@example.test", fixture.area])
+    }
+    await pool.query(`INSERT INTO factura_eventos
+      (factura_id, tipo_evento, fecha_hora, usuario_id, rol, area, bandeja_destino)
+      VALUES ('approved-contabilidad', 'aprobacion', '2026-12-11T10:00:00Z', 'aprobador@example.test', 'Aprobador', 'Datos', 'Contabilidad')`)
+
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+    assert.equal((await listApprovedByMe()).status, 403)
+
+    const previousAreas = (await pool.query(
+      "SELECT area FROM app_user_areas WHERE user_email = 'aprobador@example.test'",
+    )).rows.map((row) => row.area)
+    try {
+      await pool.query("DELETE FROM app_user_areas WHERE user_email = 'aprobador@example.test'")
+      await pool.query("INSERT INTO app_user_areas (user_email, area) VALUES ('aprobador@example.test', 'Producción')")
+      actor = { email: "aprobador@example.test", name: "Aprobador", role: "Aprobador" }
+      const response = await listApprovedByMe()
+      const payload = await response.json()
+      assert.equal(response.status, 200, JSON.stringify(payload))
+      const rows = new Map(payload.invoices.map((invoice) => [invoice.id, invoice]))
+      for (const fixture of fixtures.slice(0, 4)) assert.equal(rows.get(fixture.id).currentLocation, fixture.location)
+      assert.equal(rows.get("approved-contabilidad").approvedAt, "2026-12-11T10:00:00.000Z")
+      assert.equal(rows.has("approved-other-user"), false)
+      assert.deepEqual(payload.areas, ["Datos", "Producción"])
+      assert.ok(rows.has("approved-contabilidad"), "Conserva el seguimiento de Datos aunque el usuario ya no tenga esa área.")
+    } finally {
+      await pool.query("DELETE FROM app_user_areas WHERE user_email = 'aprobador@example.test'")
+      for (const area of previousAreas) {
+        await pool.query("INSERT INTO app_user_areas (user_email, area) VALUES ('aprobador@example.test', $1)", [area])
+      }
+    }
   })
 
   test("reversión protege áreas y restaura NOT NULL sin borrar eventos", async () => {

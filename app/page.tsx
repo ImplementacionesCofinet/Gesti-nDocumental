@@ -159,6 +159,32 @@ type Invoice = {
   history: string[]
 }
 
+type PendingApprovalViewRow = {
+  id: string
+  number: string
+  supplier: string
+  supplierNit: string
+  area: string
+  assignment: string
+  assignedAt: string | null
+  assignmentDateEstimated: boolean
+  daysPending: number | null
+  stage: string
+  currentRole: Role
+}
+
+type ApprovedInvoiceViewRow = {
+  id: string
+  number: string
+  supplier: string
+  supplierNit: string
+  area: string
+  approvedAt: string | null
+  currentStage: string
+  currentRole: Role
+  currentLocation: string
+}
+
 type MailboxState = {
   mailbox: string
   configured: boolean
@@ -253,13 +279,13 @@ const roleConfig: Record<Role, { title: string; subtitle: string; icon: LucideIc
     title: "Mis tareas",
     subtitle: "Revisa la compra, deja una observación para Contabilidad y decide el siguiente paso.",
     icon: FileCheck2,
-    nav: ["Mis tareas", "Devueltas", "Archivo"],
+    nav: ["Mis tareas", "Aprobadas", "Devueltas", "Archivo"],
   },
   Contabilidad: {
     title: "Revisión contable",
     subtitle: "Verifica los soportes, registra la causación o envía el documento a Legalizaciones cuando fue pagado de contado.",
     icon: FileCheck2,
-    nav: ["Por revisar", "Causadas", "Archivo"],
+    nav: ["Por revisar", "Causadas", "Pendientes por aprobar", "Archivo"],
   },
   "Consulta global": {
     title: "Consulta global",
@@ -302,8 +328,8 @@ const roleConfig: Record<Role, { title: string; subtitle: string; icon: LucideIc
 const tabsByRole: Record<Role, string[]> = {
   Administrador: ["Todos", "Entrada automática", "Por aprobar", "Contabilidad", "Aprobación de pago", "Preparación de pago", "Legalizaciones", "Tesorería", "Rechazos manuales", "Archivadas"],
   Radicador: ["Entrada automática", "Devueltas", "Todos", "Archivadas"],
-  Aprobador: ["Pendientes", "Devueltas", "Todos", "Archivadas"],
-  Contabilidad: ["Por revisar", "Causadas", "Todos", "Archivadas","Por aprobar"],
+  Aprobador: ["Pendientes", "Aprobadas", "Devueltas", "Todos", "Archivadas"],
+  Contabilidad: ["Por revisar", "Causadas", "Pendientes por aprobar", "Todos", "Archivadas"],
   "Consulta global": ["Todos", "Entrada automática", "Por aprobar", "Contabilidad", "Aprobación de pago", "Preparación de pago", "Legalizaciones", "Tesorería", "Rechazos manuales", "Archivadas"],
   "Aprobación de pago": ["Pendientes", "Todos", "Archivadas"],
   "Preparación de pago": ["Pendientes", "Todos", "Archivadas"],
@@ -542,6 +568,10 @@ export default function Home() {
   const activeUser = session?.user?.name ?? session?.user?.email ?? "Usuario"
   const activeUserEmail = session?.user?.email?.toLowerCase() ?? ""
   const [invoices, setInvoices] = useState<Invoice[]>([])
+  const [pendingApprovalRows, setPendingApprovalRows] = useState<PendingApprovalViewRow[]>([])
+  const [approvedInvoiceRows, setApprovedInvoiceRows] = useState<ApprovedInvoiceViewRow[]>([])
+  const [followUpLoading, setFollowUpLoading] = useState(false)
+  const [followUpError, setFollowUpError] = useState("")
   const [approvers, setApprovers] = useState<AppUserOption[]>([])
   const [activeUserProfile, setActiveUserProfile] = useState<{ areas: string[]; costCenter: string }>({ areas: [], costCenter: "" })
   const [areaFilter, setAreaFilter] = useState("__all__")
@@ -602,10 +632,21 @@ export default function Home() {
   })
 
   const config = roleConfig[role]
+  const isAccountingPendingView = role === "Contabilidad" && activeTab === "Pendientes por aprobar"
+  const isApprovedTrackingView = role === "Aprobador" && activeTab === "Aprobadas"
+  const isReadOnlyFollowUpView = isAccountingPendingView || isApprovedTrackingView
   const isTrackingView = role === "Administrador" && activeTab === "Seguimiento"
   const isConsultationView = role === "Administrador" && activeTab === "Consulta"
   const isAdminUtilityView = isTrackingView || isConsultationView
-  const pageTitle = isTrackingView ? "Indicadores de gestión" : isConsultationView ? "Consulta de documentos" : config.title
+  const pageTitle = isAccountingPendingView
+    ? "Pendientes de aprobación"
+    : isApprovedTrackingView
+      ? "Facturas aprobadas por mí"
+      : isTrackingView
+        ? "Indicadores de gestión"
+        : isConsultationView
+          ? "Consulta de documentos"
+          : config.title
   const selected = invoices.find((invoice) => invoice.id === expandedId)
   const roleInvoices = useMemo(
     () => getRoleInvoices(invoices, role, activeUserEmail, activeUserProfile.areas),
@@ -640,6 +681,16 @@ export default function Home() {
         return sortAscending ? difference : difference * -1
       })
   }, [activeTab, areaFilter, role, roleInvoices, search, sortAscending])
+  const visiblePendingApprovalRows = useMemo(() => pendingApprovalRows.filter((invoice) =>
+    (areaFilter === "__all__" || invoice.area.toLowerCase() === areaFilter.toLowerCase()) &&
+    (!search.trim() || [invoice.number, invoice.supplier, invoice.supplierNit, invoice.area, invoice.assignment]
+      .join(" ").toLowerCase().includes(search.trim().toLowerCase())),
+  ), [areaFilter, pendingApprovalRows, search])
+  const visibleApprovedInvoiceRows = useMemo(() => approvedInvoiceRows.filter((invoice) =>
+    (areaFilter === "__all__" || invoice.area.toLowerCase() === areaFilter.toLowerCase()) &&
+    (!search.trim() || [invoice.number, invoice.supplier, invoice.supplierNit, invoice.area, invoice.currentLocation]
+      .join(" ").toLowerCase().includes(search.trim().toLowerCase())),
+  ), [areaFilter, approvedInvoiceRows, search])
 
   const pendingCount = roleInvoices.filter((invoice) => invoice.stage !== "Archivada").length
   const selectedPaymentInvoices = invoices.filter((invoice) =>
@@ -719,6 +770,50 @@ export default function Home() {
     setToast({ message, type })
     window.setTimeout(() => setToast((current) => current?.message === message ? null : current), 3000)
   }, [])
+
+  useEffect(() => {
+    const endpoint = isAccountingPendingView
+      ? "/api/accounting/pending-approvals"
+      : isApprovedTrackingView
+        ? "/api/approver/approved-invoices"
+        : null
+    if (!endpoint) return
+
+    let active = true
+    const loadingTimer = window.setTimeout(() => {
+      if (!active) return
+      setFollowUpLoading(true)
+      setFollowUpError("")
+      void (async () => {
+        try {
+          const response = await fetch(endpoint, { cache: "no-store" })
+          if (!response.ok) {
+            const payload = await response.json() as { error?: string }
+            throw new Error(payload.error || "No fue posible consultar el seguimiento.")
+          }
+          if (isAccountingPendingView) {
+            const payload = await response.json() as { invoices?: PendingApprovalViewRow[] }
+            if (active) setPendingApprovalRows(payload.invoices ?? [])
+          } else {
+            const payload = await response.json() as { invoices?: ApprovedInvoiceViewRow[] }
+            if (active) setApprovedInvoiceRows(payload.invoices ?? [])
+          }
+        } catch (error) {
+          if (!active) return
+          const message = error instanceof Error ? error.message : "No fue posible consultar el seguimiento."
+          setFollowUpError(message)
+          console.error(message)
+        } finally {
+          if (active) setFollowUpLoading(false)
+        }
+      })()
+    }, 0)
+
+    return () => {
+      active = false
+      window.clearTimeout(loadingTimer)
+    }
+  }, [isAccountingPendingView, isApprovedTrackingView])
 
   const hydrateNotifications = useCallback(async () => {
     try {
@@ -2516,9 +2611,21 @@ export default function Home() {
                 const active = activeTab === tab
                 const showCount = !["Resumen", "Indicadores", "Consulta"].includes(label)
                 const navInvoices = role === "Administrador" ? invoices : roleInvoices
-                const navCount = navInvoices.filter((invoice) => matchesTab(invoice, role, tab)).length
+                const navCount = label === "Pendientes por aprobar"
+                  ? pendingApprovalRows.length
+                  : label === "Aprobadas"
+                    ? approvedInvoiceRows.length
+                    : navInvoices.filter((invoice) => matchesTab(invoice, role, tab)).length
                 return (
-                  <button key={label} onClick={() => { setActiveTab(tab); setExpandedId(null); setMobileNav(false) }} className={"flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition " + (active ? "bg-[#164552] text-white shadow-inner" : "text-[#b6cccc] hover:bg-white/7 hover:text-white")}>
+                  <button key={label} onClick={() => {
+                    setActiveTab(tab)
+                    setExpandedId(null)
+                    if (tab === "Pendientes por aprobar" || tab === "Aprobadas") {
+                      setAreaFilter("__all__")
+                      setSearch("")
+                    }
+                    setMobileNav(false)
+                  }} className={"flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition " + (active ? "bg-[#164552] text-white shadow-inner" : "text-[#b6cccc] hover:bg-white/7 hover:text-white")}>
                     <span className={"flex size-5 items-center justify-center " + (active ? "text-[#77d5c7]" : "text-[#83a8ab]")}>
                       {index === 0 ? <Inbox className="size-[18px]" /> : index === config.nav.length - 1 ? <Archive className="size-[17px]" /> : <FileText className="size-[17px]" />}
                     </span>
@@ -2631,17 +2738,17 @@ export default function Home() {
 
           <div className="mx-auto max-w-[1480px] px-5 py-7 sm:px-8 sm:py-9">
             <div className="mb-5 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-              <div><p className="mb-1.5 text-xs font-semibold uppercase tracking-[0.1em] text-[#197c70]">Operación</p><h1 className="text-[28px] font-semibold tracking-[-0.03em] text-[#10242e] sm:text-[32px]">{pageTitle}</h1><p className="mt-1 max-w-2xl text-sm leading-5 text-[#667a82]">{isTrackingView ? "Revisa el tiempo exacto de cada documento en su etapa y responsable." : isConsultationView ? "Localiza cualquier documento y abre su recorrido completo." : config.subtitle}</p></div>
+              <div><p className="mb-1.5 text-xs font-semibold uppercase tracking-[0.1em] text-[#197c70]">Operación</p><h1 className="text-[28px] font-semibold tracking-[-0.03em] text-[#10242e] sm:text-[32px]">{pageTitle}</h1><p className="mt-1 max-w-2xl text-sm leading-5 text-[#667a82]">{isAccountingPendingView ? "Consulta en solo lectura las facturas pendientes de aprobación de todas las áreas." : isApprovedTrackingView ? "Sigue la bandeja actual de las facturas que aprobaste, según la bitácora." : isTrackingView ? "Revisa el tiempo exacto de cada documento en su etapa y responsable." : isConsultationView ? "Localiza cualquier documento y abre su recorrido completo." : config.subtitle}</p></div>
               <div className="flex flex-wrap items-center gap-2">
-              {(role === "Radicador" || role === "Contabilidad") && <Button onClick={() => setInvoiceEditor({ mode: "create" })} className="h-10 rounded-xl bg-[#147c70] px-3.5 text-sm text-white hover:bg-[#10685f]"><Upload className="size-4" />Registrar factura</Button>}
-                <Button onClick={downloadExcel} variant="outline" className="h-10 rounded-xl border-[#d7e4e4] bg-white px-3.5 text-sm text-[#557079] shadow-none hover:bg-[#f2f7f7]"><FileDown className="size-4" />Descargar relación Excel</Button>
+              {!isReadOnlyFollowUpView && (role === "Radicador" || role === "Contabilidad") && <Button onClick={() => setInvoiceEditor({ mode: "create" })} className="h-10 rounded-xl bg-[#147c70] px-3.5 text-sm text-white hover:bg-[#10685f]"><Upload className="size-4" />Registrar factura</Button>}
+                {!isReadOnlyFollowUpView && <Button onClick={downloadExcel} variant="outline" className="h-10 rounded-xl border-[#d7e4e4] bg-white px-3.5 text-sm text-[#557079] shadow-none hover:bg-[#f2f7f7]"><FileDown className="size-4" />Descargar relación Excel</Button>}
               </div>
             </div>
 
-            <div className="mb-6 flex items-start gap-3 rounded-xl border border-[#cce7e1] bg-[#f0faf7] px-4 py-3.5 text-sm text-[#5d797b]">
+            {!isReadOnlyFollowUpView && <div className="mb-6 flex items-start gap-3 rounded-xl border border-[#cce7e1] bg-[#f0faf7] px-4 py-3.5 text-sm text-[#5d797b]">
               <ShieldCheck className="mt-0.5 size-4 shrink-0 text-[#147c70]" />
               <p><span className="font-semibold text-[#1b4f4c]">Control activo:</span> solo se radican documentos con NIT receptor {expectedRecipientNit}. La lista está ordenada por vencimiento.</p>
-            </div>
+            </div>}
 
             {(role === "Radicador" || (role === "Administrador" && !isAdminUtilityView)) && (
               <div className="mb-6 flex flex-col gap-4 rounded-xl border border-[#d7e4e4] bg-white px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
@@ -2650,7 +2757,7 @@ export default function Home() {
               </div>
             )}
 
-            {(role === "Radicador" || role === "Contabilidad" || (role === "Administrador" && !isAdminUtilityView)) && (
+            {!isReadOnlyFollowUpView && (role === "Radicador" || role === "Contabilidad" || (role === "Administrador" && !isAdminUtilityView)) && (
               <div className="mb-6 rounded-xl border border-[#d7e4e4] bg-white px-4 py-4 sm:px-5">
                 <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
                 <div className="flex min-w-0 items-start gap-3">
@@ -2761,14 +2868,95 @@ export default function Home() {
               </div>
             )}
 
-            {!isAdminUtilityView && <div className="mb-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            {!isAdminUtilityView && !isReadOnlyFollowUpView && <div className="mb-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
               <Card className="rounded-2xl border-[#dce7e7] py-0 shadow-[0_8px_22px_rgb(32_69_77/3%)]"><CardContent className="flex items-center gap-4 p-5"><div className="flex size-10 items-center justify-center rounded-xl bg-[#e8f6f3] text-[#147c70]"><Inbox className="size-5" /></div><div><p className="text-xs text-[#84959a]">En la bandeja</p><p className="mt-1 text-2xl font-semibold text-[#21414b]">{pendingCount}</p></div></CardContent></Card>
               <Card className="rounded-2xl border-[#dce7e7] py-0 shadow-[0_8px_22px_rgb(32_69_77/3%)]"><CardContent className="flex items-center gap-4 p-5"><div className="flex size-10 items-center justify-center rounded-xl bg-[#fff1e5] text-[#b55d25]"><Clock3 className="size-5" /></div><div><p className="text-xs text-[#84959a]">Vencen pronto</p><p className="mt-1 text-2xl font-semibold text-[#21414b]">{dueSoonCount}</p></div></CardContent></Card>
               <Card className="rounded-2xl border-[#dce7e7] py-0 shadow-[0_8px_22px_rgb(32_69_77/3%)]"><CardContent className="flex items-center gap-4 p-5"><div className="flex size-10 items-center justify-center rounded-xl bg-[#f4f1ff] text-[#62529b]"><WalletCards className="size-5" /></div><div><p className="text-xs text-[#84959a]">Valor pendiente</p><p className="mt-1 text-xl font-semibold text-[#21414b]">{money.format(totalAmount).replace(" ", " ")}</p></div></CardContent></Card>
               <Card className="rounded-2xl border-[#dce7e7] py-0 shadow-[0_8px_22px_rgb(32_69_77/3%)]"><CardContent className="flex items-center gap-4 p-5"><div className="flex size-10 items-center justify-center rounded-xl bg-[#edf3f4] text-[#607a80]"><ShieldCheck className="size-5" /></div><div><p className="text-xs text-[#84959a]">NIT esperado</p><p className="mt-1 text-lg font-semibold text-[#21414b]">{expectedRecipientNit}</p></div></CardContent></Card>
             </div>}
 
-            {isTrackingView ? renderTrackingView() : isConsultationView ? renderConsultationView() : <Card className="gap-0 overflow-hidden rounded-2xl border-[#dce7e7] py-0 shadow-[0_12px_35px_rgb(32_69_77/5%)]">
+            {isTrackingView ? renderTrackingView() : isConsultationView ? renderConsultationView() : isReadOnlyFollowUpView ? (
+              <Card className="gap-0 overflow-hidden rounded-2xl border-[#dce7e7] py-0 shadow-[0_12px_35px_rgb(32_69_77/5%)]">
+                <CardHeader className="border-b border-[#e5eeee] px-5 py-5 sm:px-6">
+                  <CardTitle className="text-lg tracking-[-0.02em] text-[#21414b]">
+                    {isAccountingPendingView ? "Pendientes en todas las áreas" : "Ubicación actual de mis aprobaciones"}
+                  </CardTitle>
+                  <p className="mt-1 text-sm text-[#84959a]">Vista de solo lectura: no permite aprobar, mover ni editar facturas.</p>
+                </CardHeader>
+                <div className="flex flex-col gap-3 border-b border-[#e5eeee] px-5 py-4 sm:flex-row sm:items-center sm:px-6">
+                  <div className="relative min-w-0 flex-1">
+                    <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-[#8aa0a5]" />
+                    <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar por factura, proveedor, NIT o área" className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] pl-9 text-sm shadow-none placeholder:text-[#93a5a9] focus-visible:ring-[#6ed1c2]/40" />
+                  </div>
+                  <label className="flex items-center gap-2 text-sm text-[#557079]">Área
+                    <select value={areaFilter} onChange={(event) => setAreaFilter(event.target.value)} className="h-10 rounded-xl border border-[#d7e4e4] bg-white px-3">
+                      <option value="__all__">Todas</option>
+                      {[...new Set((isAccountingPendingView ? pendingApprovalRows : approvedInvoiceRows).map((invoice) => invoice.area))]
+                        .sort((left, right) => left.localeCompare(right))
+                        .map((area) => <option key={area} value={area}>{area}</option>)}
+                    </select>
+                  </label>
+                  <span className="text-xs text-[#84959a]">{isAccountingPendingView ? visiblePendingApprovalRows.length : visibleApprovedInvoiceRows.length} facturas</span>
+                </div>
+                {followUpError ? (
+                  <p role="alert" className="px-6 py-10 text-center text-sm text-[#b54d4d]">{followUpError}</p>
+                ) : followUpLoading ? (
+                  <p role="status" className="px-6 py-10 text-center text-sm text-[#84959a]">Cargando vista de seguimiento…</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[900px] text-left">
+                      <thead className="bg-[#f8fbfb] text-[11px] font-semibold uppercase tracking-[0.08em] text-[#83949a]">
+                        {isAccountingPendingView ? (
+                          <tr>
+                            <th className="px-5 py-3">Factura</th>
+                            <th className="px-4 py-3">Proveedor</th>
+                            <th className="px-4 py-3">Área</th>
+                            <th className="px-4 py-3">Aprobador o grupo asignado</th>
+                            <th className="px-4 py-3">Fecha de asignación</th>
+                            <th className="px-4 py-3">Días pendiente</th>
+                          </tr>
+                        ) : (
+                          <tr>
+                            <th className="px-5 py-3">Factura</th>
+                            <th className="px-4 py-3">Proveedor</th>
+                            <th className="px-4 py-3">Área aprobada</th>
+                            <th className="px-4 py-3">Fecha de aprobación</th>
+                            <th className="px-4 py-3">Bandeja o etapa actual</th>
+                            <th className="px-4 py-3">Estado actual</th>
+                          </tr>
+                        )}
+                      </thead>
+                      <tbody className="divide-y divide-[#edf2f2]">
+                        {isAccountingPendingView
+                          ? visiblePendingApprovalRows.map((invoice) => (
+                            <tr key={invoice.id} className="bg-white">
+                              <td className="px-5 py-4 text-sm font-semibold text-[#21414b]">{invoice.number}</td>
+                              <td className="px-4 py-4"><p className="text-sm text-[#36525a]">{invoice.supplier}</p><p className="mt-0.5 text-xs text-[#84959a]">NIT {invoice.supplierNit}</p></td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.area}</td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.assignment}</td>
+                              <td className="px-4 py-4"><p className="text-sm text-[#36525a]">{formatDate(invoice.assignedAt ?? undefined)}</p>{invoice.assignmentDateEstimated && <p className="mt-0.5 text-xs font-medium text-[#a34b18]">Fecha estimada</p>}</td>
+                              <td className="px-4 py-4 text-sm font-semibold text-[#36525a]">{invoice.daysPending === null ? "No disponible" : `${invoice.daysPending} día${invoice.daysPending === 1 ? "" : "s"}`}</td>
+                            </tr>
+                          ))
+                          : visibleApprovedInvoiceRows.map((invoice) => (
+                            <tr key={invoice.id} className="bg-white">
+                              <td className="px-5 py-4 text-sm font-semibold text-[#21414b]">{invoice.number}</td>
+                              <td className="px-4 py-4"><p className="text-sm text-[#36525a]">{invoice.supplier}</p><p className="mt-0.5 text-xs text-[#84959a]">NIT {invoice.supplierNit}</p></td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.area}</td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{formatDate(invoice.approvedAt ?? undefined)}</td>
+                              <td className="px-4 py-4 text-sm font-semibold text-[#147c70]">{invoice.currentLocation}</td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.currentStage} · {invoice.currentRole}</td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                    {(isAccountingPendingView ? visiblePendingApprovalRows.length : visibleApprovedInvoiceRows.length) === 0 && (
+                      <p className="px-6 py-14 text-center text-sm text-[#84959a]">{isAccountingPendingView ? "No hay facturas pendientes de aprobación para mostrar." : "Aún no hay facturas aprobadas por ti para mostrar."}</p>
+                    )}
+                  </div>
+                )}
+              </Card>
+            ) : <Card className="gap-0 overflow-hidden rounded-2xl border-[#dce7e7] py-0 shadow-[0_12px_35px_rgb(32_69_77/5%)]">
               <CardHeader className="border-b border-[#e5eeee] px-5 py-0 sm:px-6">
                 <div className="flex flex-col gap-4 py-5 sm:flex-row sm:items-center sm:justify-between">
                   <div><CardTitle className="text-lg tracking-[-0.02em] text-[#21414b]">Documentos recibidos</CardTitle><p className="mt-1 text-sm text-[#84959a]">Haz clic en una fila para desplegar su información y tarea.</p></div>
