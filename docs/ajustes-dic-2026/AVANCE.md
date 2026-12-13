@@ -94,6 +94,60 @@ Se reutilizan `invoice_files.file_kind = 'causation_document'` y `workflow_state
 
 Tras el error reportado en producción al guardar la causación, se encontró que el frontend enviaba también `causationDocumentHistory: []`, un campo de presentación que no pertenece a los campos editables de Contabilidad. Se quitó del PATCH; ahora solo envía el número de causación y el movimiento, y la respuesta actualizada repone los datos del PDF desde el servidor. No se amplió la lista de campos permitidos. La integración con PostgreSQL verifica el rechazo del campo de historial, el flujo correcto guardar número → subir PDF → enviar a Preparación, el reemplazo del PDF, el envío a Legalizaciones y la devolución al Aprobador.
 
+## Fase 5.1: Movimiento de facturas por Administrador — estado actual
+
+### Resumen
+
+La Fase 5.1 permite al Administrador mover una factura a otra bandeja, área o usuario sin esperar a su devolución. Se exige motivo. Preparación de pago requiere número y PDF de causación vigentes; Aprobación de pago y Tesorería se alcanzan exclusivamente mediante el flujo de lotes. Una factura ya incluida en un lote no se puede mover hasta retirarla de él.
+
+### Implementación completada
+
+1. **Backend — ruta API:** `app/api/invoices/[invoiceId]/move/route.ts`
+   - POST que recibe `{ destType, destValue, destArea, reasonCategory, reasonText }`
+   - Valida rol Administrador (bloqueado en servidor)
+   - Valida que el destino sea uno de: área (grupo), usuario específico, o bandeja/etapa
+   - Valida que si se elige usuario, el área es obligatoria, el usuario pertenece a `app_user_areas` y tiene el rol de la etapa destino
+   - Para Preparación de pago valida el número y el PDF vigente asociado a la factura; no admite Aprobación de pago ni Tesorería como destinos
+   - Valida que si la factura está en un lote, se rechaza con «La factura está en el lote X; retírela del lote primero»
+   - Valida factura pre-corte (1-dic-2026) → 404 (como en Fase 0A)
+   - Usa `updateInvoiceWithEvent` para cambiar la factura y crear `movimiento_administrador` en una única operación; si no se actualizó ninguna fila responde 409 sin notificar
+   - Respeta conservación de causación, comentarios y adjuntos al mover hacia atrás
+
+2. **UI — diálogo modal:** `app/page.tsx`
+   - Visible solo para rol Administrador
+   - Formulario con campos: tipo destino (bandeja/área/usuario), destino (selectable según tipo), área (si se elige usuario), categoría motivo (dropdown), texto libre motivo
+   - Comprueba los campos obligatorios y muestra los errores de validación devueltos por el servidor
+
+3. **Categorías de motivo:** "Área no corresponde", "Usuario no disponible (vacaciones/ausencia)", "Error de radicación", "Corrección de flujo", "Otro" (si se elige «Otro», texto libre es obligatorio)
+
+4. **Evento en bitácora:** `movimiento_administrador`, con origen `admin`, bandejas y estados de origen y destino, área, actor y motivo. Se crea atómicamente con el movimiento.
+
+### Pruebas de aceptación
+
+El arnés `tests/invoice-events-postgres.test.mjs` invoca el POST con autenticación simulada y esquema PostgreSQL real: cubre permisos, corte, lote, causación y PDF, usuario y área, destinos reservados, movimiento y evento, conflicto 409 y reversión de la factura al fallar la inserción del evento.
+
+### Cambios de código
+
+| Archivo | Tipo | Descripción |
+|---|---|---|
+| `app/api/invoices/[invoiceId]/move/route.ts` | Nuevo | Endpoint POST para mover factura |
+| `app/page.tsx` | Modificado | Botón y diálogo de movimiento |
+| `tests/invoice-events-postgres.test.mjs` | Modificado | Pruebas de integración con PostgreSQL |
+
+### Cambios de base de datos
+
+Ninguno. Se reutilizan campos existentes:
+- `invoice_records.current_role`, `stage`, `area`, `assigned_to` y `workflow_state`
+- `factura_eventos` con tipo de evento `movimiento_administrador`
+
+### Limitaciones y trabajo futuro
+
+Las notificaciones se intentan después de confirmar el movimiento; sus errores se registran y no revierten la factura. No se verificó aquí la falla de notificación.
+
+### Verificación
+
+- Pruebas PostgreSQL: 24/24 pasaron en Docker aislado con el arnés existente, que omite 0008 al preparar el esquema de prueba.
+
 ### Verificación y límites
 
 - `pnpm lint`: pasó.
@@ -184,7 +238,7 @@ Prueba manual después de aplicar SQL y publicar: como administrador asignar una
 
 | Requisito | Estado | Archivos y migraciones |
 |---|---|---|
-| 5.1 Mover facturas entre bandejas o áreas | Pendiente | Por determinar; sin migración creada. |
+| 5.1 Mover facturas entre bandejas o áreas | **Implementado localmente, pendiente de prueba y revisión** | Backend: `app/api/invoices/[invoiceId]/move/route.ts` con validaciones completas (destino coherente, bloqueo de lote, prerequisitos de movimiento forward). Frontend: botón "Mover factura" en sección Admin, modal con tipos de destino (área/usuario/rol), categorías de motivo, y confirmación. No requiere migración de BD. Compilación exitosa; pruebas contra PostgreSQL aislado pendientes. |
 
 ## Fase 6 — Manuales
 

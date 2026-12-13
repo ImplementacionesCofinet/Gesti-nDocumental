@@ -46,6 +46,13 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 import { FeedbackToast } from "@/components/feedback-toast"
 import { downloadReportWorkbook } from "@/lib/export-xlsx"
 import { matchDianFilename, normalizeNit } from "@/lib/dian-identifiers"
@@ -641,6 +648,17 @@ export default function Home() {
     invoice?: Invoice
     initialValues?: Partial<InvoiceDraft>
   } | null>(null)
+  const [moveInvoiceModal, setMoveInvoiceModal] = useState<{
+    open: boolean
+    invoiceId: string
+    invoice?: Invoice
+  } | null>(null)
+  const [moveDestinationType, setMoveDestinationType] = useState<"area" | "user" | "role">("area")
+  const [moveDestinationArea, setMoveDestinationArea] = useState("")
+  const [moveDestinationUser, setMoveDestinationUser] = useState("")
+  const [moveDestinationRole, setMoveDestinationRole] = useState<Role | "">("")
+  const [moveReasonCategory, setMoveReasonCategory] = useState("")
+  const [moveReasonText, setMoveReasonText] = useState("")
   const [mailboxState, setMailboxState] = useState<MailboxState>({
     mailbox: "No configurado",
     configured: false,
@@ -1142,6 +1160,89 @@ export default function Home() {
       setDianBulkLoading(false)
       const input = document.getElementById("dian-bulk-pdf-upload") as HTMLInputElement | null
       if (input) input.value = ""
+    }
+  }
+
+  async function submitMoveInvoice() {
+    if (!moveInvoiceModal?.invoiceId) {
+      showToast("No se encontró la factura.", "error")
+      return
+    }
+
+    if (!moveReasonCategory) {
+      showToast("Selecciona un motivo.", "error")
+      return
+    }
+
+    if (moveReasonCategory === "Otro" && !moveReasonText.trim()) {
+      showToast("Se requiere texto para 'Otro'.", "error")
+      return
+    }
+
+    const destType = moveDestinationType
+    let destValue = ""
+    let destArea = moveDestinationArea
+
+    if (moveDestinationType === "area") {
+      if (!moveDestinationArea.trim()) {
+        showToast("Selecciona un área.", "error")
+        return
+      }
+      destValue = moveDestinationArea
+    } else if (moveDestinationType === "user") {
+      if (!moveDestinationUser.trim() || !moveDestinationArea.trim()) {
+        showToast("Especifica el usuario y el área.", "error")
+        return
+      }
+      destValue = moveDestinationUser
+      destArea = moveDestinationArea
+    } else if (moveDestinationType === "role") {
+      if (!moveDestinationRole) {
+        showToast("Selecciona una bandeja/etapa.", "error")
+        return
+      }
+      destValue = moveDestinationRole
+      destArea = ["Aprobador", "Contabilidad", "Preparación de pago"].includes(moveDestinationRole) ? moveDestinationArea : ""
+    }
+
+    try {
+      if (!moveInvoiceModal) return
+
+      const response = await fetch(`/api/invoices/${encodeURIComponent(moveInvoiceModal.invoiceId)}/move`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          destType,
+          destValue,
+          destArea,
+          reasonCategory: moveReasonCategory,
+          reasonText: moveReasonCategory === "Otro" ? moveReasonText : "",
+        }),
+      })
+
+      const payload = await response.json() as { success?: boolean; error?: string }
+      if (!response.ok) {
+        showToast(payload.error || "No fue posible mover la factura.", "error")
+        return
+      }
+
+      showToast("Factura movida exitosamente.", "success")
+      setMoveInvoiceModal({ open: false, invoiceId: "" })
+      setMoveDestinationType("area")
+      setMoveDestinationArea("")
+      setMoveDestinationUser("")
+      setMoveDestinationRole("")
+      setMoveReasonCategory("")
+      setMoveReasonText("")
+
+      // Refresh the invoice data
+      await hydratePersistedInvoices()
+      if (expandedId === moveInvoiceModal?.invoiceId) {
+        setExpandedId(moveInvoiceModal.invoiceId)
+      }
+    } catch (error) {
+      console.error("Error moving invoice:", error)
+      showToast("Error al mover la factura.", "error")
     }
   }
 
@@ -2698,6 +2799,14 @@ export default function Home() {
                 <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#147c70]">Vista de administrador</p>
                 <p className="mt-1.5 text-sm font-semibold text-[#1b4f4c]">Esta factura está actualmente en {invoice.currentRole}.</p>
                 <p className="mt-1 text-xs leading-5 text-[#5d797b]">Cambia la Vista en la parte superior para continuar la tarea con ese rol.</p>
+                <Button
+                  onClick={() => setMoveInvoiceModal({ open: true, invoiceId: invoice.id })}
+                  className="mt-3 gap-2 rounded-lg bg-[#147c70] px-4 py-2 text-white hover:bg-[#10685f]"
+                  title="Mover esta factura a otra bandeja, área o usuario"
+                >
+                  <ArrowDownUp className="size-4" />
+                  Mover factura
+                </Button>
               </div>
             )}
 
@@ -3191,6 +3300,161 @@ export default function Home() {
           onClose={() => setInvoiceEditor(null)}
           onSave={saveInvoiceDraft}
         />
+      )}
+      {moveInvoiceModal?.open && (
+        <Dialog open={moveInvoiceModal.open} onOpenChange={(open) => !open && setMoveInvoiceModal({ open: false, invoiceId: "" })}>
+          <DialogContent className="max-w-2xl">
+            <DialogHeader>
+              <DialogTitle>Mover factura</DialogTitle>
+              <DialogDescription>
+                Especifica el destino (bandeja, área o usuario) y el motivo del movimiento.
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-6">
+              {/* Destination Type */}
+              <div>
+                <label className="text-sm font-semibold text-[#1b4f4c]">Destino</label>
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  {["area", "user", "role"].map((type) => (
+                    <button
+                      key={type}
+                      onClick={() => setMoveDestinationType(type as "area" | "user" | "role")}
+                      className={`rounded-lg border-2 px-3 py-2 text-sm font-medium transition ${
+                        moveDestinationType === type
+                          ? "border-[#147c70] bg-[#f0faf7] text-[#147c70]"
+                          : "border-[#d7e4e4] text-[#5d797b] hover:border-[#147c70]"
+                      }`}
+                    >
+                      {type === "area" && "Área"}
+                      {type === "user" && "Usuario específico"}
+                      {type === "role" && "Bandeja/Etapa"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Area Selection */}
+              {moveDestinationType === "area" && (
+                <div>
+                  <label className="text-sm font-semibold text-[#1b4f4c]">Selecciona el área</label>
+                  <Input
+                    value={moveDestinationArea}
+                    onChange={(e) => setMoveDestinationArea(e.target.value)}
+                    placeholder="Nombre del área"
+                    className="mt-2 rounded-lg border-[#d7e4e4]"
+                  />
+                </div>
+              )}
+
+              {/* User Selection */}
+              {moveDestinationType === "user" && (
+                <>
+                  <div>
+                    <label className="text-sm font-semibold text-[#1b4f4c]">Área (requerida)</label>
+                    <Input
+                      value={moveDestinationArea}
+                      onChange={(e) => setMoveDestinationArea(e.target.value)}
+                      placeholder="Nombre del área"
+                      className="mt-2 rounded-lg border-[#d7e4e4]"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-sm font-semibold text-[#1b4f4c]">Email del usuario</label>
+                    <Input
+                      value={moveDestinationUser}
+                      onChange={(e) => setMoveDestinationUser(e.target.value)}
+                      placeholder="usuario@ejemplo.com"
+                      type="email"
+                      className="mt-2 rounded-lg border-[#d7e4e4]"
+                    />
+                  </div>
+                </>
+              )}
+
+              {/* Role Selection */}
+              {moveDestinationType === "role" && (
+                <>
+                  <div>
+                    <label className="text-sm font-semibold text-[#1b4f4c]">Selecciona la bandeja/etapa</label>
+                    <select
+                      value={moveDestinationRole}
+                      onChange={(e) => setMoveDestinationRole(e.target.value as Role | "")}
+                      className="mt-2 w-full rounded-lg border border-[#d7e4e4] bg-white px-3 py-2 text-sm"
+                    >
+                      <option value="">-- Selecciona una bandeja --</option>
+                      <option value="Radicador">Radicador</option>
+                      <option value="Aprobador">Aprobador</option>
+                      <option value="Contabilidad">Contabilidad</option>
+                      <option value="Legalizaciones">Legalizaciones</option>
+                      <option value="Preparación de pago">Preparación de pago</option>
+                      <option value="Rechazos DIAN manuales">Rechazos DIAN manuales</option>
+                    </select>
+                    {["Aprobador", "Contabilidad", "Preparación de pago"].includes(moveDestinationRole) && (
+                      <div className="mt-3">
+                        <label className="text-sm font-semibold text-[#1b4f4c]">Área (requerida para este rol)</label>
+                        <Input
+                          value={moveDestinationArea}
+                          onChange={(e) => setMoveDestinationArea(e.target.value)}
+                          placeholder="Nombre del área"
+                          className="mt-2 rounded-lg border-[#d7e4e4]"
+                        />
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {/* Reason Category */}
+              <div>
+                <label className="text-sm font-semibold text-[#1b4f4c]">Motivo (obligatorio)</label>
+                <select
+                  value={moveReasonCategory}
+                  onChange={(e) => setMoveReasonCategory(e.target.value)}
+                  className="mt-2 w-full rounded-lg border border-[#d7e4e4] bg-white px-3 py-2 text-sm"
+                >
+                  <option value="">-- Selecciona un motivo --</option>
+                  <option value="Área no corresponde">Área no corresponde</option>
+                  <option value="Usuario no disponible (vacaciones/ausencia)">Usuario no disponible (vacaciones/ausencia)</option>
+                  <option value="Error de radicación">Error de radicación</option>
+                  <option value="Corrección de flujo">Corrección de flujo</option>
+                  <option value="Otro">Otro</option>
+                </select>
+              </div>
+
+              {/* Free Text for "Otro" */}
+              {moveReasonCategory === "Otro" && (
+                <div>
+                  <label className="text-sm font-semibold text-[#1b4f4c]">Especifica el motivo</label>
+                  <Textarea
+                    value={moveReasonText}
+                    onChange={(e) => setMoveReasonText(e.target.value)}
+                    placeholder="Explica el motivo del movimiento"
+                    className="mt-2 rounded-lg border-[#d7e4e4]"
+                  />
+                </div>
+              )}
+
+              {/* Action Buttons */}
+              <div className="flex gap-3">
+                <Button
+                  onClick={() => setMoveInvoiceModal({ open: false, invoiceId: "" })}
+                  variant="outline"
+                  className="flex-1 rounded-lg border-[#d7e4e4]"
+                >
+                  Cancelar
+                </Button>
+                <Button
+                  onClick={() => submitMoveInvoice()}
+                  className="flex-1 gap-2 rounded-lg bg-[#147c70] text-white hover:bg-[#10685f]"
+                >
+                  <Check className="size-4" />
+                  Confirmar movimiento
+                </Button>
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
       )}
       {toast && <FeedbackToast {...toast} />}
     </main>

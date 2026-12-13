@@ -16,6 +16,7 @@ if (!connectionString) {
   assert.match(url.pathname, /^\/invoice_events_test(?:_[0-9]+)?$/, "La prueba requiere una base dedicada invoice_events_test.")
   const pool = new pg.Pool({ connectionString })
   let beforeBatch
+  let beforeMove
   let beforeUpload
   let eventConnectionFailure = false
   let actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
@@ -28,11 +29,17 @@ if (!connectionString) {
       eventConnectionFailure = false
       return Promise.reject(Object.assign(new Error("conexión de prueba interrumpida"), { code: "ECONNRESET" }))
     }
-    return connection.query({
+    const run = () => connection.query({
       text: query.text,
       values: query.values,
       ...(query.options?.arrayMode ? { rowMode: "array" } : {}),
     })
+    if (beforeMove && query.text.includes('"updated_invoice"') && query.values.includes("movimiento_administrador")) {
+      const hook = beforeMove
+      beforeMove = undefined
+      return hook().then(run)
+    }
+    return run()
   }
   const client = {
     query(text, values, options) {
@@ -110,6 +117,7 @@ if (!connectionString) {
   const { POST: createInvoice } = await import("../app/api/invoices/route.ts")
   const { POST: uploadFile } = await import("../app/api/invoices/[invoiceId]/files/route.ts")
   const { PATCH: updateInvoice } = await import("../app/api/invoices/[invoiceId]/route.ts")
+  const { POST: moveInvoice } = await import("../app/api/invoices/[invoiceId]/move/route.ts")
   const { POST: preparePayment } = await import("../app/api/payment-batches/route.ts")
   const { POST: syncInbox } = await import("../app/api/inbox/sync/route.ts")
   const { POST: conciliate } = await import("../app/api/dian/conciliate/route.ts")
@@ -916,6 +924,162 @@ if (!connectionString) {
         await pool.query("INSERT INTO app_user_areas (user_email, area) VALUES ('aprobador@example.test', $1)", [area])
       }
     }
+  })
+
+  function moveRequest(body) {
+    return new Request("http://localhost/api/invoices/test/move", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reasonCategory: "Corrección de flujo", ...body }),
+    })
+  }
+  function move(id, body) {
+    return moveInvoice(moveRequest(body), { params: Promise.resolve({ invoiceId: id }) })
+  }
+
+  test("movimiento administrativo valida permisos, corte, lote y destinos de pago", async () => {
+    await seedFollowUpInvoice({ id: "move-guards" })
+    actor = { email: "aprobador@example.test", name: "Aprobador", role: "Aprobador" }
+    const role = { destType: "role", destValue: "Radicador" }
+    assert.equal((await move("move-guards", role)).status, 403)
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    assert.equal((await move("prelaunch-invoice", role)).status, 404)
+    await pool.query(`UPDATE invoice_records SET workflow_state = '{"paymentBatchId":"lote-prueba"}' WHERE id = 'move-guards'`)
+    const blocked = await move("move-guards", role)
+    assert.equal(blocked.status, 400)
+    assert.match((await blocked.json()).error, /lote-prueba/)
+    await pool.query(`UPDATE invoice_records SET workflow_state = '{}' WHERE id = 'move-guards'`)
+    for (const destValue of ["Aprobación de pago", "Tesorería"]) {
+      assert.equal((await move("move-guards", { destType: "role", destValue })).status, 400)
+    }
+    assert.equal((await pool.query(`SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = 'move-guards'`)).rows[0].n, 0)
+  })
+
+  test("movimiento a Preparación exige número de causación y PDF vigente de la factura", async () => {
+    await seedFollowUpInvoice({ id: "move-payment", currentRole: "Contabilidad" })
+    await seedFollowUpInvoice({ id: "move-other" })
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    const target = { destType: "role", destValue: "Preparación de pago", destArea: "Datos" }
+    let response = await move("move-payment", target)
+    assert.equal(response.status, 400)
+    assert.match((await response.json()).error, /causación/)
+    for (const [fileId, invoiceId, fileKind, contentType] of [
+      ["move-pdf-other", "move-other", "causation_document", "application/pdf"],
+      ["move-pdf-kind", "move-payment", "support", "application/pdf"],
+      ["move-pdf-type", "move-payment", "causation_document", "text/plain"],
+      ["move-pdf-valid", "move-payment", "causation_document", "application/pdf"],
+    ]) {
+      await pool.query(`INSERT INTO invoice_files (id, invoice_id, filename, file_kind, content_type, object_key, size)
+        VALUES ($1, $2, $1 || '.pdf', $3, $4, $1, 12)`, [fileId, invoiceId, fileKind, contentType])
+    }
+    await pool.query("UPDATE invoice_records SET workflow_state = $1 WHERE id = 'move-payment'",
+      [JSON.stringify({ causationDocument: "inválido", causationDocumentFileId: "move-pdf-valid" })])
+    assert.equal((await move("move-payment", target)).status, 400)
+    for (const fileId of ["", "move-pdf-missing", "move-pdf-other", "move-pdf-kind", "move-pdf-type"]) {
+      await pool.query("UPDATE invoice_records SET workflow_state = $1 WHERE id = 'move-payment'",
+        [JSON.stringify({ causationDocument: "CP-123", causationDocumentFileId: fileId })])
+      response = await move("move-payment", target)
+      assert.equal(response.status, 400, fileId)
+      assert.match((await response.json()).error, /PDF/)
+    }
+    await pool.query("UPDATE invoice_records SET workflow_state = $1 WHERE id = 'move-payment'",
+      [JSON.stringify({ causationDocument: "CP-123", causationDocumentFileId: "move-pdf-valid" })])
+    response = await move("move-payment", target)
+    assert.equal(response.status, 200, await response.text())
+    assert.equal((await pool.query(`SELECT "current_role" FROM invoice_records WHERE id = 'move-payment'`)).rows[0].current_role, "Preparación de pago")
+  })
+
+  test("movimiento a usuario valida rol y área y registra factura y evento", async () => {
+    await seedFollowUpInvoice({ id: "move-user", currentRole: "Contabilidad", area: "Otra" })
+    await pool.query(`INSERT INTO app_users (email, roles, active, area) VALUES
+      ('move-no-role@example.test', '["Contabilidad"]', true, 'Datos'),
+      ('move-approver@example.test', '["Aprobador"]', true, 'Datos')`)
+    await pool.query(`INSERT INTO app_user_areas (user_email, area) VALUES
+      ('move-no-role@example.test', 'Datos'), ('move-approver@example.test', 'Datos')`)
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    const target = { destType: "user", destArea: "Datos" }
+    let response = await move("move-user", { ...target, destValue: "move-no-role@example.test" })
+    assert.equal(response.status, 400)
+    assert.match((await response.json()).error, /rol Aprobador/)
+    response = await move("move-user", { ...target, destArea: "Otra", destValue: "move-approver@example.test" })
+    assert.equal(response.status, 400)
+    assert.match((await response.json()).error, /área/)
+    response = await move("move-user", { ...target, destValue: "move-approver@example.test" })
+    assert.equal(response.status, 200, await response.text())
+    const invoice = (await pool.query(`SELECT stage, "current_role", area, assigned_to, workflow_state
+      FROM invoice_records WHERE id = 'move-user'`)).rows[0]
+    assert.equal(invoice.stage, "En revisión")
+    assert.equal(invoice.current_role, "Aprobador")
+    assert.equal(invoice.area, "Datos")
+    assert.equal(invoice.assigned_to, "move-approver@example.test")
+    assert.equal(invoice.workflow_state.approverArea, "Datos")
+    assert.equal(invoice.workflow_state.approverAssignmentMode, "individual")
+    const event = await pool.query(`SELECT bandeja_origen, bandeja_destino, origen, usuario_id FROM factura_eventos
+      WHERE factura_id = 'move-user' AND tipo_evento = 'movimiento_administrador'`)
+    assert.deepEqual(event.rows, [{
+      bandeja_origen: "Contabilidad", bandeja_destino: "Aprobador",
+      origen: "admin", usuario_id: "admin@example.test",
+    }])
+    assert.equal((await pool.query(`SELECT count(*)::int AS n FROM workflow_notifications WHERE invoice_id = 'move-user'`)).rows[0].n, 1)
+
+    await seedFollowUpInvoice({ id: "move-group", currentRole: "Contabilidad", area: "Otra" })
+    response = await move("move-group", { destType: "area", destValue: "Datos" })
+    assert.equal(response.status, 200, await response.text())
+    actor = { email: "move-approver@example.test", name: "Aprobador", role: "Aprobador" }
+    const listed = await listInvoices()
+    assert.ok((await listed.json()).invoices.some((invoice) => invoice.id === "move-group"))
+  })
+
+  test("fallo del evento revierte el movimiento y actualización sin filas devuelve 409", async () => {
+    await seedFollowUpInvoice({ id: "move-failure", currentRole: "Contabilidad" })
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    const target = { destType: "user", destArea: "Datos", destValue: "move-approver@example.test" }
+    const original = (await pool.query("SELECT * FROM invoice_records WHERE id = 'move-failure'")).rows[0]
+    await pool.query(`CREATE FUNCTION test_fail_admin_move() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.tipo_evento = 'movimiento_administrador' THEN RAISE EXCEPTION 'fallo de prueba'; END IF;
+        RETURN NEW;
+      END $$`)
+    await pool.query("CREATE TRIGGER test_fail_admin_move BEFORE INSERT ON factura_eventos FOR EACH ROW EXECUTE FUNCTION test_fail_admin_move()")
+    try {
+      assert.equal((await move("move-failure", target)).status, 500)
+    } finally {
+      await pool.query("DROP TRIGGER test_fail_admin_move ON factura_eventos")
+      await pool.query("DROP FUNCTION test_fail_admin_move()")
+    }
+    assert.deepEqual((await pool.query("SELECT * FROM invoice_records WHERE id = 'move-failure'")).rows[0], original)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = 'move-failure'")).rows[0].n, 0)
+    await pool.query(`CREATE FUNCTION test_skip_admin_move() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF OLD.id = 'move-failure' THEN RETURN NULL; END IF;
+        RETURN NEW;
+      END $$`)
+    await pool.query("CREATE TRIGGER test_skip_admin_move BEFORE UPDATE ON invoice_records FOR EACH ROW EXECUTE FUNCTION test_skip_admin_move()")
+    try {
+      assert.equal((await move("move-failure", target)).status, 409)
+    } finally {
+      await pool.query("DROP TRIGGER test_skip_admin_move ON invoice_records")
+      await pool.query("DROP FUNCTION test_skip_admin_move()")
+    }
+    assert.deepEqual((await pool.query("SELECT * FROM invoice_records WHERE id = 'move-failure'")).rows[0], original)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = 'move-failure'")).rows[0].n, 0)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM workflow_notifications WHERE invoice_id = 'move-failure'")).rows[0].n, 0)
+  })
+
+  test("movimiento no modifica factura incorporada concurrentemente a un lote", async () => {
+    await seedFollowUpInvoice({ id: "move-concurrent", currentRole: "Contabilidad" })
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    beforeMove = () => pool.query(`UPDATE invoice_records SET workflow_state = '{"paymentBatchId":"lote-concurrente"}'
+      WHERE id = 'move-concurrent'`)
+    const response = await move("move-concurrent", {
+      destType: "user", destArea: "Datos", destValue: "move-approver@example.test",
+    })
+    assert.equal(response.status, 409)
+    const invoice = (await pool.query(`SELECT "current_role", workflow_state FROM invoice_records WHERE id = 'move-concurrent'`)).rows[0]
+    assert.equal(invoice.current_role, "Contabilidad")
+    assert.equal(invoice.workflow_state.paymentBatchId, "lote-concurrente")
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = 'move-concurrent'")).rows[0].n, 0)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM workflow_notifications WHERE invoice_id = 'move-concurrent'")).rows[0].n, 0)
   })
 
   test("reversión protege áreas y restaura NOT NULL sin borrar eventos", async () => {
