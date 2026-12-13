@@ -247,8 +247,18 @@ Prueba manual después de aplicar SQL y publicar: como administrador asignar una
 
 | Requisito | Estado | Archivos y migraciones |
 |---|---|---|
-| Manuales por rol, comenzando por Aprobador | Pendiente | Por crear en `docs/manuales/`; sin migración creada. |
+| Manuales por rol, comenzando por Aprobador | Hecho (Markdown; PDF excluido) | `docs/manuales/Manual_Aprobador.md`, `docs/manuales/Manual_Radicador.md`, `docs/manuales/Manual_Contabilidad.md` y `docs/manuales/Manual_Administrador.md`. Sin migración. |
 | 6.1 Descarga de manual PDF por rol activo | Pendiente | Por determinar; sin migración creada. |
+
+### Hallazgos pendientes de seguimiento
+
+- La vista **Devueltas** del Aprobador existe en el menú, pero las facturas devueltas por ese rol pasan a Radicador y dejan de estar en su lista; normalmente la vista queda vacía.
+- Radicador tiene una vista **Archivo**, pero su lista se limita a documentos de su propia bandeja y no consulta el archivo global; normalmente no verá allí los expedientes archivados en otras etapas.
+- El menú lateral dice **Archivo**, mientras que la pestaña interna equivalente se llama **Archivadas**.
+- La tabla **Aprobadas** del Aprobador rotula una columna como área aprobada, pero muestra el área actual de la factura; si se mueve después de la aprobación, puede no corresponder al área que tenía al aprobarse.
+- Para una nota crédito, la interfaz permite al Radicador elegir un área, pero no la determina ni valida contra la factura original relacionada. El procedimiento documentado indica seleccionar el área de esa factura.
+- La pantalla **Usuarios y roles** no ofrece **Dirección contable**, aunque ese rol sí existe en la aplicación.
+- La pantalla **Mover factura** no ofrece **Administrador** como destino, aunque la validación del servidor lo acepta. El manual describe únicamente las opciones que aparecen en la interfaz.
 
 ## Supuestos y decisiones
 
