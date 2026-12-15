@@ -231,6 +231,13 @@ if (!connectionString) {
     form.set("file", new File(["%PDF-1.4 causacion"], name, { type: "application/pdf" }))
     return new Request(`http://localhost/api/invoices/${invoiceId}/files`, { method: "POST", body: form })
   }
+  function replacementRequest(invoiceId, { reason = "PDF incorrecto", contents = "%PDF-1.4 corregido", name = "factura.pdf" } = {}) {
+    const form = new FormData()
+    form.set("kind", "replace_pdf")
+    form.set("reason", reason)
+    form.set("file", new File([contents], name, { type: "application/pdf" }))
+    return new Request(`http://localhost/api/invoices/${invoiceId}/files`, { method: "POST", body: form })
+  }
   async function eventTypes(id) {
     const result = await pool.query("SELECT tipo_evento FROM factura_eventos WHERE factura_id = $1 ORDER BY fecha_hora, id", [id])
     return result.rows.map((row) => row.tipo_evento)
@@ -247,6 +254,122 @@ if (!connectionString) {
     assert.deepEqual((await eventTypes(id)).sort(), ["documento_cargado", "radicacion"])
     const files = await pool.query("SELECT id FROM invoice_files WHERE invoice_id = $1", [id])
     assert.equal(files.rowCount, 1)
+  })
+
+  test("reemplazo manual conserva PDF y registra motivo, historial y límite de archivos", async () => {
+    const id = await create("replace-success")
+    const params = { params: Promise.resolve({ invoiceId: id }) }
+    const original = (await pool.query("SELECT * FROM invoice_files WHERE invoice_id = $1", [id])).rows[0]
+    const deletedBefore = deletions.length
+    const response = await uploadFile(replacementRequest(id), params)
+    const replacement = await response.json()
+    assert.equal(response.status, 201, JSON.stringify(replacement))
+    const files = await pool.query("SELECT id, file_kind, object_key FROM invoice_files WHERE invoice_id = $1", [id])
+    assert.equal(files.rows.find((file) => file.id === original.id).file_kind, "replaced_pdf")
+    assert.equal(files.rows.find((file) => file.id === original.id).object_key, original.object_key)
+    assert.equal(files.rows.find((file) => file.id === replacement.id).file_kind, "pdf")
+    assert.equal(deletions.length, deletedBefore)
+    const event = (await pool.query("SELECT * FROM factura_eventos WHERE factura_id = $1 AND tipo_evento = 'correccion_archivo'", [id])).rows[0]
+    assert.equal(event.motivo_comentario, "PDF incorrecto")
+    assert.equal(event.metadata.previousFileId, original.id)
+    assert.equal(event.metadata.previousFilename, original.filename)
+    assert.equal(event.metadata.fileId, replacement.id)
+    assert.equal(event.metadata.filename, replacement.filename)
+    const listing = await listInvoices()
+    const invoice = (await listing.json()).invoices.find((item) => item.id === id)
+    assert.equal(invoice.pdfUrl, `/api/inbox/files/${replacement.id}`)
+    assert.deepEqual(invoice.replacedPdfFiles, [{
+      id: original.id, filename: original.filename, url: `/api/inbox/files/${original.id}`,
+      replacedAt: event.fecha_hora.toISOString(), reason: "PDF incorrecto",
+    }])
+    assert.equal((await downloadInvoiceFile(new Request(`http://localhost/api/inbox/files/${original.id}`), {
+      params: Promise.resolve({ fileId: original.id }),
+    })).status, 200)
+    for (let i = 0; i < 5; i++) {
+      assert.equal((await uploadFile(fileRequest(`soporte-replace-${i}.pdf`), params)).status, 201)
+    }
+    assert.equal((await uploadFile(fileRequest("soporte-exceso.pdf"), params)).status, 409)
+    const second = await uploadFile(replacementRequest(id, { reason: "Segunda corrección" }), params)
+    assert.equal(second.status, 201, await second.text())
+    const updated = (await (await listInvoices()).json()).invoices.find((item) => item.id === id)
+    assert.equal(updated.attachments, 6)
+    assert.equal(updated.replacedPdfFiles.length, 2)
+    assert.equal(updated.replacedPdfFiles.find((file) => file.id === replacement.id).reason, "Segunda corrección")
+  })
+
+  test("reemplazo verifica rol, bandeja, origen manual y ambos indicadores de lote", async () => {
+    const id = await create("replace-permissions")
+    const params = { params: Promise.resolve({ invoiceId: id }) }
+    async function rejected(status) {
+      const before = await eventTypes(id)
+      const filesBefore = (await pool.query("SELECT count(*)::int AS n FROM invoice_files WHERE invoice_id = $1", [id])).rows[0].n
+      const response = await uploadFile(replacementRequest(id), params)
+      assert.equal(response.status, status, await response.text())
+      assert.deepEqual(await eventTypes(id), before)
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_files WHERE invoice_id = $1", [id])).rows[0].n, filesBefore)
+    }
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Aprobador', stage = 'En revisión' WHERE id = $1`, [id])
+    await rejected(403)
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    const adminResponse = await uploadFile(replacementRequest(id), params)
+    assert.equal(adminResponse.status, 201, await adminResponse.text())
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Contabilidad', stage = 'En revisión' WHERE id = $1`, [id])
+    await rejected(409)
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Radicador', stage = 'Nueva', source_key = 'correo:replace-permissions' WHERE id = $1`, [id])
+    await rejected(409)
+    await pool.query(`UPDATE invoice_records SET source_key = $2, workflow_state = workflow_state || '{"paymentBatchId":"batch-json"}'::jsonb WHERE id = $1`, [id, `manual:${id}`])
+    await rejected(409)
+    actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+    await rejected(409)
+    await pool.query(`UPDATE invoice_records SET workflow_state = workflow_state - 'paymentBatchId' WHERE id = $1`, [id])
+    await pool.query(`UPDATE invoice_records SET stage = 'En revisión' WHERE id = $1`, [id])
+    await rejected(409)
+    await pool.query(`UPDATE invoice_records SET stage = 'Devuelta' WHERE id = $1`, [id])
+    await pool.query(`INSERT INTO payment_batches (id, payment_date, created_by) VALUES ('replace-batch', '2026-12-01', 'test')`)
+    await pool.query(`INSERT INTO payment_batch_items (batch_id, invoice_id, active) VALUES ('replace-batch', $1, true)`, [id])
+    await rejected(409)
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    await rejected(409)
+    const listed = (await (await listInvoices()).json()).invoices.find((item) => item.id === id)
+    assert.equal(listed.hasActivePaymentBatch, true)
+    await pool.query(`UPDATE payment_batch_items SET active = false WHERE invoice_id = $1`, [id])
+    const inactive = await uploadFile(replacementRequest(id, { contents: "%PDF-" + "x".repeat(4 * 1024 * 1024 - 5) }), params)
+    assert.equal(inactive.status, 201, await inactive.text())
+  })
+
+  test("reemplazo rechaza datos inválidos y revierte conflictos o fallos de evento", async () => {
+    const id = await create("replace-errors")
+    const params = { params: Promise.resolve({ invoiceId: id }) }
+    const before = await eventTypes(id)
+    assert.equal((await uploadFile(replacementRequest(id, { reason: "  " }), params)).status, 400)
+    assert.equal((await uploadFile(replacementRequest(id, { contents: "no es PDF" }), params)).status, 415)
+    assert.equal((await uploadFile(replacementRequest(id, { contents: "" }), params)).status, 400)
+    assert.equal((await uploadFile(replacementRequest(id, { contents: "%PDF-" + "x".repeat(4 * 1024 * 1024) }), params)).status, 400)
+    assert.deepEqual(await eventTypes(id), before)
+    const original = (await pool.query("SELECT id FROM invoice_files WHERE invoice_id = $1", [id])).rows[0].id
+    beforeUpload = () => pool.query("UPDATE invoice_records SET updated_at = 'concurrente' WHERE id = $1", [id])
+    const deletedBefore = deletions.length
+    assert.equal((await uploadFile(replacementRequest(id), params)).status, 409)
+    assert.equal(deletions.length, deletedBefore + 1)
+    assert.deepEqual(await eventTypes(id), before)
+    await pool.query(`CREATE FUNCTION test_fail_correction_event() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.tipo_evento = 'correccion_archivo' THEN RAISE EXCEPTION 'fallo' USING ERRCODE = '23514'; END IF; RETURN NEW; END $$`)
+    await pool.query("CREATE TRIGGER test_fail_correction BEFORE INSERT ON factura_eventos FOR EACH ROW EXECUTE FUNCTION test_fail_correction_event()")
+    try {
+      assert.equal((await uploadFile(replacementRequest(id), params)).status, 500)
+      assert.equal(deletions.length, deletedBefore + 2)
+      assert.deepEqual(await eventTypes(id), before)
+      assert.deepEqual((await pool.query("SELECT id, file_kind FROM invoice_files WHERE invoice_id = $1", [id])).rows, [{ id: original, file_kind: "pdf" }])
+    } finally {
+      await pool.query("DROP TRIGGER test_fail_correction ON factura_eventos")
+    }
+    beforeUpload = async () => {
+      await pool.query(`INSERT INTO payment_batches (id, payment_date, created_by) VALUES ('replace-race', '2026-12-01', 'test')`)
+      await pool.query(`INSERT INTO payment_batch_items (batch_id, invoice_id, active) VALUES ('replace-race', $1, true)`, [id])
+    }
+    assert.equal((await uploadFile(replacementRequest(id), params)).status, 409)
+    assert.deepEqual(await eventTypes(id), before)
+    assert.deepEqual((await pool.query("SELECT id, file_kind FROM invoice_files WHERE invoice_id = $1", [id])).rows, [{ id: original, file_kind: "pdf" }])
   })
 
   test("fallo del evento de archivo revierte la radicación manual sin borrar una ruta posiblemente compartida", async () => {

@@ -142,6 +142,47 @@ export function insertInvoiceFileWithUpdateEventQuery(
     .returning({ invoiceId: invoiceEvents.invoiceId });
 }
 
+export function replaceInvoiceFileWithUpdateEventQuery(
+  values: typeof invoiceFiles.$inferInsert,
+  previousFileId: string,
+  update: InvoiceUpdateEventInput,
+) {
+  const db = getDb();
+  const updatedInvoice = db.$with("updated_invoice").as(
+    db.update(invoiceRecords)
+      .set(update.set)
+      .where(and(
+        eq(invoiceRecords.id, values.invoiceId),
+        update.where,
+        sql`exists (select 1 from ${invoiceFiles} where ${invoiceFiles.id} = ${previousFileId}
+          and ${invoiceFiles.invoiceId} = ${invoiceRecords.id} and ${invoiceFiles.fileKind} = 'pdf')`,
+      ))
+      .returning({ id: invoiceRecords.id }),
+  );
+  const replacedFile = db.$with("replaced_file").as(
+    db.update(invoiceFiles)
+      .set({ fileKind: "replaced_pdf" })
+      .where(and(
+        eq(invoiceFiles.id, previousFileId),
+        eq(invoiceFiles.invoiceId, values.invoiceId),
+        eq(invoiceFiles.fileKind, "pdf"),
+        sql`exists (select 1 from ${updatedInvoice})`,
+      ))
+      .returning({ invoiceId: invoiceFiles.invoiceId }),
+  );
+  const insertedFile = db.$with("inserted_file").as(
+    db.insert(invoiceFiles).select(sql`
+      SELECT ${values.id}, ${replacedFile.invoiceId}, ${values.filename}, ${values.fileKind},
+        ${values.contentType}, ${values.objectKey}, ${values.size ?? 0}, CURRENT_TIMESTAMP::text
+      FROM ${replacedFile}
+    `).returning({ id: invoiceFiles.id, invoiceId: invoiceFiles.invoiceId }),
+  );
+  return db.with(updatedInvoice, replacedFile, insertedFile)
+    .insert(invoiceEvents)
+    .select(eventSelect(update.event, insertedFile.invoiceId, insertedFile))
+    .returning({ invoiceId: invoiceEvents.invoiceId });
+}
+
 export async function updateInvoiceWithEvent(input: InvoiceUpdateEventInput) {
   return updateInvoiceWithEventQuery(input);
 }

@@ -1,10 +1,10 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, ne, sql } from "drizzle-orm";
 import { getDb } from "@/db";
-import { invoiceFiles, invoiceRecords } from "@/db/schema";
+import { invoiceFiles, invoiceRecords, paymentBatchItems } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { deleteDocument, uploadDocument } from "@/lib/document-storage";
 import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
-import { insertInvoiceFileWithUpdateEventQuery } from "@/lib/invoice-events";
+import { insertInvoiceFileWithUpdateEventQuery, replaceInvoiceFileWithUpdateEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { isRolledBackDatabaseError } from "@/lib/db-errors";
 import { invoiceIsVisible } from "@/lib/invoice-visibility";
@@ -53,6 +53,9 @@ export async function POST(
     const form = await request.formData();
     const file = form.get("file");
     const kind = form.get("kind");
+    if (kind === "replace_pdf") {
+      return await replaceManualPdf(invoiceId, file, form.get("reason"), user);
+    }
     if (!(file instanceof File) || typeof kind !== "string" || !(kind in fileKinds)) {
       return Response.json({ error: "Selecciona un archivo y un tipo de documento válido." }, { status: 400 });
     }
@@ -88,7 +91,10 @@ export async function POST(
       return Response.json({ error: "Esta factura está asignada a otro aprobador." }, { status: 403 });
     }
     if (kind === "support") {
-      const existingFiles = await db.select({ id: invoiceFiles.id }).from(invoiceFiles).where(eq(invoiceFiles.invoiceId, invoiceId));
+      const existingFiles = await db.select({ id: invoiceFiles.id }).from(invoiceFiles).where(and(
+        eq(invoiceFiles.invoiceId, invoiceId),
+        ne(invoiceFiles.fileKind, "replaced_pdf"),
+      ));
       if (existingFiles.length >= 6) {
         return Response.json({ error: "Este expediente ya tiene el máximo de seis archivos." }, { status: 409 });
       }
@@ -212,6 +218,104 @@ export async function POST(
   } catch (error) {
     console.error("No fue posible guardar el documento:", error);
     return Response.json({ error: "No fue posible guardar el documento. Actualiza la página y vuelve a intentarlo; si continúa el error, contacta al administrador." }, { status: 500 });
+  }
+}
+
+async function replaceManualPdf(
+  invoiceId: string,
+  file: FormDataEntryValue | null,
+  reasonValue: FormDataEntryValue | null,
+  user: { email: string; name: string; role: string },
+) {
+  if (user.role !== "Radicador" && user.role !== "Administrador") {
+    return Response.json({ error: "No tienes permiso para reemplazar este archivo." }, { status: 403 });
+  }
+  const reason = typeof reasonValue === "string" ? reasonValue.trim() : "";
+  if (!reason) return Response.json({ error: "Indica el motivo del reemplazo." }, { status: 400 });
+  if (!(file instanceof File) || file.size < 1 || file.size > maxFileSize) {
+    return Response.json({ error: "Adjunta el PDF de la factura (máximo 4 MB)." }, { status: 400 });
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (detectedContentType(bytes) !== "application/pdf") {
+    return Response.json({ error: "El archivo adjunto debe ser un PDF válido." }, { status: 415 });
+  }
+  const db = getDb();
+  const [invoice] = await db.select().from(invoiceRecords).where(and(
+    eq(invoiceRecords.id, invoiceId),
+    invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
+  )).limit(1);
+  if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
+  if (!invoice.sourceKey.startsWith("manual:")) {
+    return Response.json({ error: "Solo se pueden reemplazar archivos de facturas manuales." }, { status: 409 });
+  }
+  if (user.role === "Radicador" && invoice.currentRole !== "Radicador") {
+    return Response.json({ error: "Esta factura no está en tu bandeja." }, { status: 403 });
+  }
+  if ((user.role === "Radicador" && !["Nueva", "Devuelta"].includes(invoice.stage)) ||
+      (user.role === "Administrador" && !["Radicador", "Aprobador"].includes(invoice.currentRole))) {
+    return Response.json({ error: "La factura no está en una bandeja o estado válido para reemplazar el archivo." }, { status: 409 });
+  }
+  const [activeBatch] = await db.select({ invoiceId: paymentBatchItems.invoiceId }).from(paymentBatchItems).where(and(
+    eq(paymentBatchItems.invoiceId, invoiceId),
+    eq(paymentBatchItems.active, true),
+  )).limit(1);
+  if (invoice.workflowState.paymentBatchId || activeBatch) {
+    return Response.json({ error: "La factura pertenece a un lote de pago." }, { status: 409 });
+  }
+  const currentFiles = await db.select().from(invoiceFiles).where(and(
+    eq(invoiceFiles.invoiceId, invoiceId),
+    eq(invoiceFiles.fileKind, "pdf"),
+  ));
+  if (currentFiles.length !== 1) {
+    return Response.json({ error: "No se encontró un único PDF vigente para reemplazar." }, { status: 409 });
+  }
+  const previous = currentFiles[0];
+  const fileId = crypto.randomUUID();
+  const filename = `${fileId}-${safeFilename(file.name).replace(/\.pdf$/i, "")}.pdf`;
+  const storageFolder = previous.objectKey.split("/")[1] || invoiceId;
+  const objectKey = `invoices/${storageFolder}/${filename}`;
+  try {
+    await uploadDocument(objectKey, bytes, "application/pdf");
+  } catch (error) {
+    console.error("No se pudo confirmar la carga en SharePoint; verificar la ruta:", objectKey);
+    throw error;
+  }
+  try {
+    const now = new Date().toISOString();
+    const rows = await replaceInvoiceFileWithUpdateEventQuery({
+      id: fileId, invoiceId, filename, fileKind: "pdf", contentType: "application/pdf",
+      objectKey, size: bytes.byteLength,
+    }, previous.id, {
+      set: {
+        history: JSON.stringify([`${now} · ${user.name} (${user.role}) reemplazó ${previous.filename} · ${reason}`, ...parseHistory(invoice.history)]),
+        updatedAt: now,
+      },
+      where: and(
+        eq(invoiceRecords.updatedAt, invoice.updatedAt),
+        sql`coalesce(${invoiceRecords.workflowState}->>'paymentBatchId', '') = ''`,
+        sql`not exists (select 1 from ${paymentBatchItems} where ${paymentBatchItems.invoiceId} = ${invoiceRecords.id} and ${paymentBatchItems.active} = true)`,
+      ),
+      event: {
+        type: invoiceEventTypes.fileCorrection,
+        actor: { email: user.email, name: user.name, role: user.role },
+        fromStage: invoice.stage, toStage: invoice.stage, fromRole: invoice.currentRole, toRole: invoice.currentRole,
+        area: invoice.area || null, reason, occurredAt: new Date(now),
+        origin: user.role === "Administrador" ? "admin" : "aplicativo",
+        metadata: { previousFileId: previous.id, previousFilename: previous.filename, fileId, filename, contentType: "application/pdf", size: bytes.byteLength },
+      },
+    });
+    if (rows.length === 0) {
+      await cleanupUploadedFile(objectKey);
+      return Response.json({ error: "La factura cambió durante el reemplazo. Actualiza la página e inténtalo de nuevo." }, { status: 409 });
+    }
+    return Response.json({ id: fileId, filename, url: `/api/inbox/files/${fileId}` }, { status: 201 });
+  } catch (error) {
+    if (isRolledBackDatabaseError(error)) {
+      await cleanupUploadedFile(objectKey);
+    } else {
+      console.error("No se pudo confirmar el estado del archivo; verificar posible huérfano en SharePoint:", objectKey);
+    }
+    throw error;
   }
 }
 

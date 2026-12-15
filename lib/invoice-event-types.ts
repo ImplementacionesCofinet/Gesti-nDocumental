@@ -9,6 +9,7 @@ export const invoiceEventTypes = {
   comment: "comentario",
   documentUploaded: "documento_cargado",
   documentReplaced: "documento_reemplazado",
+  fileCorrection: "correccion_archivo",
   causation: "causacion",
   legalization: "legalizacion",
   sentToPaymentPreparation: "envio_preparacion_pago",

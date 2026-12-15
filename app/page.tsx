@@ -142,6 +142,9 @@ type Invoice = {
   sourceTime: string
   sourceFiles: string[]
   sourceFileUrls?: Record<string, string>
+  manualEntry?: boolean
+  hasActivePaymentBatch?: boolean
+  replacedPdfFiles?: Array<{ id: string; filename: string; url: string; replacedAt: string | null; reason: string | null }>
   supportFiles?: string[]
   supportFileUrls?: Record<string, string>
   pdfUrl?: string
@@ -621,6 +624,9 @@ export default function Home() {
   const [paymentProofDraft, setPaymentProofDraft] = useState("")
   const [paymentProofUpload, setPaymentProofUpload] = useState<File | null>(null)
   const [savingFile, setSavingFile] = useState(false)
+  const [replacementInvoiceId, setReplacementInvoiceId] = useState<string | null>(null)
+  const [replacementFile, setReplacementFile] = useState<File | null>(null)
+  const [replacementReason, setReplacementReason] = useState("")
   const [decisionMode, setDecisionMode] = useState<"return" | "returnToApprover" | "returnToAccounting" | "returnFromLegalizations" | "rejection" | null>(null)
   const [legalizationReturnTarget, setLegalizationReturnTarget] = useState<LegalizationReturnTarget | "">("")
   const [decisionReason, setDecisionReason] = useState("")
@@ -922,6 +928,34 @@ export default function Home() {
     const payload = (await response.json()) as { error?: string }
     if (!response.ok) throw new Error(payload.error || "No fue posible guardar el documento.")
     return hydratePersistedInvoices()
+  }
+
+  async function replaceInvoicePdf() {
+    if (!replacementInvoiceId || !replacementFile || !replacementReason.trim()) {
+      showToast("Selecciona un PDF e indica el motivo del reemplazo.", "error")
+      return
+    }
+    setSavingFile(true)
+    try {
+      const form = new FormData()
+      form.set("kind", "replace_pdf")
+      form.set("file", replacementFile)
+      form.set("reason", replacementReason.trim())
+      const response = await fetch(`/api/invoices/${encodeURIComponent(replacementInvoiceId)}/files`, {
+        method: "POST", body: form, cache: "no-store",
+      })
+      const payload = await response.json() as { error?: string }
+      if (!response.ok) throw new Error(payload.error || "No fue posible reemplazar el archivo.")
+      setReplacementInvoiceId(null)
+      setReplacementFile(null)
+      setReplacementReason("")
+      const refreshed = await hydratePersistedInvoices()
+      showToast(refreshed ? "Archivo reemplazado." : "Archivo reemplazado, pero no fue posible actualizar la bandeja.", refreshed ? "success" : "error")
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "No fue posible reemplazar el archivo.", "error")
+    } finally {
+      setSavingFile(false)
+    }
   }
 
   async function syncMailbox(silent = false): Promise<{ processed: number; rejected: number; skipped: number; errors: number } | null> {
@@ -2173,6 +2207,10 @@ export default function Home() {
 
   function renderDocuments(invoice: Invoice) {
     const isSupportDocument = /cuenta de cobro|documento soporte/i.test(invoice.documentType || "")
+    const canReplace = invoice.manualEntry && !invoice.hasActivePaymentBatch && (
+      (role === "Radicador" && invoice.currentRole === "Radicador" && ["Nueva", "Devuelta"].includes(invoice.stage)) ||
+      (role === "Administrador" && ["Radicador", "Aprobador"].includes(invoice.currentRole))
+    )
     const documents = [
       ...invoice.sourceFiles.map((name) => {
         const isPdf = name.toLowerCase().endsWith(".pdf")
@@ -2182,6 +2220,7 @@ export default function Home() {
           url: isPdf ? invoice.pdfUrl || invoice.sourceFileUrls?.[name] : isXml ? invoice.xmlUrl || invoice.sourceFileUrls?.[name] : invoice.supportFileUrls?.[name],
           label: isPdf ? (isSupportDocument ? "Cuenta de cobro o documento soporte en PDF" : "Factura original en PDF") : isXml ? "Archivo estructurado de la factura" : "Soporte adicional recibido",
           kind: isPdf ? "pdf" : isXml ? "xml" : "support",
+          replaceable: isPdf && canReplace,
         }
       }),
       ...(invoice.supportFiles ?? [])
@@ -2216,6 +2255,13 @@ export default function Home() {
               <p className="break-words text-sm font-medium text-[#36525a]">{document.name}</p>
               <p className="text-xs text-[#84959a]">{document.label}</p>
             </div>
+            {"replaceable" in document && document.replaceable === true && (
+              <Button type="button" variant="outline" onClick={() => {
+                setReplacementFile(null)
+                setReplacementReason("")
+                setReplacementInvoiceId(invoice.id)
+              }}>Reemplazar archivo</Button>
+            )}
             {document.url ? (
               <div className="flex shrink-0 items-center gap-3">
                 {/\.(pdf|png|jpe?g)$/i.test(document.name) && (
@@ -2232,6 +2278,18 @@ export default function Home() {
             ) : (
               <span className="shrink-0 text-xs text-[#9aabad]">No disponible</span>
             )}
+          </div>
+        ))}
+        {(invoice.replacedPdfFiles ?? []).map((file) => (
+          <div key={file.id} className="flex flex-wrap items-center gap-3 rounded-xl border border-[#e0ebeb] bg-[#fbfdfd] p-3">
+            <FileText className="size-4 text-[#84959a]" />
+            <div className="min-w-0 flex-1">
+              <p className="break-words text-sm font-medium text-[#36525a]">{file.filename}</p>
+              <p className="text-xs text-[#84959a]">Reemplazado{file.replacedAt ? ` · ${new Date(file.replacedAt).toLocaleString("es-CO", { timeZone: "America/Bogota" })}` : ""}</p>
+              {file.reason && <p className="break-words text-xs text-[#557079]">Motivo: {file.reason}</p>}
+            </div>
+            <a href={file.url} target="_blank" rel="noreferrer" className="text-xs font-semibold text-[#147c70] hover:underline">Ver</a>
+            <a href={file.url} download className="text-xs font-semibold text-[#147c70] hover:underline">Descargar</a>
           </div>
         ))}
       </div>
@@ -3312,6 +3370,29 @@ export default function Home() {
           onSave={saveInvoiceDraft}
         />
       )}
+      <Dialog open={replacementInvoiceId !== null} onOpenChange={(open) => {
+        if (!open && !savingFile) {
+          setReplacementInvoiceId(null)
+          setReplacementFile(null)
+          setReplacementReason("")
+        }
+      }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Reemplazar archivo</DialogTitle>
+            <DialogDescription>Selecciona un PDF de hasta 4 MB e indica el motivo. El archivo anterior se conservará.</DialogDescription>
+          </DialogHeader>
+          <label className="text-sm font-semibold">Archivo PDF
+            <Input type="file" accept="application/pdf,.pdf" onChange={(event) => setReplacementFile(event.target.files?.[0] ?? null)} />
+          </label>
+          <label className="text-sm font-semibold">Motivo
+            <Textarea value={replacementReason} onChange={(event) => setReplacementReason(event.target.value)} />
+          </label>
+          <Button type="button" disabled={savingFile || !replacementFile || !replacementReason.trim()} onClick={() => void replaceInvoicePdf()}>
+            {savingFile ? "Guardando…" : "Reemplazar archivo"}
+          </Button>
+        </DialogContent>
+      </Dialog>
       {moveInvoiceModal?.open && (
         <Dialog open={moveInvoiceModal.open} onOpenChange={(open) => !open && setMoveInvoiceModal({ open: false, invoiceId: "" })}>
           <DialogContent className="max-w-2xl">

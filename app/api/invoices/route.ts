@@ -5,7 +5,7 @@ import { isDocumentStorageConfigured, uploadDocument } from "@/lib/document-stor
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
 import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
-import { invoiceFiles, invoiceRecords } from "@/db/schema";
+import { invoiceEvents, invoiceFiles, invoiceRecords, paymentBatchItems } from "@/db/schema";
 import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { normalizeNit } from "@/lib/dian-identifiers";
@@ -45,7 +45,7 @@ export async function GET() {
   try {
     const db = getDb();
     const approverArea = user.role === "Aprobador" ? await areasForEmail(user.email) : [];
-    const [rows, fileRows] = await Promise.all([
+    const [rows, fileRows, replacementEvents, activeBatchItems] = await Promise.all([
       (user.role === "Administrador" || user.role === "Consulta global" || user.role === "Dirección contable"
         ? db.select().from(invoiceRecords).where(and(
             invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
@@ -92,8 +92,17 @@ export async function GET() {
             )))
         .orderBy(desc(invoiceRecords.receivedAt)),
       db.select().from(invoiceFiles),
+      db.select({
+        invoiceId: invoiceEvents.invoiceId,
+        occurredAt: invoiceEvents.occurredAt,
+        reason: invoiceEvents.reason,
+        metadata: invoiceEvents.metadata,
+      }).from(invoiceEvents).where(eq(invoiceEvents.eventType, invoiceEventTypes.fileCorrection)),
+      db.select({ invoiceId: paymentBatchItems.invoiceId }).from(paymentBatchItems).where(eq(paymentBatchItems.active, true)),
     ]);
 
+    const activeBatchInvoiceIds = new Set(activeBatchItems.map((item) => item.invoiceId));
+    const replacementsByFileId = new Map(replacementEvents.map((event) => [event.metadata.previousFileId, event]));
     const filesByInvoice = new Map<string, InvoiceFileRow[]>();
     for (const file of fileRows) {
       const files = filesByInvoice.get(file.invoiceId) ?? [];
@@ -143,6 +152,16 @@ export async function GET() {
       const paymentProofFile = files.find((file) => file.fileKind === "payment_proof" && file.id === row.workflowState.paymentProof);
       const pdfFile = sourceFiles.find((file) => file.fileKind === "pdf");
       const xmlFile = sourceFiles.find((file) => file.fileKind === "xml");
+      const replacedPdfFiles = files.filter((file) => file.fileKind === "replaced_pdf").map((file) => {
+        const event = replacementsByFileId.get(file.id);
+        return {
+          id: file.id,
+          filename: file.filename,
+          url: `/api/inbox/files/${file.id}`,
+          replacedAt: event?.occurredAt.toISOString() ?? null,
+          reason: event?.reason ?? null,
+        };
+      });
 
       return {
         ...row.workflowState,
@@ -174,7 +193,10 @@ export async function GET() {
         relatedDocumentReference: row.relatedDocumentReference ?? undefined,
         documentReason: row.documentReason ?? undefined,
         description: row.description,
-        attachments: files.length,
+        attachments: files.filter((file) => file.fileKind !== "replaced_pdf").length,
+        manualEntry: row.sourceKey.startsWith("manual:"),
+        hasActivePaymentBatch: Boolean(row.workflowState.paymentBatchId) || activeBatchInvoiceIds.has(row.id),
+        replacedPdfFiles,
         sourceTime: row.mailbox === "Registro manual"
           ? "Registro manual por Radicador"
           : row.mailbox.startsWith("Registro manual por ")
