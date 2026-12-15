@@ -22,6 +22,11 @@ test("distingue raíz y documentos embebidos sin omitir facturas válidas", () =
 })
 
 let zipBytes
+let messagesByFolder = {
+  inbox: [{ id: "message", receivedDateTime: "2026-12-11T00:00:00Z", hasAttachments: true }],
+  junkemail: [],
+}
+const attachmentRequests = []
 const invoices = []
 const uploaded = []
 const ingestions = []
@@ -57,6 +62,7 @@ mock.module(new URL("../db/index.ts", import.meta.url), {
         }),
       }),
       insert: () => ({ values: async (values) => ingestions.push(values) }),
+      update: () => ({ set: () => ({ where: () => ({ returning: async () => [] }) }) }),
     }),
   },
 })
@@ -68,11 +74,17 @@ Object.assign(process.env, {
   GRAPH_CLIENT_ID: "test",
   GRAPH_CLIENT_SECRET: "test",
   DATABASE_URL: "postgresql://test:test@localhost/test",
+  INBOX_EXCLUDED_SENDERS: "auxiliar.contable@cofinet.com.au, segundo@example.test",
+  OWN_COMPANY_NIT: "901.373.083-9",
 })
 globalThis.fetch = async (input) => {
   const url = String(input)
-  if (url.includes("/mailFolders/inbox/")) return Response.json({ value: [{ id: "message", receivedDateTime: "2026-12-11T00:00:00Z", hasAttachments: true }] })
-  if (url.includes("/mailFolders/junkemail/")) return Response.json({ value: [] })
+  if (url.includes("/mailFolders/inbox/")) {
+    assert.ok(new URL(url).searchParams.get("$select").split(",").includes("from"))
+    return Response.json({ value: messagesByFolder.inbox })
+  }
+  if (url.includes("/mailFolders/junkemail/")) return Response.json({ value: messagesByFolder.junkemail })
+  if (url.includes("/attachments")) attachmentRequests.push(url)
   if (url.includes("/attachments/attachment")) return Response.json({ id: "attachment", name: "archivo.zip", contentBytes: Buffer.from(zipBytes).toString("base64") })
   if (url.includes("/attachments?")) return Response.json({ value: [{ id: "attachment", name: "archivo.zip" }] })
   throw new Error(`Llamada de prueba inesperada: ${url}`)
@@ -100,6 +112,79 @@ test("el buzón radica AttachedDocument con factura y validación DIAN, pero omi
       assert.equal(invoices[0].values.supplierNit, "1094728686")
       assert.equal(invoices[0].event.type, "radicacion")
     }
+  }
+})
+
+test("excluye remitentes configurados en ambas carpetas antes de consultar adjuntos", async () => {
+  const message = (id, from) => ({
+    id, receivedDateTime: "2026-12-11T00:00:00Z", hasAttachments: true, from,
+  })
+  messagesByFolder = {
+    inbox: [
+      message("excluido-entrada", { emailAddress: { address: "  AUXILIAR.CONTABLE@COFINET.COM.AU " } }),
+      message("otro", { emailAddress: { address: "otro.auxiliar.contable@cofinet.com.au" } }),
+    ],
+    junkemail: [
+      message("excluido-no-deseado", { emailAddress: { address: "segundo@example.test" } }),
+      message("sin-remitente", null),
+    ],
+  }
+  zipBytes = zipSync({ "documento.xml": strToU8(invoiceXml), "documento.pdf": strToU8("%PDF-1.4") })
+  invoices.length = 0
+  uploaded.length = 0
+  ingestions.length = 0
+  attachmentRequests.length = 0
+
+  const response = await POST(new Request("http://localhost/api/inbox/sync", { method: "POST" }))
+  const result = await response.json()
+  assert.equal(response.status, 200)
+  assert.deepEqual(result.errors, [])
+  assert.equal(result.scannedMessages, 4)
+  assert.equal(result.processed, 2)
+  assert.equal(result.excludedSenderMessages, 2)
+  assert.equal(invoices.length, 2)
+  assert.equal(uploaded.length, 4)
+  assert.equal(ingestions.length, 2)
+  assert.ok(attachmentRequests.some((url) => url.includes("/messages/otro/")))
+  assert.ok(attachmentRequests.some((url) => url.includes("/messages/sin-remitente/")))
+  assert.ok(attachmentRequests.every((url) => !url.includes("/messages/excluido-")))
+})
+
+test("omite el XML de NIT propio antes de crear factura o subir archivos", async () => {
+  messagesByFolder = {
+    inbox: [{ id: "venta-propia", receivedDateTime: "2026-12-11T00:00:00Z", hasAttachments: true, from: { emailAddress: { address: "otro@example.test" } } }],
+    junkemail: [],
+  }
+  const ownXml = invoiceXml.replace("<CompanyID>1094728686</CompanyID>", "<CompanyID>901.373.083-9</CompanyID>")
+  for (const withPdf of [true, false]) {
+    zipBytes = zipSync({
+      "documento.xml": strToU8(ownXml),
+      ...(withPdf ? { "documento.pdf": strToU8("%PDF-1.4") } : {}),
+    })
+    invoices.length = 0
+    uploaded.length = 0
+    ingestions.length = 0
+    const response = await POST(new Request("http://localhost/api/inbox/sync", { method: "POST" }))
+    const result = await response.json()
+    assert.equal(response.status, 200)
+    assert.equal(result.ownNitAttachments, 1)
+    assert.equal(result.processed, 0)
+    assert.deepEqual(result.errors, [])
+    assert.equal(invoices.length, 0)
+    assert.equal(uploaded.length, 0)
+    assert.equal(ingestions[0].status, "skipped")
+  }
+})
+
+test("rechaza la sincronización si falta el NIT propio", async () => {
+  const ownNit = process.env.OWN_COMPANY_NIT
+  delete process.env.OWN_COMPANY_NIT
+  try {
+    const response = await POST(new Request("http://localhost/api/inbox/sync", { method: "POST" }))
+    assert.equal(response.status, 503)
+    assert.match((await response.json()).error, /OWN_COMPANY_NIT/)
+  } finally {
+    process.env.OWN_COMPANY_NIT = ownNit
   }
 })
 

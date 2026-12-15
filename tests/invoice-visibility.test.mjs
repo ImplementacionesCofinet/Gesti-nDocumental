@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 
-const { invoiceStartDate, isInvoiceReceivedOnOrAfterStartDate } = await import("../lib/invoice-visibility.ts")
+const { invoiceStartDate, isInvoiceReceivedOnOrAfterStartDate, isInvoiceVisible } = await import("../lib/invoice-visibility.ts")
 
 test("el inicio es inclusivo para fechas locales y respeta el corte de medianoche de Colombia", () => {
   assert.equal(invoiceStartDate, "2026-12-01")
@@ -13,4 +13,10 @@ test("el inicio es inclusivo para fechas locales y respeta el corte de medianoch
 
 test("fechas de recepción inválidas no se muestran", () => {
   assert.equal(isInvoiceReceivedOnOrAfterStartDate("fecha inválida"), false)
+})
+
+test("una factura marcada como venta propia no es visible", () => {
+  assert.equal(isInvoiceVisible("2026-12-01", { ownCompanyInvoiceExclusion: { operationId: "test" } }), false)
+  assert.equal(isInvoiceVisible("2026-12-01", {}), true)
+  assert.equal(isInvoiceVisible("2026-11-30", {}), false)
 })

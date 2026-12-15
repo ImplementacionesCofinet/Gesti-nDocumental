@@ -1,4 +1,4 @@
-import { sql, type SQLWrapper } from "drizzle-orm";
+import { and, sql, type SQLWrapper } from "drizzle-orm";
 
 export const invoiceStartDate = process.env.INVOICE_MAILBOX_START_DATE?.trim() || "2026-12-01";
 
@@ -34,4 +34,15 @@ export function isInvoiceReceivedOnOrAfterStartDate(receivedAt: string) {
   }
   const timestamp = Date.parse(receivedAt);
   return Number.isFinite(timestamp) && timestamp >= startDateValue.getTime();
+}
+
+export function invoiceIsVisible(receivedAt: SQLWrapper, workflowState: SQLWrapper) {
+  return and(
+    invoiceReceivedOnOrAfterStartDate(receivedAt),
+    sql`NOT (${workflowState} ? 'ownCompanyInvoiceExclusion')`,
+  );
+}
+
+export function isInvoiceVisible(receivedAt: string, workflowState: Record<string, unknown>) {
+  return isInvoiceReceivedOnOrAfterStartDate(receivedAt) && !Object.hasOwn(workflowState, "ownCompanyInvoiceExclusion");
 }

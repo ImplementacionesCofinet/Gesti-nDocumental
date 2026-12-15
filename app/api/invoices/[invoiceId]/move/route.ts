@@ -10,7 +10,7 @@ import {
   workflowNotifications,
 } from "@/db/schema";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
-import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
+import { invoiceIsVisible } from "@/lib/invoice-visibility";
 import { updateInvoiceWithEvent } from "@/lib/invoice-events";
 import { activeManagedUserRoles, rolesForEmail } from "@/lib/app-users";
 
@@ -94,7 +94,7 @@ export async function POST(
       .from(invoiceRecords)
       .where(and(
         eq(invoiceRecords.id, invoiceId),
-        invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+        invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
       ))
       .limit(1);
 

@@ -15,6 +15,8 @@ import { inspectReceivedDocument } from "@/lib/received-document-xml";
 import { documentCounters, ingestionMessages, invoiceFiles, invoiceRecords } from "@/db/schema";
 
 const expectedRecipientNit = "901373083";
+const defaultExcludedSenders = "auxiliar.contable@cofinet.com.au";
+const ownNitSkipPrefix = "Factura omitida: NIT emisor propio ";
 
 async function registerUploadedInboxFile(
   values: Parameters<typeof insertInvoiceFileWithEventQuery>[0],
@@ -33,6 +35,7 @@ type GraphMessage = {
   subject?: string;
   receivedDateTime: string;
   hasAttachments?: boolean;
+  from?: { emailAddress?: { address?: string } } | null;
 };
 
 type GraphMessagesPage = {
@@ -89,6 +92,9 @@ function configuration() {
     clientId: process.env.GRAPH_CLIENT_ID?.trim() || "",
     clientSecret: process.env.GRAPH_CLIENT_SECRET?.trim() || "",
     mailboxStartDate: invoiceStartDate,
+    excludedSenders: new Set((process.env.INBOX_EXCLUDED_SENDERS ?? defaultExcludedSenders)
+      .split(",").map((sender) => sender.trim().toLowerCase()).filter(Boolean)),
+    ownCompanyNit: normalizeNit(process.env.OWN_COMPANY_NIT ?? ""),
   };
 }
 
@@ -326,6 +332,7 @@ async function ingestZip(
   attachment: GraphAttachment,
   message: GraphMessage,
   mailbox: string,
+  ownCompanyNit: string,
 ): Promise<IngestionResult> {
   const entries = unzipSync(normalizeZip64EntryHeaders(bytes));
   const files = Object.entries(entries)
@@ -348,8 +355,13 @@ async function ingestZip(
     await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo.zip", "skipped", reason, null);
     return { status: "skipped", reason };
   }
-  if (!pdfFile) throw new Error("El ZIP de una factura electrónica debe contener al menos un PDF y un XML.");
   const parsed = parseInvoice(document.inspection.invoiceXml ?? document.xml);
+  if (parsed.supplierNit === ownCompanyNit) {
+    const reason = `${ownNitSkipPrefix}${ownCompanyNit}.`;
+    await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo.zip", "skipped", reason, null);
+    return { status: "skipped", reason };
+  }
+  if (!pdfFile) throw new Error("El ZIP de una factura electrónica debe contener al menos un PDF y un XML.");
 
   const db = getDb();
   const sourceKey = sourceKeyFor(parsed);
@@ -638,10 +650,10 @@ export async function GET(request: Request) {
   const user = await requireApiUser();
   if (user instanceof Response) return user;
 
-  const { mailbox, tenantId, clientId, clientSecret } = configuration();
+  const { mailbox, tenantId, clientId, clientSecret, ownCompanyNit } = configuration();
   return Response.json({
     mailbox,
-    configured: Boolean(mailbox && tenantId && clientId && clientSecret),
+    configured: Boolean(mailbox && tenantId && clientId && clientSecret && /^\d+$/.test(ownCompanyNit)),
     provider: "Microsoft Graph",
     automaticReviewSeconds: 60,
   });
@@ -653,7 +665,7 @@ export async function POST(request: Request) {
     if (user instanceof Response) return user;
   }
 
-  const { mailbox, tenantId, clientId, clientSecret } = configuration();
+  const { mailbox, tenantId, clientId, clientSecret, excludedSenders, ownCompanyNit } = configuration();
   if (!mailbox || !tenantId || !clientId || !clientSecret) {
     return Response.json(
       {
@@ -666,6 +678,9 @@ export async function POST(request: Request) {
   }
   if (!process.env.DATABASE_URL || !isDocumentStorageConfigured()) {
     return Response.json({ error: "El almacenamiento permanente del aplicativo aún no está disponible.", mailbox }, { status: 503 });
+  }
+  if (!/^\d+$/.test(ownCompanyNit)) {
+    return Response.json({ error: "Configura OWN_COMPANY_NIT con el NIT propio válido antes de sincronizar.", mailbox }, { status: 503 });
   }
 
   try {
@@ -680,6 +695,8 @@ export async function POST(request: Request) {
     let rejected = 0;
     let skipped = 0;
     let omittedApplicationResponses = 0;
+    let excludedSenderMessages = 0;
+    let ownNitAttachments = 0;
     let scannedMessages = 0;
     const errors: string[] = [];
 
@@ -688,11 +705,15 @@ export async function POST(request: Request) {
       { graphId: "junkemail", label: "Correo no deseado" },
     ];
     for (const folder of folders) {
-      let nextUrl: string | undefined = `${base}/mailFolders/${folder.graphId}/messages?$select=id,subject,receivedDateTime,hasAttachments&$top=100`;
+      let nextUrl: string | undefined = `${base}/mailFolders/${folder.graphId}/messages?$select=id,subject,receivedDateTime,hasAttachments,from&$top=100`;
       while (nextUrl) {
         const page: GraphMessagesPage = await graphJson<GraphMessagesPage>(nextUrl, token);
         for (const message of page.value || []) {
           scannedMessages += 1;
+          if (excludedSenders.has(message.from?.emailAddress?.address?.trim().toLowerCase() ?? "")) {
+            excludedSenderMessages += 1;
+            continue;
+          }
           const receivedTime = Date.parse(message.receivedDateTime);
           if (Number.isFinite(receivedTime) && receivedTime < cutoffTime) continue;
           if (!Number.isFinite(receivedTime) || message.hasAttachments === false) continue;
@@ -733,7 +754,11 @@ export async function POST(request: Request) {
               skipped += 1;
               continue;
             }
-            if (previous?.status === "skipped") {
+            if (previous?.status === "skipped" && previous.errorMessage === `${ownNitSkipPrefix}${ownCompanyNit}.`) {
+              ownNitAttachments += 1;
+              continue;
+            }
+            if (previous?.status === "skipped" && !previous.errorMessage?.startsWith(ownNitSkipPrefix)) {
               skipped += 1;
               omittedApplicationResponses += 1;
               continue;
@@ -767,7 +792,7 @@ export async function POST(request: Request) {
               const bytes = decodeBase64(fullAttachment.contentBytes);
               let result: IngestionResult;
               if (isZip) {
-                result = await ingestZip(bytes, attachment, message, mailbox);
+                result = await ingestZip(bytes, attachment, message, mailbox, ownCompanyNit);
               } else if (supportMetadata) {
                 result = await ingestSupport(
                   [{ name: attachment.name || "cuenta-de-cobro.pdf", content: bytes, kind: "pdf" }],
@@ -781,8 +806,11 @@ export async function POST(request: Request) {
               }
               if (result.status === "rejected") rejected += 1;
               else if (result.status === "skipped") {
-                skipped += 1;
-                omittedApplicationResponses += 1;
+                if (result.reason.startsWith(ownNitSkipPrefix)) ownNitAttachments += 1;
+                else {
+                  skipped += 1;
+                  omittedApplicationResponses += 1;
+                }
               }
               else processed += 1;
             } catch (error) {
@@ -800,6 +828,7 @@ export async function POST(request: Request) {
       }
     }
 
+    console.info("Sincronización del buzón: omisiones por remitente y NIT propio", { excludedSenderMessages, ownNitAttachments });
     return Response.json({
       mailbox,
       scannedMessages,
@@ -807,6 +836,8 @@ export async function POST(request: Request) {
       rejected,
       skipped,
       omittedApplicationResponses,
+      excludedSenderMessages,
+      ownNitAttachments,
       errors,
       scannedFolders: folders.map((folder) => folder.label),
       synchronizedAt: new Date().toISOString(),

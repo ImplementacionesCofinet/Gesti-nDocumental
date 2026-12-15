@@ -9,7 +9,7 @@ import { invoiceFiles, invoiceRecords } from "@/db/schema";
 import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { normalizeNit } from "@/lib/dian-identifiers";
-import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
+import { invoiceIsVisible } from "@/lib/invoice-visibility";
 
 type InvoiceFileRow = typeof invoiceFiles.$inferSelect;
 const acceptedDocumentTypes = [
@@ -48,13 +48,13 @@ export async function GET() {
     const [rows, fileRows] = await Promise.all([
       (user.role === "Administrador" || user.role === "Consulta global" || user.role === "Dirección contable"
         ? db.select().from(invoiceRecords).where(and(
-            invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+            invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
             notLike(invoiceRecords.sourceKey, "pdf:%"),
             inArray(invoiceRecords.documentType, acceptedDocumentTypes),
           ))
         : user.role === "Aprobador"
           ? db.select().from(invoiceRecords).where(and(
-              invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+              invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
               notLike(invoiceRecords.sourceKey, "pdf:%"),
               inArray(invoiceRecords.documentType, acceptedDocumentTypes),
               or(
@@ -83,7 +83,7 @@ export async function GET() {
               ),
             ))
           : db.select().from(invoiceRecords).where(and(
-              invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+              invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
               globalArchiveRoles.includes(user.role as (typeof globalArchiveRoles)[number])
                 ? or(eq(invoiceRecords.currentRole, user.role), eq(invoiceRecords.stage, "Archivada"))
                 : eq(invoiceRecords.currentRole, user.role),

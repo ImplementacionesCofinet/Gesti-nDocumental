@@ -5,7 +5,7 @@ import { downloadDocument } from "@/lib/document-storage";
 import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
 import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
-import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
+import { invoiceIsVisible } from "@/lib/invoice-visibility";
 
 const globalArchiveRoles = new Set(["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"]);
 const globalReadRoles = new Set(["Administrador", "Consulta global", "Dirección contable"]);
@@ -29,7 +29,7 @@ export async function GET(
     if (!file) return Response.json({ error: "Archivo no encontrado." }, { status: 404 });
     const [invoice] = await db.select().from(invoiceRecords).where(and(
       eq(invoiceRecords.id, file.invoiceId),
-      invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+      invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
     )).limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
     const canViewGlobalArchive = globalArchiveRoles.has(user.role) && invoice.stage === "Archivada";

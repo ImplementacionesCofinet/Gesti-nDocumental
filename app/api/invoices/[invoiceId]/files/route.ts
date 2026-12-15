@@ -7,7 +7,7 @@ import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { insertInvoiceFileWithUpdateEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { isRolledBackDatabaseError } from "@/lib/db-errors";
-import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
+import { invoiceIsVisible } from "@/lib/invoice-visibility";
 
 const maxFileSize = 4 * 1024 * 1024;
 
@@ -70,7 +70,7 @@ export async function POST(
     const db = getDb();
     const [invoice] = await db.select().from(invoiceRecords).where(and(
       eq(invoiceRecords.id, invoiceId),
-      invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+      invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
     )).limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
     if (invoice.stage === "Archivada" && user.role !== "Administrador") {

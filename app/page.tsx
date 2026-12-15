@@ -937,6 +937,8 @@ export default function Home() {
         rejected?: number
         skipped?: number
         omittedApplicationResponses?: number
+        excludedSenderMessages?: number
+        ownNitAttachments?: number
         errors?: string[]
         scannedFolders?: string[]
         synchronizedAt?: string
@@ -952,12 +954,14 @@ export default function Home() {
       const rejected = payload.rejected ?? 0
       const skipped = payload.skipped ?? 0
       const omittedApplicationResponses = payload.omittedApplicationResponses ?? 0
+      const excludedSenderMessages = payload.excludedSenderMessages ?? 0
+      const ownNitAttachments = payload.ownNitAttachments ?? 0
       const errors = payload.errors ?? []
       const scannedFolders = payload.scannedFolders?.join(" y ") || "Bandeja de entrada y Correo no deseado"
       setMailboxState({
         mailbox: payload.mailbox || "No configurado",
         configured: true,
-        message: `Se revisaron ${scannedFolders}. ${processed} factura${processed === 1 ? "" : "s"} nueva${processed === 1 ? "" : "s"}, ${skipped - omittedApplicationResponses} ya registrada${skipped - omittedApplicationResponses === 1 ? "" : "s"}${omittedApplicationResponses ? `, ${omittedApplicationResponses} ApplicationResponse omitido${omittedApplicationResponses === 1 ? "" : "s"}` : ""}${rejected ? ` y ${rejected} rechazada${rejected === 1 ? "" : "s"} por NIT o formato` : ""}.${errors.length ? ` No se pudieron procesar: ${errors.join(" · ")}` : ""}`,
+        message: `Se revisaron ${scannedFolders}. ${processed} factura${processed === 1 ? "" : "s"} nueva${processed === 1 ? "" : "s"}, ${skipped - omittedApplicationResponses} ya registrada${skipped - omittedApplicationResponses === 1 ? "" : "s"}${omittedApplicationResponses ? `, ${omittedApplicationResponses} ApplicationResponse omitido${omittedApplicationResponses === 1 ? "" : "s"}` : ""}${rejected ? ` y ${rejected} rechazada${rejected === 1 ? "" : "s"} por NIT o formato` : ""}. Correos omitidos por remitente: ${excludedSenderMessages}; adjuntos omitidos por NIT propio: ${ownNitAttachments}.${errors.length ? ` No se pudieron procesar: ${errors.join(" · ")}` : ""}`,
         lastSyncAt: payload.synchronizedAt || new Date().toISOString(),
       })
       if (!silent) showToast(!refreshed ? "El buzón se revisó, pero no fue posible actualizar la bandeja." : errors.length ? "Algunos documentos del buzón no pudieron procesarse." : "Buzón sincronizado correctamente.", !refreshed || errors.length ? "error" : "success")

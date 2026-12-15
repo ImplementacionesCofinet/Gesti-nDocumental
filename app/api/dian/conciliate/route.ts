@@ -6,7 +6,7 @@ import { databaseErrorCode } from "@/lib/db-errors"
 import { readDianWorkbook, type DianRow } from "@/lib/dian-xlsx"
 import { invoiceEventTypes } from "@/lib/invoice-event-types"
 import { isApplicationResponse, isSupportedDianDocument, normalizeNit } from "@/lib/dian-identifiers"
-import { isInvoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility"
+import { isInvoiceReceivedOnOrAfterStartDate, isInvoiceVisible } from "@/lib/invoice-visibility"
 
 const expectedRecipientNit = "901373083"
 
@@ -93,7 +93,7 @@ export async function POST(request: Request) {
       const cufeMatch = row.cufe ? byCufe.get(row.cufe.trim().toLowerCase()) : undefined
       const documentMatch = bySupplierDocument.get(invoiceKey(row.supplierNit, row.prefix, row.folio))
       const match = cufeMatch ?? documentMatch
-      if (match && !isInvoiceReceivedOnOrAfterStartDate(match.receivedAt)) continue
+      if (match && !isInvoiceVisible(match.receivedAt, match.workflowState)) continue
       visibleRowCount += 1
       if (match) {
         if (!reportEvents.has(match.id)) reportEvents.set(match.id, {

@@ -2,7 +2,7 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { invoiceRecords, workflowNotifications } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
-import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
+import { invoiceIsVisible } from "@/lib/invoice-visibility";
 
 export async function GET() {
   const user = await requireApiUser();
@@ -18,7 +18,7 @@ export async function GET() {
         sql`EXISTS (
           SELECT 1 FROM ${invoiceRecords}
           WHERE ${invoiceRecords.id} = ${workflowNotifications.invoiceId}
-            AND ${invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt)}
+            AND ${invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState)}
         )`,
       ))
       .orderBy(desc(workflowNotifications.createdAt))

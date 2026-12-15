@@ -3,7 +3,7 @@ import { getDb } from "@/db";
 import { invoiceEvents, invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
-import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
+import { invoiceIsVisible } from "@/lib/invoice-visibility";
 
 const archiveRoles = new Set([
   "Contabilidad",
@@ -25,7 +25,7 @@ export async function GET(
     const [invoice] = await db.select().from(invoiceRecords)
       .where(and(
         eq(invoiceRecords.id, invoiceId),
-        invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+        invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
       ))
       .limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });

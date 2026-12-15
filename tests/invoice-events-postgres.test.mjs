@@ -113,6 +113,7 @@ if (!connectionString) {
     GRAPH_TENANT_ID: "test",
     GRAPH_CLIENT_ID: "test",
     GRAPH_CLIENT_SECRET: "test",
+    OWN_COMPANY_NIT: "901373083",
   })
   const { POST: createInvoice } = await import("../app/api/invoices/route.ts")
   const { POST: uploadFile } = await import("../app/api/invoices/[invoiceId]/files/route.ts")
@@ -429,6 +430,81 @@ if (!connectionString) {
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_files WHERE id = 'prelaunch-causation-pdf'")).rows[0].n, 1)
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = 'prelaunch-invoice'")).rows[0].n, 2)
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM dian_report_confirmations WHERE invoice_id = 'prelaunch-invoice'")).rows[0].n, 1)
+  })
+
+  test("SQL de ventas propias protege conflictos, registra eventos y revierte una factura", async () => {
+    const ownNit = "888777666"
+    await pool.query(`INSERT INTO invoice_records
+      (id, source_key, number, folio, supplier, supplier_nit, received_at, recipient_name, recipient_nit, mailbox, source_message_id, source_attachment_id, stage, "current_role", workflow_state)
+      VALUES
+      ('vp-normal', 'vp-normal', 'VP-1', '1', 'Propio', '888.777.666-1', '2026-12-10', 'Receptor', '1', 'test', '1', '1', 'Nueva', 'Radicador', '{"comments":[{"text":"nota"}],"dato":"conservar"}'),
+      ('vp-lote', 'vp-lote', 'VP-2', '2', 'Propio', '888777666', '2026-12-10', 'Receptor', '1', 'test', '2', '2', 'En revisión', 'Aprobación de pago', '{}'),
+      ('vp-workflow', 'vp-workflow', 'VP-3', '3', 'Propio', '888777666', '2026-12-10', 'Receptor', '1', 'test', '3', '3', 'Nueva', 'Radicador', '{"paymentBatchId":"lote"}'),
+      ('vp-tesoreria', 'vp-tesoreria', 'VP-4', '4', 'Propio', '888777666', '2026-12-10', 'Receptor', '1', 'test', '4', '4', 'En revisión', 'Tesorería', '{}'),
+      ('vp-archivada', 'vp-archivada', 'VP-5', '5', 'Propio', '888777666', '2026-12-10', 'Receptor', '1', 'test', '5', '5', 'Archivada', 'Contabilidad', '{}'),
+      ('vp-otro', 'vp-otro', 'VP-6', '6', 'Otro', '888777667', '2026-12-10', 'Receptor', '1', 'test', '6', '6', 'Nueva', 'Radicador', '{}')`)
+    await pool.query(`INSERT INTO payment_batches (id, payment_date, created_by) VALUES ('vp-batch', '2026-12-15', 'test')`)
+    await pool.query(`INSERT INTO payment_batch_items (batch_id, invoice_id, active) VALUES ('vp-batch', 'vp-lote', true)`)
+    await pool.query(`INSERT INTO invoice_files (id, invoice_id, filename, file_kind, content_type, object_key, size)
+      VALUES ('vp-pdf', 'vp-normal', 'factura.pdf', 'pdf', 'application/pdf', 'test/vp.pdf', 12)`)
+    const readSql = async (name) => readFile(new URL(`../docs/ajustes-dic-2026/${name}`, import.meta.url), "utf8")
+    const query = (await readSql("ventas-propias-consulta.sql")).replaceAll("REEMPLAZAR_NIT", ownNit)
+    const hide = (await readSql("ventas-propias-ocultar.sql")).replaceAll("REEMPLAZAR_NIT", ownNit)
+    const before = await pool.query(query)
+    assert.equal(before.rows.length, 5)
+    assert.equal(before.rows.filter((row) => row.clasificacion === "CONFLICTO").length, 4)
+    assert.equal(before.rows.find((row) => row.id === "vp-normal").comentarios, 1)
+    assert.equal(Number(before.rows.find((row) => row.id === "vp-normal").archivos), 1)
+    await pool.query(`CREATE FUNCTION test_fail_own_exclusion() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.motivo_comentario = 'Factura de venta propia excluida' THEN RAISE EXCEPTION 'fallo de prueba'; END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER test_fail_own_exclusion BEFORE INSERT ON factura_eventos
+        FOR EACH ROW EXECUTE FUNCTION test_fail_own_exclusion()`)
+    const connection = await pool.connect()
+    try {
+      await assert.rejects(connection.query(hide), /fallo de prueba/)
+      await connection.query("ROLLBACK")
+      assert.equal((await pool.query(query)).rows.find((row) => row.id === "vp-normal").clasificacion, "CANDIDATA")
+    } finally {
+      connection.release()
+      await pool.query("DROP TRIGGER test_fail_own_exclusion ON factura_eventos; DROP FUNCTION test_fail_own_exclusion()")
+    }
+    await pool.query(hide)
+    const after = await pool.query(query)
+    assert.equal(after.rows.find((row) => row.id === "vp-normal").clasificacion, "YA OCULTA")
+    assert.equal(Number(after.rows.find((row) => row.id === "vp-normal").eventos_ocultacion_actual), 1)
+    assert.equal(after.rows.filter((row) => row.clasificacion === "CONFLICTO").length, 4)
+    await pool.query(hide)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = 'vp-normal'")).rows[0].n, 1)
+
+    actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+    const list = await listInvoices()
+    const ids = (await list.json()).invoices.map((invoice) => invoice.id)
+    assert.equal(ids.includes("vp-normal"), false)
+    assert.equal(ids.includes("vp-otro"), true)
+    const file = await downloadInvoiceFile(new Request("http://localhost/api/inbox/files/vp-pdf"), {
+      params: Promise.resolve({ fileId: "vp-pdf" }),
+    })
+    assert.equal(file.status, 404)
+    const duplicate = manualForm("VP-1")
+    duplicate.set("folio", "1")
+    duplicate.set("supplierNit", ownNit)
+    const duplicateResponse = await createInvoice(new Request("http://localhost/api/invoices", { method: "POST", body: duplicate }))
+    assert.equal(duplicateResponse.status, 409)
+
+    const operation = after.rows.find((row) => row.id === "vp-normal").ocultacion.operationId
+    const reverse = (await readSql("ventas-propias-revertir.sql"))
+      .replaceAll("REEMPLAZAR_ID_FACTURA", "vp-normal").replaceAll("REEMPLAZAR_ID_OPERACION", operation)
+    await pool.query(reverse)
+    const restored = await pool.query(query)
+    assert.equal(restored.rows.find((row) => row.id === "vp-normal").clasificacion, "CANDIDATA")
+    const state = (await pool.query("SELECT workflow_state FROM invoice_records WHERE id = 'vp-normal'")).rows[0].workflow_state
+    assert.equal(state.dato, "conservar")
+    assert.equal(state.comments.length, 1)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = 'vp-normal'")).rows[0].n, 2)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_files WHERE invoice_id = 'vp-normal'")).rows[0].n, 1)
   })
 
   test("los controles internos de buzón, radicación manual/carga masiva y conciliación detectan duplicados anteriores al corte", async () => {

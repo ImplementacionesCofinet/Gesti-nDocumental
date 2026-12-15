@@ -4,7 +4,7 @@ import { invoiceEvents, invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { invoiceCurrentLocation } from "@/lib/follow-up-views";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
-import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
+import { invoiceIsVisible } from "@/lib/invoice-visibility";
 
 const acceptedDocumentTypes = [
   "Factura electrónica",
@@ -29,7 +29,7 @@ export async function GET() {
       AND EXISTS (
         SELECT 1 FROM ${invoiceRecords}
         WHERE ${invoiceRecords.id} = ${invoiceEvents.invoiceId}
-          AND ${invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt)}
+          AND ${invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState)}
       )
     `).orderBy(desc(invoiceEvents.occurredAt));
 
@@ -53,7 +53,7 @@ export async function GET() {
       workflowState: invoiceRecords.workflowState,
     }).from(invoiceRecords).where(sql`
       ${inArray(invoiceRecords.id, invoiceIds)}
-      AND ${invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt)}
+      AND ${invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState)}
       AND ${notLike(invoiceRecords.sourceKey, "pdf:%")}
       AND ${inArray(invoiceRecords.documentType, acceptedDocumentTypes)}
     `);

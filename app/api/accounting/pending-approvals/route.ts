@@ -4,7 +4,7 @@ import { invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { daysPendingSince, resolveAssignmentDate } from "@/lib/follow-up-views";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
-import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
+import { invoiceIsVisible } from "@/lib/invoice-visibility";
 
 const acceptedDocumentTypes = [
   "Factura electrónica",
@@ -41,7 +41,7 @@ export async function GET() {
         LIMIT 1
       )`,
     }).from(invoiceRecords).where(and(
-      invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+      invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
       eq(invoiceRecords.currentRole, "Aprobador"),
       sql`${invoiceRecords.stage} <> 'Archivada'`,
       notLike(invoiceRecords.sourceKey, "pdf:%"),

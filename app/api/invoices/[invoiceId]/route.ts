@@ -11,7 +11,7 @@ import { legalizationOrigin } from "@/lib/legalization-routing";
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { renameInvoiceStorage } from "@/lib/document-storage";
 import { sendMicrosoftGraphMail } from "@/lib/microsoft-graph";
-import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
+import { invoiceIsVisible } from "@/lib/invoice-visibility";
 
 const workflowFieldsByRole: Record<AppRole, Set<string>> = {
   Administrador: new Set([
@@ -134,7 +134,7 @@ export async function PATCH(
     const db = getDb();
     const [invoice] = await db.select().from(invoiceRecords).where(and(
       eq(invoiceRecords.id, invoiceId),
-      invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+      invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
     )).limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
     if (user.role === "Dirección contable") {

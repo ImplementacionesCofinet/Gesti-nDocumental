@@ -25,6 +25,8 @@ Copia `.env.example` a `.env.local` para desarrollo. En Vercel configura las mis
 - `GRAPH_TENANT_ID`, `GRAPH_CLIENT_ID`, `GRAPH_CLIENT_SECRET`: identidad de aplicación usada por Microsoft Graph para correo y SharePoint.
 - `INVOICE_MAILBOX_ADDRESS`: buzón compartido de facturas; no hay un valor por defecto.
 - `INVOICE_MAILBOX_START_DATE`: fecha mínima para sincronizar correos y mostrar facturas. Valor inicial: `2026-12-01`.
+- `INBOX_EXCLUDED_SENDERS`: remitentes excluidos, separados por comas; si no se configura, se excluye `auxiliar.contable@cofinet.com.au`. Una lista vacía desactiva este filtro.
+- `OWN_COMPANY_NIT`: NIT propio obligatorio para sincronizar; se compara con el emisor del XML tras quitar puntos, espacios y dígito de verificación separado por guion.
 - `SHAREPOINT_SITE_ID`: ID del sitio; la app resuelve la biblioteca predeterminada automáticamente.
 - `SHAREPOINT_DRIVE_ID`: opcional; configura un drive específico si el sitio tiene más de una biblioteca.
 - `SHAREPOINT_DOCUMENT_FOLDER`: ruta base dentro de la biblioteca, por ejemplo `Facturas recibidas` o `Aprobaciones de facturas 2 (EN DESARROLLO)/Facturas recibidas`. La app crea las carpetas que falten.

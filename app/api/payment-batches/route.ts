@@ -5,7 +5,7 @@ import { requireApiUser } from "@/lib/api-auth";
 import { updateInvoiceWithEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { databaseErrorCode } from "@/lib/db-errors";
-import { invoiceReceivedOnOrAfterStartDate } from "@/lib/invoice-visibility";
+import { invoiceIsVisible } from "@/lib/invoice-visibility";
 
 function parseHistory(value: string): string[] {
   try {
@@ -49,7 +49,7 @@ export async function POST(request: Request) {
     const invoices = await db.select().from(invoiceRecords)
       .where(and(
         inArray(invoiceRecords.id, invoiceIds),
-        invoiceReceivedOnOrAfterStartDate(invoiceRecords.receivedAt),
+        invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
       ));
     if (invoices.length !== invoiceIds.length) {
       return Response.json({ error: "Uno o más documentos seleccionados ya no están disponibles." }, { status: 409 });
