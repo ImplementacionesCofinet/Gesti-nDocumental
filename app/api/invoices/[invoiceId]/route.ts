@@ -116,6 +116,15 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (character) => entities[character]);
 }
 
+function excludesAssignmentEmail(area: string): boolean {
+  const normalize = (value: string) =>
+    value.trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const normalizedArea = normalize(area);
+  return Boolean(normalizedArea) && (process.env.NOTIFICATION_EMAIL_EXCLUDED_AREAS ?? "")
+    .split(",")
+    .some((excludedArea) => normalize(excludedArea) === normalizedArea);
+}
+
 export async function PATCH(
   request: Request,
   { params }: { params: Promise<{ invoiceId: string }> },
@@ -766,23 +775,26 @@ export async function PATCH(
         console.error("No fue posible guardar la notificación interna:", notificationError);
         warnings.push("La factura se asignó, pero no se pudieron guardar todas las notificaciones internas.");
       }
-      const emailResults = await Promise.allSettled(recipients.map((recipientEmail) =>
-        sendMicrosoftGraphMail({
-          to: recipientEmail,
-          subject: `Factura ${invoice.number} asignada para aprobación`,
-          htmlBody: `
-            <p>Hola,</p>
-            <p>La factura <strong>${escapeHtml(invoice.number)}</strong> fue asignada ${targetApproverArea ? `al área <strong>${escapeHtml(targetApproverArea)}</strong>` : "a tu bandeja"} para aprobación.</p>
-            <p>Asignó: ${escapeHtml(user.name)} (${escapeHtml(user.role)}).</p>
-            <p>Ingresa al sistema de Gestión Documental para revisarla.</p>
-          `,
-        }),
-      ));
-      if (emailResults.some((result) => result.status === "rejected")) {
-        emailResults.forEach((result) => {
-          if (result.status === "rejected") console.error("No fue posible enviar la notificación por correo:", result.reason);
-        });
-        warnings.push("La factura se asignó, pero no se pudo enviar el correo a todos los aprobadores.");
+      const assignmentArea = targetApproverArea || (typeof updates.area === "string" ? updates.area : invoice.area);
+      if (!excludesAssignmentEmail(assignmentArea)) {
+        const emailResults = await Promise.allSettled(recipients.map((recipientEmail) =>
+          sendMicrosoftGraphMail({
+            to: recipientEmail,
+            subject: `Factura ${invoice.number} asignada para aprobación`,
+            htmlBody: `
+              <p>Hola,</p>
+              <p>La factura <strong>${escapeHtml(invoice.number)}</strong> fue asignada ${targetApproverArea ? `al área <strong>${escapeHtml(targetApproverArea)}</strong>` : "a tu bandeja"} para aprobación.</p>
+              <p>Asignó: ${escapeHtml(user.name)} (${escapeHtml(user.role)}).</p>
+              <p>Ingresa al sistema de Gestión Documental para revisarla.</p>
+            `,
+          }),
+        ));
+        if (emailResults.some((result) => result.status === "rejected")) {
+          emailResults.forEach((result) => {
+            if (result.status === "rejected") console.error("No fue posible enviar la notificación por correo:", result.reason);
+          });
+          warnings.push("La factura se asignó, pero no se pudo enviar el correo a todos los aprobadores.");
+        }
       }
     }
     if (invoice.currentRole === "Aprobador" && targetRole !== "Aprobador") {

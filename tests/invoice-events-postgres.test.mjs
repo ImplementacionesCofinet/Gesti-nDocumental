@@ -23,6 +23,7 @@ if (!connectionString) {
   const uploads = []
   const deletions = []
   const downloads = []
+  const sentEmails = []
 
   function execute(connection, query) {
     if (eventConnectionFailure && query.text.includes('"updated_invoice"') && query.text.includes('insert into "factura_eventos"')) {
@@ -102,7 +103,7 @@ if (!connectionString) {
     },
   })
   mock.module(new URL("../lib/microsoft-graph.ts", import.meta.url), {
-    namedExports: { getMicrosoftGraphToken: async () => "test", sendMicrosoftGraphMail: async () => {} },
+    namedExports: { getMicrosoftGraphToken: async () => "test", sendMicrosoftGraphMail: async (message) => { sentEmails.push(message) } },
   })
 
   const originalFetch = globalThis.fetch
@@ -1029,6 +1030,81 @@ if (!connectionString) {
     [id, createdAt, stage, currentRole, assignedTo, area, JSON.stringify(history), JSON.stringify(workflowState), createdAt])
   }
 
+  async function testNotificationExclusions() {
+    const previousExclusions = process.env.NOTIFICATION_EMAIL_EXCLUDED_AREAS
+    const excludedArea = "Operación Especial"
+    const otherArea = "Servicios Externos"
+    const approver = "notification-approver@example.test"
+    const secondApprover = "notification-second@example.test"
+    await pool.query(`INSERT INTO app_users (email, roles) VALUES ($1, '["Aprobador"]'), ($2, '["Aprobador"]')`, [approver, secondApprover])
+    await pool.query(`INSERT INTO app_user_areas (user_email, area) VALUES ($1, $3), ($2, $3), ($1, $4)`,
+      [approver, secondApprover, excludedArea, otherArea])
+    async function patch(id, updates, expectedRecipients, expectedEmails) {
+      sentEmails.length = 0
+      const response = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+        method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ updates }),
+      }), { params: Promise.resolve({ invoiceId: id }) })
+      assert.equal(response.status, 200, await response.clone().text())
+      assert.deepEqual((await response.json()).warnings, [])
+      const notifications = await pool.query(
+        "SELECT recipient_email FROM workflow_notifications WHERE invoice_id = $1 ORDER BY recipient_email", [id],
+      )
+      assert.deepEqual(notifications.rows.map((row) => row.recipient_email), expectedRecipients)
+      assert.deepEqual(sentEmails.map((email) => email.to).sort(), expectedEmails)
+    }
+    try {
+      process.env.NOTIFICATION_EMAIL_EXCLUDED_AREAS = " , Otra área,  OPERACION ESPECIAL  , "
+      actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+      await seedFollowUpInvoice({ id: "notification-excluded-group", currentRole: "Radicador", stage: "Nueva" })
+      await patch("notification-excluded-group", {
+        currentRole: "Aprobador", stage: "En revisión", area: excludedArea,
+      }, [approver, secondApprover], [])
+
+      await seedFollowUpInvoice({ id: "notification-excluded-user", currentRole: "Radicador", stage: "Nueva" })
+      await patch("notification-excluded-user", {
+        currentRole: "Aprobador", stage: "En revisión", area: excludedArea, assignedTo: approver,
+      }, [approver], [])
+
+      await seedFollowUpInvoice({ id: "notification-other", currentRole: "Radicador", stage: "Nueva" })
+      await patch("notification-other", {
+        currentRole: "Aprobador", stage: "En revisión", area: otherArea, assignedTo: approver,
+      }, [approver], [approver])
+
+      actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+      await seedFollowUpInvoice({
+        id: "notification-reassign", area: excludedArea,
+        workflowState: { approverArea: excludedArea, approverAssignmentMode: "group" },
+      })
+      await patch("notification-reassign", { assignedTo: approver }, [approver], [])
+
+      actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+      await seedFollowUpInvoice({
+        id: "notification-return", currentRole: "Contabilidad", area: excludedArea,
+        workflowState: { approverAssignmentMode: "individual", workflowVisits: [{ role: "Aprobador", user: approver }] },
+      })
+      await patch("notification-return", {
+        currentRole: "Aprobador", stage: "En revisión", accountingReturnReason: "Falta soporte",
+        returnReasonCategory: "Falta de documentos o soportes",
+      }, [approver], [])
+
+      actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+      for (const [id, value] of [
+        ["notification-unset", undefined], ["notification-empty", ""], ["notification-blank-entries", " ,  , "],
+      ]) {
+        if (value === undefined) delete process.env.NOTIFICATION_EMAIL_EXCLUDED_AREAS
+        else process.env.NOTIFICATION_EMAIL_EXCLUDED_AREAS = value
+        await seedFollowUpInvoice({ id, currentRole: "Radicador", stage: "Nueva" })
+        await patch(id, {
+          currentRole: "Aprobador", stage: "En revisión", area: excludedArea, assignedTo: approver,
+        }, [approver], [approver])
+      }
+    } finally {
+      if (previousExclusions === undefined) delete process.env.NOTIFICATION_EMAIL_EXCLUDED_AREAS
+      else process.env.NOTIFICATION_EMAIL_EXCLUDED_AREAS = previousExclusions
+      sentEmails.length = 0
+    }
+  }
+
   test("Contabilidad consulta pendientes globales con responsable y fecha estimada de respaldo", async () => {
     await seedFollowUpInvoice({
       id: "pending-event",
@@ -1134,6 +1210,27 @@ if (!connectionString) {
   }
   function move(id, body) {
     return moveInvoice(moveRequest(body), { params: Promise.resolve({ invoiceId: id }) })
+  }
+
+  async function testMoveNotifications() {
+    const previousExclusions = process.env.NOTIFICATION_EMAIL_EXCLUDED_AREAS
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    try {
+      for (const [id, value] of [["notification-move-excluded", "DATOS"], ["notification-move-empty", ""]]) {
+        process.env.NOTIFICATION_EMAIL_EXCLUDED_AREAS = value
+        await seedFollowUpInvoice({ id, currentRole: "Contabilidad" })
+        sentEmails.length = 0
+        const response = await move(id, { destType: "user", destArea: "Datos", destValue: "aprobador@example.test" })
+        assert.equal(response.status, 200, await response.text())
+        assert.deepEqual(sentEmails, [])
+        const notifications = await pool.query("SELECT recipient_email FROM workflow_notifications WHERE invoice_id = $1", [id])
+        assert.deepEqual(notifications.rows, [{ recipient_email: "aprobador@example.test" }])
+      }
+    } finally {
+      if (previousExclusions === undefined) delete process.env.NOTIFICATION_EMAIL_EXCLUDED_AREAS
+      else process.env.NOTIFICATION_EMAIL_EXCLUDED_AREAS = previousExclusions
+      sentEmails.length = 0
+    }
   }
 
   test("movimiento administrativo valida permisos, corte, lote y destinos de pago", async () => {
@@ -1371,4 +1468,7 @@ if (!connectionString) {
       connection.release()
     }
   })
+
+  test("exclusión de correo conserva notificaciones internas en asignaciones y devoluciones", testNotificationExclusions)
+  test("Mover factura conserva las notificaciones internas sin enviar correo", testMoveNotifications)
 }
