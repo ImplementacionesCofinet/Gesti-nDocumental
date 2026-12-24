@@ -17,6 +17,7 @@ test("fechas de recepción inválidas no se muestran", () => {
 
 test("una factura marcada como venta propia no es visible", () => {
   assert.equal(isInvoiceVisible("2026-12-01", { ownCompanyInvoiceExclusion: { operationId: "test" } }), false)
+  assert.equal(isInvoiceVisible("2026-12-01", { invoiceExclusion: { reason: "DUPLICADO" } }), false)
   assert.equal(isInvoiceVisible("2026-12-01", {}), true)
   assert.equal(isInvoiceVisible("2026-11-30", {}), false)
 })

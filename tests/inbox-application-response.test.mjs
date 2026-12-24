@@ -37,6 +37,10 @@ mock.module(new URL("../lib/document-storage.ts", import.meta.url), {
   namedExports: {
     isDocumentStorageConfigured: () => true,
     uploadDocument: async (...args) => uploaded.push(args),
+    uploadNewDocument: async (...args) => {
+      uploaded.push(args)
+      return { objectKey: args[0], filename: args[0].split("/").at(-1) }
+    },
   },
 })
 mock.module(new URL("../lib/microsoft-graph.ts", import.meta.url), {

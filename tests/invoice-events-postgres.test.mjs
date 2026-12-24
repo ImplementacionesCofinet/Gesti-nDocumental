@@ -18,6 +18,7 @@ if (!connectionString) {
   let beforeBatch
   let beforeMove
   let beforeUpload
+  let storageNameCollision = false
   let eventConnectionFailure = false
   let actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
   const uploads = []
@@ -93,6 +94,16 @@ if (!connectionString) {
           beforeUpload = undefined
           await hook()
         }
+      },
+      uploadNewDocument: async (key) => {
+        uploads.push(key)
+        if (beforeUpload) {
+          const hook = beforeUpload
+          beforeUpload = undefined
+          await hook()
+        }
+        const objectKey = storageNameCollision ? key.replace(/(\.[^.]+)$/, "-collision-test$1") : key
+        return { objectKey, filename: objectKey.split("/").at(-1) }
       },
       deleteDocument: async (key) => { deletions.push(key) },
       downloadDocument: async (key) => {
@@ -629,6 +640,156 @@ if (!connectionString) {
     assert.equal(state.comments.length, 1)
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = 'vp-normal'")).rows[0].n, 2)
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_files WHERE invoice_id = 'vp-normal'")).rows[0].n, 1)
+  })
+
+  test("buzón agrega XML a la factura manual con el mismo CUFE sin duplicarla", async () => {
+    actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+    const cufe = "a".repeat(96)
+    const form = manualForm("REG-CUFE-901")
+    form.set("cufe", cufe)
+    const created = await createInvoice(new Request("http://localhost/api/invoices", { method: "POST", body: form }))
+    const createdBody = await created.json()
+    assert.equal(created.status, 201, JSON.stringify(createdBody))
+
+    const xml = `<Invoice><ID>REG-CUFE-901</ID><IssueDate>2026-12-01</IssueDate><UUID>${cufe}</UUID>
+      <AccountingSupplierParty><RegistrationName>Proveedor prueba</RegistrationName><CompanyID>900123456</CompanyID></AccountingSupplierParty>
+      <AccountingCustomerParty><RegistrationName>Receptor</RegistrationName><CompanyID>901373083</CompanyID></AccountingCustomerParty>
+      <InvoiceLine><Description>Servicio</Description></InvoiceLine></Invoice>`
+    const zip = zipSync({ "documento.xml": strToU8(xml), "documento.pdf": strToU8("%PDF-1.4") })
+    globalThis.fetch = async (input) => {
+      const target = String(input)
+      if (target.includes("/mailFolders/inbox/")) return Response.json({ value: [{ id: "correo-cufe-901", receivedDateTime: "2026-12-11T00:00:00Z", hasAttachments: true }] })
+      if (target.includes("/mailFolders/junkemail/")) return Response.json({ value: [] })
+      if (target.includes("/attachments/adjunto-cufe-901")) return Response.json({ id: "adjunto-cufe-901", name: "archivo.zip", contentBytes: Buffer.from(zip).toString("base64") })
+      if (target.includes("/attachments?")) return Response.json({ value: [{ id: "adjunto-cufe-901", name: "archivo.zip" }] })
+      throw new Error(`Llamada no prevista: ${target}`)
+    }
+    try {
+      storageNameCollision = true
+      const response = await syncInbox(new Request("http://localhost/api/inbox/sync", { method: "POST" }))
+      const body = await response.json()
+      assert.equal(response.status, 200, JSON.stringify(body))
+      assert.deepEqual(body.errors, [])
+      const invoices = await pool.query("SELECT id FROM invoice_records WHERE lower(trim(cufe)) = $1", [cufe])
+      assert.deepEqual(invoices.rows, [{ id: createdBody.id }])
+      const files = await pool.query("SELECT file_kind FROM invoice_files WHERE invoice_id = $1 ORDER BY file_kind", [createdBody.id])
+      assert.deepEqual(files.rows.map((row) => row.file_kind), ["pdf", "xml"])
+      const xmlFile = (await pool.query("SELECT filename, object_key FROM invoice_files WHERE invoice_id = $1 AND file_kind = 'xml'", [createdBody.id])).rows[0]
+      assert.match(xmlFile.filename, /-collision-test\.xml$/)
+      assert.ok(xmlFile.object_key.endsWith(`/${xmlFile.filename}`))
+    } finally {
+      storageNameCollision = false
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test("carga masiva reutiliza CUFE existente y adjunta PDF faltante", async () => {
+    actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+    const cufe = "b".repeat(96)
+    await pool.query(`INSERT INTO invoice_records
+      (id, source_key, number, folio, supplier, supplier_nit, cufe, received_at, recipient_name, recipient_nit, mailbox, source_message_id, source_attachment_id)
+      VALUES ('bulk-existing', $1, 'BULK-902', 'BULK-902', 'Proveedor prueba', '900123456', $1,
+        '2026-12-10', 'Receptor', '901373083', 'buzon', 'bulk-message', 'bulk-attachment')`, [cufe])
+    await pool.query(`INSERT INTO invoice_files (id, invoice_id, filename, file_kind, content_type, object_key, size)
+      VALUES ('bulk-xml', 'bulk-existing', 'factura.xml', 'xml', 'application/xml', 'invoices/bulk-folder/factura.xml', 1)`)
+    const form = manualForm("BULK-902")
+    form.set("cufe", ` ${cufe.toUpperCase()} `)
+    form.set("source", "dian_bulk")
+    const response = await createInvoice(new Request("http://localhost/api/invoices", { method: "POST", body: form }))
+    const body = await response.json()
+    assert.equal(response.status, 200, JSON.stringify(body))
+    assert.deepEqual(body, { id: "bulk-existing", reused: true, attached: true })
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_records WHERE lower(btrim(cufe)) = $1", [cufe])).rows[0].n, 1)
+    assert.deepEqual((await pool.query("SELECT file_kind FROM invoice_files WHERE invoice_id = 'bulk-existing' ORDER BY file_kind")).rows.map((row) => row.file_kind), ["pdf", "xml"])
+    const manual = manualForm("OTRA-902")
+    manual.set("cufe", cufe)
+    const rejected = await createInvoice(new Request("http://localhost/api/invoices", { method: "POST", body: manual }))
+    assert.equal(rejected.status, 409)
+  })
+
+  test("exclusión genérica oculta bandeja y conciliación y bloquea una nueva radicación", async () => {
+    const cufe = "c".repeat(96)
+    const form = manualForm("HIDDEN-903")
+    form.set("cufe", cufe)
+    const created = await createInvoice(new Request("http://localhost/api/invoices", { method: "POST", body: form }))
+    const { id } = await created.json()
+    assert.equal(created.status, 201)
+    await pool.query(`UPDATE invoice_records SET workflow_state = workflow_state || '{"invoiceExclusion":{"reason":"DUPLICADO"}}'::jsonb WHERE id = $1`, [id])
+    const list = await listInvoices(new Request("http://localhost/api/invoices"))
+    const listBody = await list.json()
+    assert.equal(list.status, 200)
+    assert.ok(!listBody.invoices.some((invoice) => invoice.id === id))
+    const duplicate = manualForm("HIDDEN-OTHER-903")
+    duplicate.set("cufe", cufe)
+    const rejected = await createInvoice(new Request("http://localhost/api/invoices", { method: "POST", body: duplicate }))
+    assert.equal(rejected.status, 409)
+    assert.match((await rejected.json()).error, /oculta/)
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet("DIAN")
+    sheet.addRow(["Tipo de documento", "CUFE/CUDE", "Folio", "Prefijo", "NIT Emisor", "Nombre Emisor", "NIT Receptor", "Nombre Receptor", "Total", "Fecha Recepción"])
+    sheet.addRow(["Factura electrónica", cufe, "HIDDEN-903", "", "900123456", "Proveedor prueba", "901373083", "Receptor", 100, "2026-12-10"])
+    const report = new FormData()
+    report.set("file", new File([await workbook.xlsx.writeBuffer()], "reporte.xlsx"))
+    const conciliation = await conciliate(new Request("http://localhost/api/dian/conciliate", { method: "POST", body: report }))
+    const body = await conciliation.json()
+    assert.equal(conciliation.status, 200, JSON.stringify(body))
+    assert.equal(body.totalRows, 0)
+    assert.equal(body.missingDocuments, 0)
+    assert.equal(body.alreadyRadicated, 0)
+
+    await pool.query(`INSERT INTO invoice_records
+      (id, source_key, number, folio, supplier, supplier_nit, cufe, received_at, recipient_name, recipient_nit, mailbox, source_message_id, source_attachment_id)
+      VALUES ('visible-903', 'visible-903', 'HIDDEN-903', 'HIDDEN-903', 'Proveedor prueba', '900123456', $1,
+        '2026-12-10', 'Receptor', '901373083', 'buzon', 'visible-message', 'visible-attachment')`, [cufe])
+    const reportAgain = new FormData()
+    reportAgain.set("file", new File([await workbook.xlsx.writeBuffer()], "reporte.xlsx"))
+    const visibleResponse = await conciliate(new Request("http://localhost/api/dian/conciliate", { method: "POST", body: reportAgain }))
+    const visibleBody = await visibleResponse.json()
+    assert.equal(visibleResponse.status, 200, JSON.stringify(visibleBody))
+    assert.equal(visibleBody.totalRows, 1)
+    assert.equal(visibleBody.alreadyRadicated, 1)
+  })
+
+  test("radicación simultánea respeta el índice de CUFE y devuelve conflicto claro", async () => {
+    await pool.query(await readFile(new URL("../docs/ajustes-dic-2026/cufe-indice.sql", import.meta.url), "utf8"))
+    const cufe = "d".repeat(96)
+    const form = manualForm("RACE-904")
+    form.set("cufe", cufe)
+    beforeUpload = async () => {
+      await pool.query(`INSERT INTO invoice_records
+        (id, source_key, number, folio, supplier, cufe, received_at, recipient_name, recipient_nit, mailbox, source_message_id, source_attachment_id)
+        VALUES ('race-winner', 'race-winner', 'RACE-OTHER', 'RACE-OTHER', 'Proveedor', $1,
+          '2026-12-10', 'Receptor', '901373083', 'buzon', 'race-message', 'race-attachment')`, [cufe])
+    }
+    const response = await createInvoice(new Request("http://localhost/api/invoices", { method: "POST", body: form }))
+    const body = await response.json()
+    assert.equal(response.status, 409, JSON.stringify(body))
+    assert.match(body.error, /CUFE/)
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_records WHERE cufe = $1", [cufe])).rows[0].n, 1)
+  })
+
+  test("edición de CUFE y datos que renombrarían archivos se guarda por separado", async () => {
+    const id = await create("EDIT-RACE-905")
+    const before = (await pool.query("SELECT object_key FROM invoice_files WHERE invoice_id = $1", [id])).rows[0].object_key
+    const response = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { cufe: "e".repeat(96), supplier: "Otro proveedor" } }),
+    }), { params: Promise.resolve({ invoiceId: id }) })
+    assert.equal(response.status, 409)
+    assert.match((await response.json()).error, /por separado/)
+    const invoice = (await pool.query("SELECT cufe, supplier FROM invoice_records WHERE id = $1", [id])).rows[0]
+    assert.equal(invoice.cufe, "cufe-EDIT-RACE-905")
+    assert.equal(invoice.supplier, "Proveedor prueba")
+    assert.equal((await pool.query("SELECT object_key FROM invoice_files WHERE invoice_id = $1", [id])).rows[0].object_key, before)
+    const cufeOnly = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: {
+        cufe: "e".repeat(96), number: "EDIT-RACE-905", prefix: "", folio: "EDIT-RACE-905",
+        supplier: "Proveedor prueba", issueDate: "2026-12-01",
+      } }),
+    }), { params: Promise.resolve({ invoiceId: id }) })
+    assert.equal(cufeOnly.status, 200, await cufeOnly.text())
+    assert.equal((await pool.query("SELECT object_key FROM invoice_files WHERE invoice_id = $1", [id])).rows[0].object_key, before)
   })
 
   test("los controles internos de buzón, radicación manual/carga masiva y conciliación detectan duplicados anteriores al corte", async () => {

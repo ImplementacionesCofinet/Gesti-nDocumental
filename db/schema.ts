@@ -50,6 +50,9 @@ export const invoiceRecords = pgTable(
   },
   (table) => ({
     sourceKeyUnique: uniqueIndex("uq_invoice_records_source_key").on(table.sourceKey),
+    cufeActiveUnique: uniqueIndex("uq_invoice_records_cufe_active")
+      .on(sql`lower(btrim(${table.cufe}))`)
+      .where(sql`${table.cufe} IS NOT NULL AND btrim(${table.cufe}) <> '' AND NOT (${table.workflowState} ? 'invoiceExclusion') AND NOT (${table.workflowState} ? 'ownCompanyInvoiceExclusion')`),
     currentRoleIndex: index("idx_invoice_records_current_role").on(table.currentRole),
     dueDateIndex: index("idx_invoice_records_due_date").on(table.dueDate),
   }),

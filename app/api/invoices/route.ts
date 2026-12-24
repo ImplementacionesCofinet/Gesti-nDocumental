@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, notLike, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
-import { isDocumentStorageConfigured, uploadDocument } from "@/lib/document-storage";
+import { isDocumentStorageConfigured, uploadNewDocument } from "@/lib/document-storage";
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
 import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
@@ -10,8 +10,48 @@ import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery } from "@/
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { normalizeNit } from "@/lib/dian-identifiers";
 import { invoiceIsVisible } from "@/lib/invoice-visibility";
+import { cufeConflictMessage, findInvoiceByCufe } from "@/lib/invoice-identity";
+import { databaseErrorCode } from "@/lib/db-errors";
 
 type InvoiceFileRow = typeof invoiceFiles.$inferSelect;
+
+async function attachBulkPdf(
+  invoice: typeof invoiceRecords.$inferSelect,
+  bytes: Uint8Array,
+  user: { email: string; name: string; role: string },
+) {
+  if (invoice.stage === "Archivada" || invoice.currentRole !== user.role) {
+    return Response.json({ error: "La factura existente no está en tu bandeja o está archivada; solicita a su responsable que adjunte el PDF." }, { status: 403 });
+  }
+  const files = await getDb().select().from(invoiceFiles).where(eq(invoiceFiles.invoiceId, invoice.id));
+  if (files.some((file) => file.fileKind === "pdf")) {
+    return Response.json({ id: invoice.id, reused: true, attached: false });
+  }
+  const folder = files[0]?.objectKey.split("/")[1];
+  if (!folder) return Response.json({ error: "La factura existente no tiene una carpeta de documentos identificable. Solicita revisión." }, { status: 409 });
+  const id = crypto.randomUUID();
+  const baseName = invoiceFilenameBase({
+    issueDate: "", receivedAt: invoice.receivedAt, prefix: invoice.prefix, folio: invoice.folio,
+    number: invoice.number, supplier: invoice.supplier,
+  });
+  const stored = await uploadNewDocument(`invoices/${folder}/${baseName}.pdf`, bytes, "application/pdf", false);
+  try {
+    await insertInvoiceFileWithEventQuery({
+      id, invoiceId: invoice.id, filename: stored.filename, fileKind: "pdf",
+      contentType: "application/pdf", objectKey: stored.objectKey, size: bytes.byteLength,
+    }, {
+      type: invoiceEventTypes.documentUploaded,
+      actor: { email: user.email, name: user.name, role: user.role },
+      fromStage: invoice.stage, fromRole: invoice.currentRole, toStage: invoice.stage,
+      toRole: invoice.currentRole, area: invoice.area || null,
+      metadata: { filename: stored.filename, fileKind: "pdf", source: "carga_masiva_dian" },
+    });
+  } catch (error) {
+    console.error("Verificar el archivo de carga masiva en SharePoint tras el fallo de registro:", stored.objectKey);
+    throw error;
+  }
+  return Response.json({ id: invoice.id, reused: true, attached: true });
+}
 const acceptedDocumentTypes = [
   "Factura electrónica",
   "Nota crédito",
@@ -255,6 +295,7 @@ export async function POST(request: Request) {
     const description = String(form.get("description") ?? "").trim().slice(0, 5000);
     const paymentTerm = String(form.get("paymentTerm") ?? "").trim().slice(0, 200);
     const cufe = String(form.get("cufe") ?? "").trim().slice(0, 500);
+    const bulkDian = form.get("source") === "dian_bulk";
     const issueDate = String(form.get("issueDate") ?? "").trim();
     const dueDate = String(form.get("dueDate") ?? "").trim();
     const amountValue = String(form.get("amount") ?? "").trim();
@@ -285,6 +326,14 @@ export async function POST(request: Request) {
     }
 
     const db = getDb();
+    const cufeMatch = cufe ? await findInvoiceByCufe(cufe) : { kind: "none" as const };
+    if (cufeMatch.kind === "hidden" || cufeMatch.kind === "ambiguous") {
+      return Response.json({ error: cufeConflictMessage(cufeMatch.kind) }, { status: 409 });
+    }
+    if (cufeMatch.kind === "active") {
+      if (bulkDian) return await attachBulkPdf(cufeMatch.invoice, bytes, user);
+      return Response.json({ error: "Ya existe un documento con ese CUFE o con el mismo NIT, prefijo y folio." }, { status: 409 });
+    }
     const duplicateConditions = [
       sql`(
         regexp_replace(regexp_replace(${invoiceRecords.supplierNit}, '[.[:space:]]', '', 'g'), '-[0-9]$', '') = ${supplierNit}
@@ -292,7 +341,7 @@ export async function POST(request: Request) {
         AND lower(${invoiceRecords.folio}) = ${folio.toLowerCase()}
       )`,
     ];
-    if (cufe) duplicateConditions.push(sql`lower(${invoiceRecords.cufe}) = ${cufe.toLowerCase()}`);
+    if (cufe) duplicateConditions.push(sql`lower(btrim(${invoiceRecords.cufe})) = ${cufe.toLowerCase()}`);
     const [duplicate] = await db.select({ id: invoiceRecords.id }).from(invoiceRecords)
       .where(or(...duplicateConditions))
       .limit(1);
@@ -320,7 +369,8 @@ export async function POST(request: Request) {
       comments: [],
     };
 
-    await uploadDocument(uploadedObjectKey, bytes, "application/pdf");
+    const stored = await uploadNewDocument(uploadedObjectKey, bytes, "application/pdf", true);
+    uploadedObjectKey = stored.objectKey;
     const invoiceQuery = insertInvoiceWithEventQuery({
       id: invoiceId,
       sourceKey: `manual:${invoiceId}`,
@@ -356,14 +406,14 @@ export async function POST(request: Request) {
       area: null,
       metadata: {
         source: "manual",
-        filename: `${baseName}.pdf`,
+        filename: stored.filename,
         fileId,
       },
     });
     const fileQuery = insertInvoiceFileWithEventQuery({
       id: fileId,
       invoiceId,
-      filename: `${baseName}.pdf`,
+      filename: stored.filename,
       fileKind: "pdf",
       contentType: "application/pdf",
       objectKey: uploadedObjectKey,
@@ -375,9 +425,18 @@ export async function POST(request: Request) {
       fromRole: "Radicador",
       toStage: "Nueva",
       toRole: "Radicador",
-      metadata: { filename: `${baseName}.pdf`, fileKind: "pdf", source: "manual" },
+      metadata: { filename: stored.filename, fileKind: "pdf", source: "manual" },
     });
-    await db.batch([invoiceQuery, fileQuery]);
+    try {
+      await db.batch([invoiceQuery, fileQuery]);
+    } catch (error) {
+      if (databaseErrorCode(error) !== "23505" || !cufe) throw error;
+      const concurrent = await findInvoiceByCufe(cufe);
+      if (concurrent.kind !== "active") throw error;
+      console.error("Verificar PDF no registrado en SharePoint tras conflicto de CUFE:", stored.objectKey);
+      if (bulkDian) return await attachBulkPdf(concurrent.invoice, bytes, user);
+      return Response.json({ error: "Ya existe un documento con ese CUFE." }, { status: 409 });
+    }
 
     return Response.json({ id: invoiceId }, { status: 201 });
   } catch (error) {

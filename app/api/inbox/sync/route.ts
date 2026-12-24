@@ -2,16 +2,17 @@ import { and, DrizzleQueryError, eq, sql } from "drizzle-orm";
 import { unzipSync, strFromU8 } from "fflate";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
-import { isDocumentStorageConfigured, uploadDocument } from "@/lib/document-storage";
+import { isDocumentStorageConfigured, uploadDocument, uploadNewDocument } from "@/lib/document-storage";
 import { accountCollectionFilenameBase, invoiceFilenameBase } from "@/lib/document-naming.js";
 import { getMicrosoftGraphToken } from "@/lib/microsoft-graph";
 import { normalizeZip64EntryHeaders } from "@/lib/zip64";
 import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery, updateInvoiceWithEvent } from "@/lib/invoice-events";
 import { databaseErrorCode } from "@/lib/db-errors";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
-import { invoiceStartDate } from "@/lib/invoice-visibility";
+import { invoiceStartDate, isInvoiceExcluded } from "@/lib/invoice-visibility";
 import { normalizeNit } from "@/lib/dian-identifiers";
 import { inspectReceivedDocument } from "@/lib/received-document-xml";
+import { cufeConflictMessage, findInvoiceByCufe, findInvoiceBySourceKey } from "@/lib/invoice-identity";
 import { documentCounters, ingestionMessages, invoiceFiles, invoiceRecords } from "@/db/schema";
 
 const expectedRecipientNit = "901373083";
@@ -365,8 +366,11 @@ async function ingestZip(
 
   const db = getDb();
   const sourceKey = sourceKeyFor(parsed);
-  const [existing] = await db.select().from(invoiceRecords).where(eq(invoiceRecords.sourceKey, sourceKey)).limit(1);
-  const invoiceId = existing?.id || crypto.randomUUID();
+  const cufeMatch = parsed.cufe ? await findInvoiceByCufe(parsed.cufe) : { kind: "none" as const };
+  if (cufeMatch.kind === "hidden" || cufeMatch.kind === "ambiguous") throw new Error(cufeConflictMessage(cufeMatch.kind));
+  let existing = cufeMatch.kind === "active" ? cufeMatch.invoice : await findInvoiceBySourceKey(sourceKey);
+  if (existing && isInvoiceExcluded(existing.workflowState)) throw new Error("La factura de origen está oculta. Solicita revisión a un administrador.");
+  let invoiceId = existing?.id || crypto.randomUUID();
   const baseName = invoiceFilenameBase({
     issueDate: parsed.issueDate,
     receivedAt: message.receivedDateTime,
@@ -383,46 +387,54 @@ async function ingestZip(
       `NIT destinatario leído desde el XML: ${parsed.recipientNit || "No informado"}`,
       parsed.dueDate ? "Fecha de vencimiento leída del XML" : "El XML no registra fecha de vencimiento",
     ];
-    await insertInvoiceWithEventQuery({
-      id: invoiceId,
-      sourceKey,
-      number: parsed.number,
-      prefix: parsed.prefix,
-      folio: parsed.folio,
-      supplier: parsed.supplier,
-      supplierNit: parsed.supplierNit,
-      amount: parsed.amount,
-      dueDate: parsed.dueDate,
-      dueSource: parsed.dueSource,
-      receivedAt: message.receivedDateTime,
-      recipientName: parsed.recipientName,
-      recipientNit: parsed.recipientNit,
-      stage: "Nueva",
-      currentRole: "Radicador",
-      paymentTerm: parsed.paymentTerm,
-      documentType: parsed.documentType,
-      sourceSubject: message.subject || "",
-      routingHint: "CXP",
-      description: parsed.description,
-      cufe: parsed.cufe,
-      history: JSON.stringify(history),
-      mailbox,
-      sourceMessageId: message.id,
-      sourceAttachmentId: attachment.id,
-    }, {
-      type: invoiceEventTypes.radication,
-      actor: { email: null, name: "Recepción automática", role: "Sistema" },
-      toStage: "Nueva",
-      toRole: "Radicador",
-      metadata: {
-        source: "correo",
-        mailbox,
-        messageId: message.id,
-        attachmentId: attachment.id,
-        attachmentName: attachment.name || "archivo.zip",
+    try {
+      await insertInvoiceWithEventQuery({
+        id: invoiceId,
+        sourceKey,
+        number: parsed.number,
+        prefix: parsed.prefix,
+        folio: parsed.folio,
+        supplier: parsed.supplier,
+        supplierNit: parsed.supplierNit,
+        amount: parsed.amount,
+        dueDate: parsed.dueDate,
+        dueSource: parsed.dueSource,
+        receivedAt: message.receivedDateTime,
+        recipientName: parsed.recipientName,
+        recipientNit: parsed.recipientNit,
+        stage: "Nueva",
+        currentRole: "Radicador",
+        paymentTerm: parsed.paymentTerm,
+        documentType: parsed.documentType,
+        sourceSubject: message.subject || "",
+        routingHint: "CXP",
+        description: parsed.description,
         cufe: parsed.cufe,
-      },
-    });
+        history: JSON.stringify(history),
+        mailbox,
+        sourceMessageId: message.id,
+        sourceAttachmentId: attachment.id,
+      }, {
+        type: invoiceEventTypes.radication,
+        actor: { email: null, name: "Recepción automática", role: "Sistema" },
+        toStage: "Nueva",
+        toRole: "Radicador",
+        metadata: {
+          source: "correo",
+          mailbox,
+          messageId: message.id,
+          attachmentId: attachment.id,
+          attachmentName: attachment.name || "archivo.zip",
+          cufe: parsed.cufe,
+        },
+      });
+    } catch (error) {
+      if (databaseErrorCode(error) !== "23505" || !parsed.cufe) throw error;
+      const concurrent = await findInvoiceByCufe(parsed.cufe);
+      if (concurrent.kind !== "active") throw error;
+      existing = concurrent.invoice;
+      invoiceId = existing.id;
+    }
   } else if (
     existing.stage === "Nueva" &&
     existing.currentRole === "Radicador" &&
@@ -457,7 +469,8 @@ async function ingestZip(
   if (!isDocumentStorageConfigured()) throw new Error("El almacenamiento de documentos no está configurado.");
   const existingFiles = await db.select().from(invoiceFiles).where(eq(invoiceFiles.invoiceId, invoiceId));
   const existingNames = new Set(existingFiles.map((file) => file.filename));
-  const storageFolder = existingFiles[0]?.objectKey.split("/")[1] || baseName;
+  const storageFolder = existingFiles[0]?.objectKey.split("/")[1] || (existing ? "" : baseName);
+  if (!storageFolder) throw new Error("La factura existente no tiene una carpeta de documentos identificable. Solicita revisión.");
   for (const file of files) {
     const isPrimaryDocument = file === pdfFile || file === xmlFile;
     const filename = isPrimaryDocument ? `${baseName}.${file.kind}` : file.name;
@@ -468,14 +481,14 @@ async function ingestZip(
     const id = crypto.randomUUID();
     const objectKey = `invoices/${storageFolder}/${isPrimaryDocument ? filename : `${id}-${filename}`}`;
     const contentType = file.kind === "pdf" ? "application/pdf" : file.kind === "xml" ? "application/xml" : "application/octet-stream";
-    await uploadDocument(objectKey, file.content, contentType);
+    const stored = await uploadNewDocument(objectKey, file.content, contentType, !existing);
     await registerUploadedInboxFile({
       id,
       invoiceId,
-      filename,
+      filename: stored.filename,
       fileKind: file.kind,
       contentType,
-      objectKey,
+      objectKey: stored.objectKey,
       size: file.content.byteLength,
     }, {
       type: invoiceEventTypes.documentUploaded,
@@ -486,13 +499,14 @@ async function ingestZip(
       toRole: existing?.currentRole ?? "Radicador",
       area: existing?.area || null,
       metadata: {
-        filename,
+        filename: stored.filename,
         fileKind: file.kind,
         source: "correo",
         messageId: message.id,
         attachmentId: attachment.id,
       },
     });
+    existingNames.add(stored.filename);
   }
 
   await markMessage(message.id, attachment.id, mailbox, message, attachment.name || "archivo.zip", "processed", null, invoiceId);

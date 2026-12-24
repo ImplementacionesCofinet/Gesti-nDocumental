@@ -6,7 +6,8 @@ import { databaseErrorCode } from "@/lib/db-errors"
 import { readDianWorkbook, type DianRow } from "@/lib/dian-xlsx"
 import { invoiceEventTypes } from "@/lib/invoice-event-types"
 import { isApplicationResponse, isSupportedDianDocument, normalizeNit } from "@/lib/dian-identifiers"
-import { isInvoiceReceivedOnOrAfterStartDate, isInvoiceVisible } from "@/lib/invoice-visibility"
+import { isInvoiceExcluded, isInvoiceReceivedOnOrAfterStartDate, isInvoiceVisible } from "@/lib/invoice-visibility"
+import { normalizeCufe } from "@/lib/invoice-identity"
 
 const expectedRecipientNit = "901373083"
 
@@ -61,8 +62,22 @@ export async function POST(request: Request) {
         ]),
       ))
       .orderBy(desc(invoiceRecords.receivedAt))
-    const byCufe = new Map(existing.filter((invoice) => invoice.cufe).map((invoice) => [invoice.cufe!.trim().toLowerCase(), invoice]))
-    const bySupplierDocument = new Map(existing.map((invoice) => [invoiceKey(invoice.supplierNit, invoice.prefix, invoice.folio), invoice]))
+    const byCufe = new Map<string, typeof existing>()
+    const bySupplierDocument = new Map<string, typeof existing>()
+    for (const invoice of existing) {
+      if (invoice.cufe && normalizeCufe(invoice.cufe)) {
+        const key = normalizeCufe(invoice.cufe)
+        byCufe.set(key, [...(byCufe.get(key) ?? []), invoice])
+      }
+      const key = invoiceKey(invoice.supplierNit, invoice.prefix, invoice.folio)
+      bySupplierDocument.set(key, [...(bySupplierDocument.get(key) ?? []), invoice])
+    }
+
+    function selectMatch(rows: typeof existing | undefined) {
+      const active = (rows ?? []).filter((invoice) => !isInvoiceExcluded(invoice.workflowState))
+      if (active.length > 1) return { ambiguous: true as const }
+      return { ambiguous: false as const, invoice: active[0] ?? rows?.[0] }
+    }
 
     const alreadyRadicated: ReturnType<typeof rowSummary>[] = []
     const missingDocuments: ReturnType<typeof rowSummary>[] = []
@@ -90,8 +105,14 @@ export async function POST(request: Request) {
         invalidRecipient.push(summary)
         continue
       }
-      const cufeMatch = row.cufe ? byCufe.get(row.cufe.trim().toLowerCase()) : undefined
-      const documentMatch = bySupplierDocument.get(invoiceKey(row.supplierNit, row.prefix, row.folio))
+      const byCufeMatch = selectMatch(row.cufe ? byCufe.get(normalizeCufe(row.cufe)) : undefined)
+      if (byCufeMatch.ambiguous) return Response.json({ error: `Hay varias facturas activas con el CUFE de la fila ${row.rowNumber}. Solicita revisión.` }, { status: 409 })
+      const byDocumentMatch = byCufeMatch.invoice
+        ? { ambiguous: false as const, invoice: undefined }
+        : selectMatch(bySupplierDocument.get(invoiceKey(row.supplierNit, row.prefix, row.folio)))
+      if (byDocumentMatch.ambiguous) return Response.json({ error: `Hay varias facturas activas para el documento de la fila ${row.rowNumber}. Solicita revisión.` }, { status: 409 })
+      const cufeMatch = byCufeMatch.invoice
+      const documentMatch = byDocumentMatch.invoice
       const match = cufeMatch ?? documentMatch
       if (match && !isInvoiceVisible(match.receivedAt, match.workflowState)) continue
       visibleRowCount += 1

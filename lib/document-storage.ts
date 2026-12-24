@@ -125,6 +125,79 @@ export async function uploadDocument(objectKey: string, content: Uint8Array, con
   }
 }
 
+export async function uploadNewDocument(
+  objectKey: string,
+  content: Uint8Array,
+  contentType: string,
+  createFolder: boolean,
+) {
+  const [rootFolder, folderName, filename, ...extra] = objectKey.split("/");
+  if (rootFolder !== "invoices" || !folderName || !filename || extra.length || !content.byteLength) {
+    throw new Error("La ruta o el contenido del documento no son válidos.");
+  }
+  const token = await getMicrosoftGraphToken();
+  const driveId = await getDriveId(token);
+  if (createFolder) await ensureInvoiceFolder(token, driveId, folderName);
+  const folderResponse = await fetch(await folderUrl(folderName, token), {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!folderResponse.ok) throw new Error(`No fue posible acceder a la carpeta existente de SharePoint (${folderResponse.status}).`);
+  const folder = (await folderResponse.json()) as { id?: string };
+  if (!folder.id) throw new Error("SharePoint no devolvió el ID de la carpeta.");
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const dot = filename.lastIndexOf(".");
+    const candidate = attempt === 0 ? filename : `${dot > 0 ? filename.slice(0, dot) : filename}-${crypto.randomUUID()}${dot > 0 ? filename.slice(dot) : ""}`;
+    const sessionResponse = await fetch(
+      `https://graph.microsoft.com/v1.0/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(folder.id)}:/${encodeURIComponent(candidate)}:/createUploadSession`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ item: { name: candidate, "@microsoft.graph.conflictBehavior": "fail" } }),
+        cache: "no-store",
+      },
+    );
+    if (sessionResponse.status === 409 || sessionResponse.status === 412) continue;
+    if (!sessionResponse.ok) throw new Error(`No fue posible iniciar la carga en SharePoint (${sessionResponse.status}). ${await graphErrorDetail(sessionResponse)}`);
+    const session = (await sessionResponse.json()) as { uploadUrl?: string };
+    if (!session.uploadUrl) throw new Error("SharePoint no devolvió una URL de carga.");
+    const chunkSize = 10 * 1024 * 1024;
+    let conflict = false;
+    for (let offset = 0; offset < content.byteLength; offset += chunkSize) {
+      const end = Math.min(offset + chunkSize, content.byteLength);
+      let response: Response;
+      try {
+        response = await fetch(session.uploadUrl, {
+          method: "PUT",
+          headers: {
+            "Content-Type": contentType,
+            "Content-Length": String(end - offset),
+            "Content-Range": `bytes ${offset}-${end - 1}/${content.byteLength}`,
+          },
+          body: new Blob([content.slice(offset, end) as BlobPart], { type: contentType }),
+          cache: "no-store",
+        });
+      } catch (error) {
+        throw new Error(`No se pudo confirmar la carga de ${candidate} en la carpeta ${folderName}; solicita revisión.`, { cause: error });
+      }
+      if (response.status === 409 || response.status === 412) {
+        conflict = true;
+        break;
+      }
+      if (!response.ok || (end === content.byteLength && response.status !== 200 && response.status !== 201)) {
+        throw new Error(`No fue posible confirmar la carga en SharePoint (${response.status}). ${await graphErrorDetail(response)}`);
+      }
+      if (end === content.byteLength) {
+        const uploaded = (await response.json()) as { name?: string };
+        if (uploaded.name !== candidate) throw new Error(`SharePoint no confirmó el nombre ${candidate} en la carpeta ${folderName}; solicita revisión.`);
+      }
+    }
+    if (!conflict) return { filename: candidate, objectKey: `invoices/${folderName}/${candidate}` };
+  }
+  throw new Error("No fue posible crear el archivo sin sobrescribir otro en SharePoint.");
+}
+
 export async function downloadDocument(objectKey: string) {
   const token = await getMicrosoftGraphToken();
   const response = await fetch(`${await documentUrl(objectKey, token)}:/content`, {

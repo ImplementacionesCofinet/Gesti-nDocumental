@@ -40,9 +40,15 @@ export function invoiceIsVisible(receivedAt: SQLWrapper, workflowState: SQLWrapp
   return and(
     invoiceReceivedOnOrAfterStartDate(receivedAt),
     sql`NOT (${workflowState} ? 'ownCompanyInvoiceExclusion')`,
+    sql`NOT (${workflowState} ? 'invoiceExclusion')`,
   );
 }
 
+export function isInvoiceExcluded(workflowState: Record<string, unknown>) {
+  return Object.hasOwn(workflowState, "ownCompanyInvoiceExclusion") ||
+    Object.hasOwn(workflowState, "invoiceExclusion");
+}
+
 export function isInvoiceVisible(receivedAt: string, workflowState: Record<string, unknown>) {
-  return isInvoiceReceivedOnOrAfterStartDate(receivedAt) && !Object.hasOwn(workflowState, "ownCompanyInvoiceExclusion");
+  return isInvoiceReceivedOnOrAfterStartDate(receivedAt) && !isInvoiceExcluded(workflowState);
 }

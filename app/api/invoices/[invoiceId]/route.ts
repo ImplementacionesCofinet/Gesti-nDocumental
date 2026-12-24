@@ -12,6 +12,8 @@ import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { renameInvoiceStorage } from "@/lib/document-storage";
 import { sendMicrosoftGraphMail } from "@/lib/microsoft-graph";
 import { invoiceIsVisible } from "@/lib/invoice-visibility";
+import { cufeConflictMessage, findInvoiceByCufe } from "@/lib/invoice-identity";
+import { databaseConstraint, databaseErrorCode } from "@/lib/db-errors";
 
 const workflowFieldsByRole: Record<AppRole, Set<string>> = {
   Administrador: new Set([
@@ -274,6 +276,15 @@ export async function PATCH(
       const prefix = documentUpdates.prefix ?? invoice.prefix;
       const folio = documentUpdates.folio ?? invoice.folio;
       const cufe = documentUpdates.cufe ?? invoice.cufe ?? "";
+      if (cufe) {
+        const cufeMatch = await findInvoiceByCufe(cufe);
+        if (cufeMatch.kind === "hidden" || cufeMatch.kind === "ambiguous") {
+          return Response.json({ error: cufeConflictMessage(cufeMatch.kind) }, { status: 409 });
+        }
+        if (cufeMatch.kind === "active" && cufeMatch.invoice.id !== invoiceId) {
+          return Response.json({ error: "Ya existe otro documento con ese CUFE." }, { status: 409 });
+        }
+      }
       const duplicateConditions = [
         sql`(
           regexp_replace(regexp_replace(${invoiceRecords.supplierNit}, '[.[:space:]]', '', 'g'), '-[0-9]$', '') = ${supplierNit}
@@ -281,7 +292,7 @@ export async function PATCH(
           AND lower(${invoiceRecords.folio}) = ${folio.toLowerCase()}
         )`,
       ];
-      if (cufe) duplicateConditions.push(sql`lower(${invoiceRecords.cufe}) = ${cufe.toLowerCase()}`);
+      if (cufe) duplicateConditions.push(sql`lower(btrim(${invoiceRecords.cufe})) = ${cufe.toLowerCase()}`);
       const [duplicate] = await db.select({ id: invoiceRecords.id }).from(invoiceRecords)
         .where(and(sql`${invoiceRecords.id} <> ${invoiceId}`, or(...duplicateConditions)))
         .limit(1);
@@ -641,6 +652,9 @@ export async function PATCH(
       const pdf = files.find((file) => file.fileKind === "pdf");
       const currentDate = pdf?.filename.match(/^(\d{4}-\d{2}-\d{2})_/)?.[1] || invoice.receivedAt.slice(0, 10);
       const issueDate = typeof updates.issueDate === "string" && updates.issueDate ? updates.issueDate : currentDate;
+      const namingChanged = (["number", "prefix", "folio", "supplier"] as const)
+        .some((field) => documentUpdates[field] !== undefined && documentUpdates[field] !== invoice[field]) ||
+        issueDate !== currentDate;
       const targetBaseName = invoiceFilenameBase({
         issueDate,
         receivedAt: invoice.receivedAt,
@@ -649,7 +663,17 @@ export async function PATCH(
         number: documentUpdates.number ?? invoice.number,
         supplier: documentUpdates.supplier ?? invoice.supplier,
       });
-      renamedFiles = await renameInvoiceStorage(files, targetBaseName);
+      const cufeChanged = documentUpdates.cufe !== undefined &&
+        (documentUpdates.cufe ?? "").trim().toLowerCase() !== (invoice.cufe ?? "").trim().toLowerCase();
+      const storageWouldChange = files.some((file) => {
+        const parts = file.objectKey.split("/");
+        return parts[1] !== targetBaseName ||
+          ((file.fileKind === "pdf" || file.fileKind === "xml") && parts[2] !== `${targetBaseName}.${file.fileKind}`);
+      });
+      if (cufeChanged && namingChanged && storageWouldChange) {
+        return Response.json({ error: "Guarda el cambio de CUFE por separado antes de cambiar datos que renombren archivos." }, { status: 409 });
+      }
+      if (namingChanged) renamedFiles = await renameInvoiceStorage(files, targetBaseName);
     }
 
     const [updated] = await updateInvoiceWithEvent({
@@ -810,6 +834,9 @@ export async function PATCH(
 
     return Response.json({ id: updated.invoiceId, workflowState, history, warnings });
   } catch (error) {
+    if (databaseErrorCode(error) === "23505" && databaseConstraint(error) === "uq_invoice_records_cufe_active") {
+      return Response.json({ error: "Ya existe otro documento con ese CUFE." }, { status: 409 });
+    }
     if (error instanceof DrizzleQueryError) {
       console.error("No fue posible actualizar la factura en la base de datos:", error.cause ?? error);
       return Response.json({ error: "No fue posible actualizar la factura. Inténtalo de nuevo o contacta al administrador." }, { status: 500 });

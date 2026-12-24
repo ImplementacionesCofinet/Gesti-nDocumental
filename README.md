@@ -56,7 +56,20 @@ Los roles permitidos son `Administrador`, `Radicador`, `Aprobador`, `Contabilida
 
 El reporte DIAN y la carga masiva omiten `Application response`; la sincronización del buzón también omite respuestas independientes, pero conserva las facturas `AttachedDocument` que incluyan una respuesta de validación. Los PDF de faltantes pueden llamarse `CUFE.pdf`, `NIT_PREFIJO_FOLIO.pdf`, `NIT_FOLIO.pdf` o `NIT_SIN_PREFIJO_FOLIO.pdf`; las coincidencias ambiguas no se radican. Se eliminan puntos y espacios del NIT o cédula, y el dígito de verificación solo cuando está separado por guion.
 
+El CUFE se compara sin distinguir mayúsculas y espacios exteriores entre entradas manuales, buzón y carga masiva. Si el buzón encuentra una factura activa, añade los archivos faltantes sin sobrescribir los de SharePoint; una radicación manual repetida se rechaza. La carga masiva reutiliza la factura y agrega el PDF faltante cuando está en la bandeja del usuario. Si solo existe un registro oculto o hay varias coincidencias activas, se solicita revisión. Para editar el CUFE y otros datos que cambien nombres de archivos, guarda primero el CUFE por separado.
+
 ## Base de datos
+
+### Despliegue de la protección de CUFE
+
+Respaldar y coordinar una ventana sin usuarios ni escritores; el operador pausa los programadores externos y espera a que terminen las ejecuciones en curso. El repositorio no declara cron en `vercel.json`, pero la conciliación DIAN puede iniciar una sincronización y existe una ruta autenticada para programadores externos. No reanudar escritores hasta terminar los cuatro pasos:
+
+1. Desplegar el código nuevo que reconoce `invoiceExclusion` y la marca anterior.
+2. Revisar `docs/ajustes-dic-2026/cufe-duplicados-consulta.sql`. La persona responsable elige explícitamente cada sobrante y su conservada del buzón con XML y `source_key` igual al CUFE, sustituye los valores de `docs/ajustes-dic-2026/cufe-ocultar.sql` y ejecuta el script completo en una sesión. El lote activo aborta toda la operación. Revisar los resultados antes y después y guardar el identificador de operación. La ocultación conserva los datos y eventos de ambos expedientes, pero no los combina ni revierte pagos.
+3. Ejecutar `docs/ajustes-dic-2026/cufe-verificar-activos.sql`: debe devolver cero filas, sin límite de fecha. Si hay resultados, detenerse y revisarlos.
+4. Ejecutar `docs/ajustes-dic-2026/cufe-indice.sql` completo en una sesión. Bajo bloqueo vuelve a verificar duplicados y aborta sin crear el índice si encuentra alguno. Comprobar el índice y repetir la verificación antes de reanudar.
+
+Ante un error transaccional, ejecutar `ROLLBACK` y no reanudar escritores hasta revisar. `cufe-ocultar-revertir.sql` revierte una ocultación mediante evento compensatorio, pero se detiene si existe otro registro activo con ese CUFE. `cufe-indice-revertir.sql` retira la protección única; requiere escritores pausados y una decisión explícita porque vuelve a permitir carreras. No usar estos scripts sobre CONTECAR/VALSA número `1`.
 
 Las migraciones PostgreSQL se encuentran en `drizzle/postgres/`. Según JP, 0010 y 0011 ya se aplicaron en producción mediante SQL Editor, pero la base no tiene historial de migraciones Drizzle. **No ejecutar `pnpm db:migrate` ni `drizzle-kit push` contra producción**, ni insertar marcas de historial manualmente. En una base vacía, 0008 falla porque crea una clave foránea antes de su índice único; esta deuda requiere una solución independiente.
 

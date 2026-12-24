@@ -1138,6 +1138,8 @@ export default function Home() {
       }
 
       let registered = 0
+      let reused = 0
+      let attached = 0
       const registeredRows = new Set<number>()
       for (const { file, row } of assignments) {
         const isoDate = row.issueDate.match(/^(\d{4})-(\d{2})-(\d{2})/)
@@ -1171,14 +1173,17 @@ export default function Home() {
         form.set("documentType", documentType)
         form.set("description", "Documento identificado en la conciliación con el listado DIAN.")
         form.set("cufe", row.cufe)
+        form.set("source", "dian_bulk")
         form.set("issueDate", issueDate)
         form.set("file", file)
 
         try {
           const response = await fetch("/api/invoices", { method: "POST", body: form, cache: "no-store" })
-          const payload = await response.json() as { error?: string }
+          const payload = await response.json() as { error?: string; reused?: boolean; attached?: boolean }
           if (!response.ok) throw new Error(payload.error || "No fue posible registrar el PDF.")
           registered += 1
+          if (payload.reused) reused += 1
+          if (payload.attached) attached += 1
           registeredRows.add(row.rowNumber)
         } catch (error) {
           issues.push(`${file.name}: ${error instanceof Error ? error.message : "falló el registro"}`)
@@ -1195,7 +1200,7 @@ export default function Home() {
         await hydratePersistedInvoices()
       }
       setDianBulkSummary(
-        `Se registraron ${registered} de ${selectedFiles.length} PDF.` +
+        `Se procesaron ${registered} de ${selectedFiles.length} PDF; ${reused} correspondían a facturas existentes y ${attached} se adjuntaron a ellas.` +
         (omitted.length ? ` Omitidos: ${omitted.join(" · ")}.` : "") +
         (issues.length ? ` Revisa: ${issues.join(" · ")}.` : ""),
       )
