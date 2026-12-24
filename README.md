@@ -58,6 +58,8 @@ El reporte DIAN y la carga masiva omiten `Application response`; la sincronizaci
 
 El CUFE se compara sin distinguir mayúsculas y espacios exteriores entre entradas manuales, buzón y carga masiva. Si el buzón encuentra una factura activa, añade los archivos faltantes sin sobrescribir los de SharePoint; una radicación manual repetida se rechaza. La carga masiva reutiliza la factura y agrega el PDF faltante cuando está en la bandeja del usuario. Si solo existe un registro oculto o hay varias coincidencias activas, se solicita revisión. Para editar el CUFE y otros datos que cambien nombres de archivos, guarda primero el CUFE por separado.
 
+Los fallos de radicación se registran en el servidor con la etapa y, cuando están disponibles, el estado HTTP y código de Graph o el SQLSTATE, sin incluir nombres de archivos ni detalles de la respuesta. Solo se reintenta con otro nombre ante un 409 `nameAlreadyExists`; otros errores se detienen.
+
 ## Base de datos
 
 ### Despliegue de la protección de CUFE

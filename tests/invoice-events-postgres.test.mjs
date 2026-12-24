@@ -18,6 +18,7 @@ if (!connectionString) {
   let beforeBatch
   let beforeMove
   let beforeUpload
+  let useRealStorage = false
   let storageNameCollision = false
   let eventConnectionFailure = false
   let actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
@@ -84,8 +85,13 @@ if (!connectionString) {
   mock.module(new URL("../auth.ts", import.meta.url), {
     namedExports: { roleAssignments: () => ({}), userProfiles: () => ({}) },
   })
+  mock.module(new URL("../lib/microsoft-graph.ts", import.meta.url), {
+    namedExports: { getMicrosoftGraphToken: async () => "test", sendMicrosoftGraphMail: async (message) => { sentEmails.push(message) } },
+  })
+  const actualStorage = await import("../lib/document-storage.ts")
   mock.module(new URL("../lib/document-storage.ts", import.meta.url), {
     namedExports: {
+      DocumentStorageError: actualStorage.DocumentStorageError,
       isDocumentStorageConfigured: () => true,
       uploadDocument: async (key) => {
         uploads.push(key)
@@ -95,8 +101,9 @@ if (!connectionString) {
           await hook()
         }
       },
-      uploadNewDocument: async (key) => {
+      uploadNewDocument: async (key, bytes, contentType, createFolder) => {
         uploads.push(key)
+        if (useRealStorage) return actualStorage.uploadNewDocument(key, bytes, contentType, createFolder)
         if (beforeUpload) {
           const hook = beforeUpload
           beforeUpload = undefined
@@ -113,10 +120,6 @@ if (!connectionString) {
       renameInvoiceStorage: async () => [],
     },
   })
-  mock.module(new URL("../lib/microsoft-graph.ts", import.meta.url), {
-    namedExports: { getMicrosoftGraphToken: async () => "test", sendMicrosoftGraphMail: async (message) => { sentEmails.push(message) } },
-  })
-
   const originalFetch = globalThis.fetch
   const originalEnv = { ...process.env }
   Object.assign(process.env, {
@@ -766,6 +769,89 @@ if (!connectionString) {
     assert.equal(response.status, 409, JSON.stringify(body))
     assert.match(body.error, /CUFE/)
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_records WHERE cufe = $1", [cufe])).rows[0].n, 1)
+  })
+
+  test("radicación DIAN con y sin CUFE usa la sesión de Graph y respeta el índice", async () => {
+    actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+    const oldDrive = process.env.SHAREPOINT_DRIVE_ID
+    process.env.SHAREPOINT_DRIVE_ID = "test-drive"
+    useRealStorage = true
+    const sessions = new Map()
+    let sessionId = 0
+    globalThis.fetch = async (input, options = {}) => {
+      const url = String(input)
+      if (url.includes("/root:/") && !options.method) return Response.json({ id: "folder-id" })
+      if (url.endsWith(":/createUploadSession")) {
+        const body = JSON.parse(options.body)
+        assert.equal(body.item["@microsoft.graph.conflictBehavior"], "fail")
+        const id = String(++sessionId)
+        sessions.set(id, body.item.name)
+        return Response.json({ uploadUrl: `https://upload.example.test/${id}` })
+      }
+      if (url.startsWith("https://upload.example.test/")) {
+        assert.equal(options.headers.Authorization, undefined)
+        return Response.json({ name: sessions.get(url.split("/").at(-1)) }, { status: 201 })
+      }
+      throw new Error("Llamada de Graph no prevista")
+    }
+    try {
+      for (const [folio, cufe] of [["3241", "f".repeat(96)], ["3242", ""]]) {
+        const form = manualForm(`RYG-${folio}`)
+        form.set("prefix", "RYG")
+        form.set("folio", folio)
+        form.set("supplierNit", "800205179")
+        form.set("cufe", cufe)
+        form.set("source", "dian_bulk")
+        form.set("file", new File(["%PDF-1.4 test"], `800205179_RYG_${folio}.pdf`, { type: "application/pdf" }))
+        const response = await createInvoice(new Request("http://localhost/api/invoices", { method: "POST", body: form }))
+        const body = await response.json()
+        assert.equal(response.status, 201, JSON.stringify(body))
+        const result = await pool.query("SELECT cufe FROM invoice_records WHERE id = $1", [body.id])
+        assert.equal(result.rows[0].cufe, cufe || null)
+        assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_files WHERE invoice_id = $1", [body.id])).rows[0].n, 1)
+      }
+    } finally {
+      useRealStorage = false
+      globalThis.fetch = originalFetch
+      if (oldDrive === undefined) delete process.env.SHAREPOINT_DRIVE_ID
+      else process.env.SHAREPOINT_DRIVE_ID = oldDrive
+    }
+  })
+
+  test("fallo de Graph en radicación registra código y etapa sin datos sensibles", async (t) => {
+    actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+    const oldDrive = process.env.SHAREPOINT_DRIVE_ID
+    process.env.SHAREPOINT_DRIVE_ID = "test-drive"
+    useRealStorage = true
+    const logs = []
+    t.mock.method(console, "error", (...args) => logs.push(args))
+    let attempts = 0
+    globalThis.fetch = async (input, options = {}) => {
+      if (String(input).includes("/root:/") && !options.method) return Response.json({ id: "folder-id" })
+      if (String(input).endsWith(":/createUploadSession")) {
+        attempts += 1
+        return Response.json({ error: { code: "accessDenied", message: "dato sensible" } }, { status: 409 })
+      }
+      throw new Error("Llamada de Graph no prevista")
+    }
+    try {
+      const form = manualForm("DATO-PRIVADO")
+      form.set("source", "dian_bulk")
+      const response = await createInvoice(new Request("http://localhost/api/invoices", { method: "POST", body: form }))
+      assert.equal(response.status, 500)
+      assert.equal(attempts, 1)
+      const diagnostic = logs.find(([message]) => message === "No fue posible registrar la factura manualmente:")?.[1]
+      assert.deepEqual(diagnostic, {
+        phase: "subir_pdf", category: "sharepoint", operation: "iniciar_sesion",
+        httpStatus: 409, graphCode: "accessDenied",
+      })
+      assert.doesNotMatch(JSON.stringify(logs), /DATO-PRIVADO|dato sensible|900123456/)
+    } finally {
+      useRealStorage = false
+      globalThis.fetch = originalFetch
+      if (oldDrive === undefined) delete process.env.SHAREPOINT_DRIVE_ID
+      else process.env.SHAREPOINT_DRIVE_ID = oldDrive
+    }
   })
 
   test("edición de CUFE y datos que renombrarían archivos se guarda por separado", async () => {

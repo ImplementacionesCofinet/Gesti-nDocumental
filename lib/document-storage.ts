@@ -2,6 +2,31 @@ import { getMicrosoftGraphToken } from "@/lib/microsoft-graph";
 
 let resolvedDriveId: string | undefined;
 
+export class DocumentStorageError extends Error {
+  constructor(
+    public readonly operation: string,
+    public readonly status: number,
+    public readonly graphCode: string | undefined,
+  ) {
+    super(`Falló la operación de SharePoint ${operation} (HTTP ${status}${graphCode ? `, ${graphCode}` : ""}).`);
+    this.name = "DocumentStorageError";
+  }
+}
+
+async function storageResponseError(operation: string, response: Response) {
+  const text = await response.text();
+  let code: unknown;
+  try {
+    code = JSON.parse(text)?.error?.code;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  const graphCode = typeof code === "string" && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(code)
+    ? code
+    : undefined;
+  return new DocumentStorageError(operation, response.status, graphCode);
+}
+
 async function graphErrorDetail(response: Response) {
   const detail = await response.clone().text();
   return detail.slice(0, 500);
@@ -19,8 +44,7 @@ async function getDriveId(token: string) {
     cache: "no-store",
   });
   if (!response.ok) {
-    const detail = await graphErrorDetail(response);
-    throw new Error(`No fue posible resolver la biblioteca de SharePoint (${response.status}). ${detail}`);
+    throw await storageResponseError("resolver_biblioteca", response);
   }
   const drive = (await response.json()) as { id?: string };
   if (!drive.id) throw new Error("Microsoft Graph no devolvió el ID de la biblioteca de SharePoint.");
@@ -67,8 +91,7 @@ async function ensureFolderPath(token: string, driveId: string, segments: string
       continue;
     }
     if (existing.status !== 404) {
-      const detail = await graphErrorDetail(existing);
-      throw new Error(`No fue posible comprobar la carpeta de SharePoint (${existing.status}). ${detail}`);
+      throw await storageResponseError("comprobar_carpeta", existing);
     }
 
     const childrenUrl = parentId
@@ -80,9 +103,9 @@ async function ensureFolderPath(token: string, driveId: string, segments: string
       body: JSON.stringify({ name: segment, folder: {}, "@microsoft.graph.conflictBehavior": "fail" }),
       cache: "no-store",
     });
-    if (!created.ok && created.status !== 409) {
-      const detail = await graphErrorDetail(created);
-      throw new Error(`No fue posible crear la carpeta '${segment}' en SharePoint (${created.status}). ${detail}`);
+    if (!created.ok) {
+      const error = await storageResponseError("crear_carpeta", created);
+      if (error.status !== 409 || error.graphCode !== "nameAlreadyExists") throw error;
     }
 
     if (created.ok) {
@@ -91,7 +114,7 @@ async function ensureFolderPath(token: string, driveId: string, segments: string
       parentId = folder.id;
     } else {
       const resolved = await fetch(folderUrl, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
-      if (!resolved.ok) throw new Error(`No fue posible resolver la carpeta '${segment}' en SharePoint (${resolved.status}).`);
+      if (!resolved.ok) throw await storageResponseError("resolver_carpeta", resolved);
       const folder = (await resolved.json()) as { id?: string };
       if (!folder.id) throw new Error("SharePoint no devolvió el ID de la carpeta creada.");
       parentId = folder.id;
@@ -142,7 +165,7 @@ export async function uploadNewDocument(
     headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
   });
-  if (!folderResponse.ok) throw new Error(`No fue posible acceder a la carpeta existente de SharePoint (${folderResponse.status}).`);
+  if (!folderResponse.ok) throw await storageResponseError("acceder_carpeta", folderResponse);
   const folder = (await folderResponse.json()) as { id?: string };
   if (!folder.id) throw new Error("SharePoint no devolvió el ID de la carpeta.");
 
@@ -158,8 +181,11 @@ export async function uploadNewDocument(
         cache: "no-store",
       },
     );
-    if (sessionResponse.status === 409 || sessionResponse.status === 412) continue;
-    if (!sessionResponse.ok) throw new Error(`No fue posible iniciar la carga en SharePoint (${sessionResponse.status}). ${await graphErrorDetail(sessionResponse)}`);
+    if (!sessionResponse.ok) {
+      const error = await storageResponseError("iniciar_sesion", sessionResponse);
+      if (error.status === 409 && error.graphCode === "nameAlreadyExists") continue;
+      throw error;
+    }
     const session = (await sessionResponse.json()) as { uploadUrl?: string };
     if (!session.uploadUrl) throw new Error("SharePoint no devolvió una URL de carga.");
     const chunkSize = 10 * 1024 * 1024;
@@ -181,12 +207,13 @@ export async function uploadNewDocument(
       } catch (error) {
         throw new Error(`No se pudo confirmar la carga de ${candidate} en la carpeta ${folderName}; solicita revisión.`, { cause: error });
       }
-      if (response.status === 409 || response.status === 412) {
-        conflict = true;
-        break;
-      }
       if (!response.ok || (end === content.byteLength && response.status !== 200 && response.status !== 201)) {
-        throw new Error(`No fue posible confirmar la carga en SharePoint (${response.status}). ${await graphErrorDetail(response)}`);
+        const error = await storageResponseError("subir_fragmento", response);
+        if (error.status === 409 && error.graphCode === "nameAlreadyExists") {
+          conflict = true;
+          break;
+        }
+        throw error;
       }
       if (end === content.byteLength) {
         const uploaded = (await response.json()) as { name?: string };
@@ -195,7 +222,7 @@ export async function uploadNewDocument(
     }
     if (!conflict) return { filename: candidate, objectKey: `invoices/${folderName}/${candidate}` };
   }
-  throw new Error("No fue posible crear el archivo sin sobrescribir otro en SharePoint.");
+  throw new DocumentStorageError("crear_archivo", 409, "nameAlreadyExists");
 }
 
 export async function downloadDocument(objectKey: string) {

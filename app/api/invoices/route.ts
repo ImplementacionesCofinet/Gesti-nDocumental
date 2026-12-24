@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, notLike, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
-import { isDocumentStorageConfigured, uploadNewDocument } from "@/lib/document-storage";
+import { DocumentStorageError, isDocumentStorageConfigured, uploadNewDocument } from "@/lib/document-storage";
 import { invoiceFilenameBase } from "@/lib/document-naming.js";
 import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
 import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
@@ -47,7 +47,7 @@ async function attachBulkPdf(
       metadata: { filename: stored.filename, fileKind: "pdf", source: "carga_masiva_dian" },
     });
   } catch (error) {
-    console.error("Verificar el archivo de carga masiva en SharePoint tras el fallo de registro:", stored.objectKey);
+    console.error("Verificar el archivo de carga masiva en SharePoint tras el fallo de registro.");
     throw error;
   }
   return Response.json({ id: invoice.id, reused: true, attached: true });
@@ -277,6 +277,7 @@ export async function POST(request: Request) {
 
   let uploadedObjectKey: string | undefined;
   let invoiceId: string | undefined;
+  let phase = "validar";
   try {
     const form = await request.formData();
     const file = form.get("file");
@@ -326,14 +327,19 @@ export async function POST(request: Request) {
     }
 
     const db = getDb();
+    phase = "consultar_cufe";
     const cufeMatch = cufe ? await findInvoiceByCufe(cufe) : { kind: "none" as const };
     if (cufeMatch.kind === "hidden" || cufeMatch.kind === "ambiguous") {
       return Response.json({ error: cufeConflictMessage(cufeMatch.kind) }, { status: 409 });
     }
     if (cufeMatch.kind === "active") {
-      if (bulkDian) return await attachBulkPdf(cufeMatch.invoice, bytes, user);
+      if (bulkDian) {
+        phase = "adjuntar_pdf_existente";
+        return await attachBulkPdf(cufeMatch.invoice, bytes, user);
+      }
       return Response.json({ error: "Ya existe un documento con ese CUFE o con el mismo NIT, prefijo y folio." }, { status: 409 });
     }
+    phase = "verificar_duplicados";
     const duplicateConditions = [
       sql`(
         regexp_replace(regexp_replace(${invoiceRecords.supplierNit}, '[.[:space:]]', '', 'g'), '-[0-9]$', '') = ${supplierNit}
@@ -369,8 +375,10 @@ export async function POST(request: Request) {
       comments: [],
     };
 
+    phase = "subir_pdf";
     const stored = await uploadNewDocument(uploadedObjectKey, bytes, "application/pdf", true);
     uploadedObjectKey = stored.objectKey;
+    phase = "registrar_factura";
     const invoiceQuery = insertInvoiceWithEventQuery({
       id: invoiceId,
       sourceKey: `manual:${invoiceId}`,
@@ -433,15 +441,28 @@ export async function POST(request: Request) {
       if (databaseErrorCode(error) !== "23505" || !cufe) throw error;
       const concurrent = await findInvoiceByCufe(cufe);
       if (concurrent.kind !== "active") throw error;
-      console.error("Verificar PDF no registrado en SharePoint tras conflicto de CUFE:", stored.objectKey);
-      if (bulkDian) return await attachBulkPdf(concurrent.invoice, bytes, user);
+      console.error("Verificar PDF no registrado en SharePoint tras conflicto de CUFE.");
+      if (bulkDian) {
+        phase = "adjuntar_pdf_existente";
+        return await attachBulkPdf(concurrent.invoice, bytes, user);
+      }
       return Response.json({ error: "Ya existe un documento con ese CUFE." }, { status: 409 });
     }
 
     return Response.json({ id: invoiceId }, { status: 201 });
   } catch (error) {
-    if (uploadedObjectKey) console.error("Verificar el PDF en SharePoint tras el fallo de radicación:", uploadedObjectKey);
-    console.error("No fue posible registrar la factura manualmente:", error);
+    if (uploadedObjectKey) console.error("Verificar el PDF en SharePoint tras el fallo de radicación.");
+    const dbCode = databaseErrorCode(error);
+    console.error("No fue posible registrar la factura manualmente:", {
+      phase,
+      category: error instanceof DocumentStorageError ? "sharepoint" : dbCode ? "base_de_datos" : "inesperado",
+      ...(dbCode ? { sqlstate: dbCode } : {}),
+      ...(error instanceof DocumentStorageError ? {
+        operation: error.operation,
+        httpStatus: error.status,
+        graphCode: error.graphCode ?? "desconocido",
+      } : {}),
+    });
     return Response.json({ error: "No fue posible registrar la factura. Inténtalo de nuevo o contacta al administrador." }, { status: 500 });
   }
 }
