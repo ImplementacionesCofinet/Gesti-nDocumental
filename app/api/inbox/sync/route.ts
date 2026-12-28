@@ -262,8 +262,11 @@ async function nextAccountCollectionNumber() {
 async function graphJson<T>(url: string, token: string): Promise<T> {
   const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
   if (!response.ok) {
-    const detail = await response.text();
-    throw new Error(`Microsoft Graph respondió ${response.status}: ${detail.slice(0, 240)}`);
+    let code: unknown;
+    try { code = (await response.json())?.error?.code; } catch { code = undefined; }
+    const graphCode = typeof code === "string" && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(code) ? code : undefined;
+    console.error("Error de Microsoft Graph", { operation: "consultar_buzon", status: response.status, graphCode: graphCode ?? "no_disponible" });
+    throw new Error(`Microsoft Graph respondió HTTP ${response.status}${graphCode ? `, ${graphCode}` : ""}.`);
   }
   return (await response.json()) as T;
 }
@@ -481,7 +484,7 @@ async function ingestZip(
     const id = crypto.randomUUID();
     const objectKey = `invoices/${storageFolder}/${isPrimaryDocument ? filename : `${id}-${filename}`}`;
     const contentType = file.kind === "pdf" ? "application/pdf" : file.kind === "xml" ? "application/xml" : "application/octet-stream";
-    const stored = await uploadNewDocument(objectKey, file.content, contentType, !existing);
+    const stored = await uploadNewDocument(objectKey, file.content, contentType, !existing, id);
     await registerUploadedInboxFile({
       id,
       invoiceId,

@@ -101,9 +101,9 @@ if (!connectionString) {
           await hook()
         }
       },
-      uploadNewDocument: async (key, bytes, contentType, createFolder) => {
+      uploadNewDocument: async (key, bytes, contentType, createFolder, fileId) => {
         uploads.push(key)
-        if (useRealStorage) return actualStorage.uploadNewDocument(key, bytes, contentType, createFolder)
+        if (useRealStorage) return actualStorage.uploadNewDocument(key, bytes, contentType, createFolder, fileId)
         if (beforeUpload) {
           const hook = beforeUpload
           beforeUpload = undefined
@@ -136,6 +136,7 @@ if (!connectionString) {
   const { POST: moveInvoice } = await import("../app/api/invoices/[invoiceId]/move/route.ts")
   const { POST: preparePayment } = await import("../app/api/payment-batches/route.ts")
   const { POST: syncInbox } = await import("../app/api/inbox/sync/route.ts")
+  const { POST: recoverInbox } = await import("../app/api/admin/inbox-recovery/route.ts")
   const { POST: conciliate } = await import("../app/api/dian/conciliate/route.ts")
   const { GET: listInvoices } = await import("../app/api/invoices/route.ts")
   const { GET: listPendingApprovals } = await import("../app/api/accounting/pending-approvals/route.ts")
@@ -263,6 +264,103 @@ if (!connectionString) {
   async function disableEventFailure() {
     await pool.query("DROP TRIGGER test_fail_event ON factura_eventos")
   }
+
+  test("recuperación administrativa previsualiza, confirma y reanuda sin modificar facturas", async () => {
+    const variants = [
+      ["good", "1".repeat(96), "2026-12-23 00:00:00"],
+      ["partial", "2".repeat(96), "2026-12-23 05:00:00+00"],
+      ["mismatch", "3".repeat(96), "2026-12-24T00:00:00Z"],
+      ["missing", "4".repeat(96), "2026-12-24T00:00:00Z"],
+      ["nocufe", null, "2026-12-24T00:00:00Z"],
+      ["old", "5".repeat(96), "2026-12-23 04:59:59+00"],
+      ["dberror", "6".repeat(96), "2026-12-24T00:00:00Z"],
+      ["denied", "7".repeat(96), "2026-12-24T00:00:00Z"],
+      ["noattachment", "8".repeat(96), "2026-12-24T00:00:00Z"],
+    ]
+    for (const [variant, cufe, created] of variants) {
+      const id = `recovery-${variant}`
+      await pool.query(`INSERT INTO invoice_records
+        (id, source_key, number, folio, supplier, cufe, received_at, recipient_name, recipient_nit, mailbox, source_message_id, source_attachment_id, created_at)
+        VALUES ($1, $1, $1, $1, 'Proveedor', $2, '2026-12-23T12:00:00Z', 'Receptor', '901373083', 'buzon@example.test', $3, $4, $5)`,
+      [id, cufe, `message-${variant}`, `attachment-${variant}`, created])
+      await pool.query(`INSERT INTO factura_eventos (factura_id, tipo_evento, metadata) VALUES ($1, 'radicacion', $2::jsonb)`,
+        [id, JSON.stringify({ source: "correo", mailbox: "buzon@example.test", messageId: `message-${variant}`, attachmentId: `attachment-${variant}` })])
+    }
+    const before = (await pool.query("SELECT * FROM invoice_records WHERE id LIKE 'recovery-%' ORDER BY id")).rows
+    const countBefore = (await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id LIKE 'recovery-%'")).rows[0].n
+    globalThis.fetch = async (input) => {
+      const url = decodeURIComponent(String(input))
+      if (url.includes("message-missing")) return Response.json({ error: { code: "ErrorItemNotFound", message: "privado" } }, { status: 404 })
+      if (url.includes("message-denied")) return Response.json({ error: { code: "accessDenied", message: "dato privado" } }, { status: 403 })
+      if (url.includes("attachment-noattachment")) return Response.json({ error: { code: "ErrorItemNotFound", message: "privado" } }, { status: 404 })
+      if (url.includes("/attachments/")) {
+        const variant = /attachment-([a-z]+)/.exec(url)?.[1]
+        const item = variants.find(([name]) => name === variant)
+        const cufe = variant === "mismatch" ? "f".repeat(96) : item?.[1] ?? "a".repeat(96)
+        const xml = `<Invoice><UUID>${cufe}</UUID><IssueDate>2026-12-23</IssueDate></Invoice>`
+        const zip = zipSync({ "factura.pdf": strToU8("%PDF-1.4"), "factura.xml": strToU8(xml) })
+        return Response.json({ name: "factura.zip", contentBytes: Buffer.from(zip).toString("base64") })
+      }
+      if (url.includes("/messages/")) return Response.json({ id: "message" })
+      throw new Error("Graph no previsto")
+    }
+    const request = (body) => new Request("http://localhost/api/admin/inbox-recovery", { method: "POST", body: JSON.stringify(body) })
+    const apply = (ids) => recoverInbox(request({ dryRun: false, confirmacion: "RECUPERAR ARCHIVOS", ids }))
+    try {
+      actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+      assert.equal((await recoverInbox(request({}))).status, 403)
+      actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+      assert.equal((await recoverInbox(request({ dryRun: false, ids: ["recovery-good"] }))).status, 400)
+      const preview = await (await recoverInbox(request({ despuesDe: "recovery-" }))).json()
+      assert.equal(preview.dryRun, true)
+      const results = Object.fromEntries(preview.resultados.map((row) => [row.id, row]))
+      assert.equal(results["recovery-good"].estado, "previsualizada")
+      assert.equal(results["recovery-good"].archivos.length, 2)
+      assert.equal(results["recovery-partial"].estado, "previsualizada")
+      assert.match(results["recovery-mismatch"].detalle, /CUFE/)
+      assert.equal(results["recovery-missing"].correoEncontrado, false)
+      assert.equal(results["recovery-denied"].correoEncontrado, null)
+      assert.match(results["recovery-denied"].detalle, /403.*accessDenied/)
+      assert.doesNotMatch(results["recovery-denied"].detalle, /dato privado/)
+      assert.equal(results["recovery-noattachment"].correoEncontrado, true)
+      assert.equal(results["recovery-noattachment"].adjuntoEncontrado, false)
+      assert.match(results["recovery-nocufe"].detalle, /CUFE/)
+      assert.match(results["recovery-old"].detalle, /antes/)
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_files WHERE invoice_id LIKE 'recovery-%'")).rows[0].n, 0)
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id LIKE 'recovery-%'")).rows[0].n, countBefore)
+
+      const rejected = await (await apply(["recovery-mismatch", "recovery-missing", "recovery-nocufe", "recovery-old", "recovery-denied", "recovery-noattachment"])).json()
+      assert.ok(rejected.resultados.every((row) => row.estado === "omitida"))
+      const completed = await (await apply(["recovery-good"])).json()
+      assert.equal(completed.resultados[0].estado, "recuperada")
+      const files = await pool.query("SELECT file_kind FROM invoice_files WHERE invoice_id = 'recovery-good' ORDER BY file_kind")
+      assert.deepEqual(files.rows.map((row) => row.file_kind), ["pdf", "xml"])
+      const events = await pool.query("SELECT origen, motivo_comentario, rol, metadata FROM factura_eventos WHERE factura_id = 'recovery-good' AND tipo_evento = 'documento_cargado'")
+      assert.equal(events.rowCount, 2)
+      assert.ok(events.rows.every((row) => row.origen === "admin" && row.rol === "Administrador" && row.motivo_comentario === "Recuperación de archivos tras falla de carga" && row.metadata.fileId))
+      assert.equal((await (await apply(["recovery-good"])).json()).resultados[0].estado, "omitida")
+
+      beforeUpload = async () => { beforeUpload = async () => { throw new Error("fallo simulado") } }
+      const partial = await (await apply(["recovery-partial"])).json()
+      assert.equal(partial.resultados[0].estado, "interrumpida")
+      assert.equal(partial.resultados[0].conciliacion.length, 4)
+      assert.deepEqual((await pool.query("SELECT file_kind FROM invoice_files WHERE invoice_id = 'recovery-partial'")).rows.map((row) => row.file_kind), ["pdf"])
+      assert.equal((await (await apply(["recovery-partial"])).json()).resultados[0].estado, "recuperada")
+      assert.deepEqual((await pool.query("SELECT file_kind FROM invoice_files WHERE invoice_id = 'recovery-partial' ORDER BY file_kind")).rows.map((row) => row.file_kind), ["pdf", "xml"])
+
+      await enableEventFailure()
+      try {
+        const failed = await (await apply(["recovery-dberror"])).json()
+        assert.equal(failed.resultados[0].estado, "interrumpida")
+        assert.equal(failed.resultados[0].conciliacion.length, 1)
+        assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_files WHERE invoice_id = 'recovery-dberror'")).rows[0].n, 0)
+      } finally { await disableEventFailure() }
+      assert.deepEqual((await pool.query("SELECT * FROM invoice_records WHERE id LIKE 'recovery-%' ORDER BY id")).rows, before)
+    } finally {
+      beforeUpload = undefined
+      globalThis.fetch = originalFetch
+    }
+  })
 
   test("radicación manual escribe factura, archivo y ambos eventos en PostgreSQL", async () => {
     const id = await create("101")
@@ -771,27 +869,15 @@ if (!connectionString) {
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM invoice_records WHERE cufe = $1", [cufe])).rows[0].n, 1)
   })
 
-  test("radicación DIAN con y sin CUFE usa la sesión de Graph y respeta el índice", async () => {
+  test("radicación DIAN con y sin CUFE usa PUT directo de Graph y respeta el índice", async () => {
     actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
     const oldDrive = process.env.SHAREPOINT_DRIVE_ID
     process.env.SHAREPOINT_DRIVE_ID = "test-drive"
     useRealStorage = true
-    const sessions = new Map()
-    let sessionId = 0
     globalThis.fetch = async (input, options = {}) => {
       const url = String(input)
-      if (url.includes("/root:/") && !options.method) return Response.json({ id: "folder-id" })
-      if (url.endsWith(":/createUploadSession")) {
-        const body = JSON.parse(options.body)
-        assert.equal(body.item["@microsoft.graph.conflictBehavior"], "fail")
-        const id = String(++sessionId)
-        sessions.set(id, body.item.name)
-        return Response.json({ uploadUrl: `https://upload.example.test/${id}` })
-      }
-      if (url.startsWith("https://upload.example.test/")) {
-        assert.equal(options.headers.Authorization, undefined)
-        return Response.json({ name: sessions.get(url.split("/").at(-1)) }, { status: 201 })
-      }
+      if (url.includes("/root:/") && !options.method) return url.endsWith(".pdf") ? new Response(null, { status: 404 }) : Response.json({ id: "folder-id" })
+      if (options.method === "PUT" && url.endsWith(":/content")) return Response.json({ name: decodeURIComponent(url.replace(/:\/content$/, "").split("/").at(-1)) }, { status: 201 })
       throw new Error("Llamada de Graph no prevista")
     }
     try {
@@ -827,11 +913,11 @@ if (!connectionString) {
     t.mock.method(console, "error", (...args) => logs.push(args))
     let attempts = 0
     globalThis.fetch = async (input, options = {}) => {
-      if (String(input).includes("/root:/") && !options.method) return Response.json({ id: "folder-id" })
-      if (String(input).endsWith(":/createUploadSession")) {
+      if (String(input).endsWith(".pdf") && !options.method) {
         attempts += 1
         return Response.json({ error: { code: "accessDenied", message: "dato sensible" } }, { status: 409 })
       }
+      if (String(input).includes("/root:/") && !options.method) return Response.json({ id: "folder-id" })
       throw new Error("Llamada de Graph no prevista")
     }
     try {
@@ -842,7 +928,7 @@ if (!connectionString) {
       assert.equal(attempts, 1)
       const diagnostic = logs.find(([message]) => message === "No fue posible registrar la factura manualmente:")?.[1]
       assert.deepEqual(diagnostic, {
-        phase: "subir_pdf", category: "sharepoint", operation: "iniciar_sesion",
+        phase: "subir_pdf", category: "sharepoint", operation: "comprobar_archivo",
         httpStatus: 409, graphCode: "accessDenied",
       })
       assert.doesNotMatch(JSON.stringify(logs), /DATO-PRIVADO|dato sensible|900123456/)

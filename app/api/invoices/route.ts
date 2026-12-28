@@ -34,7 +34,7 @@ async function attachBulkPdf(
     issueDate: "", receivedAt: invoice.receivedAt, prefix: invoice.prefix, folio: invoice.folio,
     number: invoice.number, supplier: invoice.supplier,
   });
-  const stored = await uploadNewDocument(`invoices/${folder}/${baseName}.pdf`, bytes, "application/pdf", false);
+  const stored = await uploadNewDocument(`invoices/${folder}/${baseName}.pdf`, bytes, "application/pdf", false, id);
   try {
     await insertInvoiceFileWithEventQuery({
       id, invoiceId: invoice.id, filename: stored.filename, fileKind: "pdf",
@@ -376,7 +376,7 @@ export async function POST(request: Request) {
     };
 
     phase = "subir_pdf";
-    const stored = await uploadNewDocument(uploadedObjectKey, bytes, "application/pdf", true);
+    const stored = await uploadNewDocument(uploadedObjectKey, bytes, "application/pdf", true, fileId);
     uploadedObjectKey = stored.objectKey;
     phase = "registrar_factura";
     const invoiceQuery = insertInvoiceWithEventQuery({

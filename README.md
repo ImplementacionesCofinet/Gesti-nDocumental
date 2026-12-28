@@ -56,9 +56,32 @@ Los roles permitidos son `Administrador`, `Radicador`, `Aprobador`, `Contabilida
 
 El reporte DIAN y la carga masiva omiten `Application response`; la sincronización del buzón también omite respuestas independientes, pero conserva las facturas `AttachedDocument` que incluyan una respuesta de validación. Los PDF de faltantes pueden llamarse `CUFE.pdf`, `NIT_PREFIJO_FOLIO.pdf`, `NIT_FOLIO.pdf` o `NIT_SIN_PREFIJO_FOLIO.pdf`; las coincidencias ambiguas no se radican. Se eliminan puntos y espacios del NIT o cédula, y el dígito de verificación solo cuando está separado por guion.
 
-El CUFE se compara sin distinguir mayúsculas y espacios exteriores entre entradas manuales, buzón y carga masiva. Si el buzón encuentra una factura activa, añade los archivos faltantes sin sobrescribir los de SharePoint; una radicación manual repetida se rechaza. La carga masiva reutiliza la factura y agrega el PDF faltante cuando está en la bandeja del usuario. Si solo existe un registro oculto o hay varias coincidencias activas, se solicita revisión. Para editar el CUFE y otros datos que cambien nombres de archivos, guarda primero el CUFE por separado.
+El CUFE se compara sin distinguir mayúsculas y espacios exteriores entre entradas manuales, buzón y carga masiva. Si el buzón encuentra una factura activa, añade los archivos faltantes usando la comprobación de nombres descrita abajo; una radicación manual repetida se rechaza. La carga masiva reutiliza la factura y agrega el PDF faltante cuando está en la bandeja del usuario. Si solo existe un registro oculto o hay varias coincidencias activas, se solicita revisión. Para editar el CUFE y otros datos que cambien nombres de archivos, guarda primero el CUFE por separado.
 
-Los fallos de radicación se registran en el servidor con la etapa y, cuando están disponibles, el estado HTTP y código de Graph o el SQLSTATE, sin incluir nombres de archivos ni detalles de la respuesta. Solo se reintenta con otro nombre ante un 409 `nameAlreadyExists`; otros errores se detienen.
+Los fallos de radicación se registran en el servidor con la etapa y, cuando están disponibles, el estado HTTP y código sanitizado de Graph o el SQLSTATE, sin incluir detalles de la respuesta. La carga consulta si existe cada nombre y, en caso afirmativo, utiliza el ID del archivo como sufijo; errores distintos de un 404 al consultar detienen la operación. La consulta y el PUT directo no son atómicos: cargas simultáneas con el mismo nombre pueden sobrescribirse.
+
+### Recuperación de archivos del buzón
+
+Tras desplegar y verificar la corrección, un usuario con rol Administrador puede consultar `POST /api/admin/inbox-recovery` desde una sesión autenticada del mismo origen. El cuerpo vacío o `{}` es una previsualización sin escrituras. El resultado contiene hasta diez registros, el estado del correo y adjunto, los archivos propuestos o el motivo de omisión. Para continuar, enviar `{ "despuesDe": "<siguiente>" }` usando el cursor de la respuesta, hasta que `siguiente` sea `null`. Los registros anteriores al 23 de diciembre de 2026 a medianoche de Bogotá se omiten; también se informan radicaciones incompletas o inconsistentes.
+
+Por ejemplo, desde la consola del navegador en el aplicativo autenticado:
+
+```js
+await fetch("/api/admin/inbox-recovery", {
+	method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}),
+}).then((response) => response.json())
+```
+
+Revisar cada resultado y ejecutar únicamente los IDs aprobados, en lotes de máximo diez, con `{ "dryRun": false, "confirmacion": "RECUPERAR ARCHIVOS", "ids": ["<id>"] }`. La operación solo procesa radicaciones del correo sin PDF ni XML, o recuperaciones parciales identificadas por su evento administrativo. Exige un único PDF válido y una única factura XML, con CUFE presente y coincidente; los acuses se omiten. No modifica la factura ni crea otra. Por cada archivo registra un evento con origen `admin` y motivo `Recuperación de archivos tras falla de carga`.
+
+```js
+await fetch("/api/admin/inbox-recovery", {
+	method: "POST", headers: { "Content-Type": "application/json" },
+	body: JSON.stringify({ dryRun: false, confirmacion: "RECUPERAR ARCHIVOS", ids: ["<id revisado>"] }),
+}).then((response) => response.json())
+```
+
+Antes de ejecutar, pausar la sincronización del buzón y cualquier otra carga de archivos, esperar a que terminen las ejecuciones en curso y mantenerlas pausadas durante todos los lotes. La comprobación previa y el PUT no garantizan exclusión entre escritores concurrentes. Si el resultado indica `interrumpida`, revisar todas las rutas de `conciliacion` en SharePoint y la base de datos antes de reintentar; el sistema no elimina archivos huérfanos. Una recuperación parcial confirmada puede reanudarse y solo adjunta el tipo faltante. Un 404 del correo o adjunto se distingue de errores de permisos y de servicio, que requieren revisión.
 
 ## Base de datos
 

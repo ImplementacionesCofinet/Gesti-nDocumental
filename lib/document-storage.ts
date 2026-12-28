@@ -24,6 +24,7 @@ async function storageResponseError(operation: string, response: Response) {
   const graphCode = typeof code === "string" && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(code)
     ? code
     : undefined;
+  console.error("Error de Microsoft Graph", { operation, status: response.status, graphCode: graphCode ?? "no_disponible" });
   return new DocumentStorageError(operation, response.status, graphCode);
 }
 
@@ -143,8 +144,7 @@ export async function uploadDocument(objectKey: string, content: Uint8Array, con
     cache: "no-store",
   });
   if (!response.ok) {
-    const detail = await graphErrorDetail(response);
-    throw new Error(`No fue posible almacenar el documento en SharePoint (${response.status}). ${detail}`);
+    throw await storageResponseError("subir_archivo", response);
   }
 }
 
@@ -153,6 +153,7 @@ export async function uploadNewDocument(
   content: Uint8Array,
   contentType: string,
   createFolder: boolean,
+  fileId = crypto.randomUUID(),
 ) {
   const [rootFolder, folderName, filename, ...extra] = objectKey.split("/");
   if (rootFolder !== "invoices" || !folderName || !filename || extra.length || !content.byteLength) {
@@ -161,66 +162,31 @@ export async function uploadNewDocument(
   const token = await getMicrosoftGraphToken();
   const driveId = await getDriveId(token);
   if (createFolder) await ensureInvoiceFolder(token, driveId, folderName);
-  const folderResponse = await fetch(await folderUrl(folderName, token), {
-    headers: { Authorization: `Bearer ${token}` },
-    cache: "no-store",
-  });
-  if (!folderResponse.ok) throw await storageResponseError("acceder_carpeta", folderResponse);
-  const folder = (await folderResponse.json()) as { id?: string };
-  if (!folder.id) throw new Error("SharePoint no devolvió el ID de la carpeta.");
-
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const dot = filename.lastIndexOf(".");
-    const candidate = attempt === 0 ? filename : `${dot > 0 ? filename.slice(0, dot) : filename}-${crypto.randomUUID()}${dot > 0 ? filename.slice(dot) : ""}`;
-    const sessionResponse = await fetch(
-      `https://graph.microsoft.com/v1.0/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(folder.id)}:/${encodeURIComponent(candidate)}:/createUploadSession`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ item: { name: candidate, "@microsoft.graph.conflictBehavior": "fail" } }),
+    const suffix = attempt === 1 ? fileId : `${fileId}-${attempt}`;
+    const candidate = attempt === 0 ? filename : `${dot > 0 ? filename.slice(0, dot) : filename}-${suffix}${dot > 0 ? filename.slice(dot) : ""}`;
+    const candidateKey = `invoices/${folderName}/${candidate}`;
+    const url = await documentUrl(candidateKey, token);
+    const existing = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+    if (existing.ok) continue;
+    if (existing.status !== 404) throw await storageResponseError("comprobar_archivo", existing);
+    let response: Response;
+    try {
+      response = await fetch(`${url}:/content`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": contentType },
+        body: new Blob([content as BlobPart], { type: contentType }),
         cache: "no-store",
-      },
-    );
-    if (!sessionResponse.ok) {
-      const error = await storageResponseError("iniciar_sesion", sessionResponse);
-      if (error.status === 409 && error.graphCode === "nameAlreadyExists") continue;
-      throw error;
+      });
+    } catch {
+      console.error("Error de Microsoft Graph", { operation: "subir_archivo", status: "sin_respuesta", graphCode: "no_disponible" });
+      throw new Error(`No se pudo confirmar la carga de ${candidateKey}; solicita revisión.`);
     }
-    const session = (await sessionResponse.json()) as { uploadUrl?: string };
-    if (!session.uploadUrl) throw new Error("SharePoint no devolvió una URL de carga.");
-    const chunkSize = 10 * 1024 * 1024;
-    let conflict = false;
-    for (let offset = 0; offset < content.byteLength; offset += chunkSize) {
-      const end = Math.min(offset + chunkSize, content.byteLength);
-      let response: Response;
-      try {
-        response = await fetch(session.uploadUrl, {
-          method: "PUT",
-          headers: {
-            "Content-Type": contentType,
-            "Content-Length": String(end - offset),
-            "Content-Range": `bytes ${offset}-${end - 1}/${content.byteLength}`,
-          },
-          body: new Blob([content.slice(offset, end) as BlobPart], { type: contentType }),
-          cache: "no-store",
-        });
-      } catch (error) {
-        throw new Error(`No se pudo confirmar la carga de ${candidate} en la carpeta ${folderName}; solicita revisión.`, { cause: error });
-      }
-      if (!response.ok || (end === content.byteLength && response.status !== 200 && response.status !== 201)) {
-        const error = await storageResponseError("subir_fragmento", response);
-        if (error.status === 409 && error.graphCode === "nameAlreadyExists") {
-          conflict = true;
-          break;
-        }
-        throw error;
-      }
-      if (end === content.byteLength) {
-        const uploaded = (await response.json()) as { name?: string };
-        if (uploaded.name !== candidate) throw new Error(`SharePoint no confirmó el nombre ${candidate} en la carpeta ${folderName}; solicita revisión.`);
-      }
-    }
-    if (!conflict) return { filename: candidate, objectKey: `invoices/${folderName}/${candidate}` };
+    if (!response.ok) throw await storageResponseError("subir_archivo", response);
+    const uploaded = (await response.json()) as { name?: string };
+    if (uploaded.name !== candidate) throw new Error(`SharePoint no confirmó el nombre de ${candidateKey}; solicita revisión.`);
+    return { filename: candidate, objectKey: candidateKey };
   }
   throw new DocumentStorageError("crear_archivo", 409, "nameAlreadyExists");
 }
