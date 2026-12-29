@@ -2,7 +2,7 @@ import { and, desc, eq, inArray, notLike, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { DocumentStorageError, isDocumentStorageConfigured, uploadNewDocument } from "@/lib/document-storage";
-import { invoiceFilenameBase } from "@/lib/document-naming.js";
+import { existingInvoiceFolder, invoiceFilenameBase, invoiceStorageFolder } from "@/lib/document-naming.js";
 import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
 import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { invoiceEvents, invoiceFiles, invoiceRecords, paymentBatchItems } from "@/db/schema";
@@ -27,7 +27,7 @@ async function attachBulkPdf(
   if (files.some((file) => file.fileKind === "pdf")) {
     return Response.json({ id: invoice.id, reused: true, attached: false });
   }
-  const folder = files[0]?.objectKey.split("/")[1];
+  const folder = existingInvoiceFolder(files);
   if (!folder) return Response.json({ error: "La factura existente no tiene una carpeta de documentos identificable. Solicita revisión." }, { status: 409 });
   const id = crypto.randomUUID();
   const baseName = invoiceFilenameBase({
@@ -233,7 +233,7 @@ export async function GET() {
         relatedDocumentReference: row.relatedDocumentReference ?? undefined,
         documentReason: row.documentReason ?? undefined,
         description: row.description,
-        attachments: files.filter((file) => file.fileKind !== "replaced_pdf").length,
+        attachments: files.filter((file) => file.fileKind !== "replaced_pdf" && file.fileKind !== "replaced_xml").length,
         manualEntry: row.sourceKey.startsWith("manual:"),
         hasActivePaymentBatch: Boolean(row.workflowState.paymentBatchId) || activeBatchInvoiceIds.has(row.id),
         replacedPdfFiles,
@@ -366,7 +366,7 @@ export async function POST(request: Request) {
       number,
       supplier,
     });
-    uploadedObjectKey = `invoices/${baseName}/${baseName}.pdf`;
+    uploadedObjectKey = `invoices/${invoiceStorageFolder(baseName, invoiceId)}/${baseName}.pdf`;
     const history = [`${now} · ${user.name} (Radicador) · Factura registrada manualmente.`];
     const workflowState = {
       manualEntry: true,

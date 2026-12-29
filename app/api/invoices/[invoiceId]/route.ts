@@ -639,7 +639,7 @@ export async function PATCH(
       return Response.json({ error: "Registra el documento de legalización antes de archivar." }, { status: 400 });
     }
 
-    let renamedFiles: Awaited<ReturnType<typeof renameInvoiceStorage>> = [];
+    const renamedFiles: Awaited<ReturnType<typeof renameInvoiceStorage>> = [];
     const changesFilename = ["number", "prefix", "folio", "supplier", "issueDate"]
       .some((field) => requestedInvoiceFields.includes(field));
     if (canEditInvoice && changesFilename) {
@@ -663,17 +663,28 @@ export async function PATCH(
         number: documentUpdates.number ?? invoice.number,
         supplier: documentUpdates.supplier ?? invoice.supplier,
       });
+      const activeFiles = files.filter((file) => file.fileKind === "pdf" || file.fileKind === "xml");
+      if (activeFiles.some((file) => {
+        const parts = file.objectKey.split("/");
+        return parts.length !== 3 || parts[0] !== "invoices" || !parts[1] || !parts[2];
+      })) {
+        return Response.json({ error: "No se pudo identificar la carpeta de archivos activos." }, { status: 409 });
+      }
       const cufeChanged = documentUpdates.cufe !== undefined &&
         (documentUpdates.cufe ?? "").trim().toLowerCase() !== (invoice.cufe ?? "").trim().toLowerCase();
-      const storageWouldChange = files.some((file) => {
+      const storageWouldChange = activeFiles.some((file) => {
         const parts = file.objectKey.split("/");
-        return parts[1] !== targetBaseName ||
-          ((file.fileKind === "pdf" || file.fileKind === "xml") && parts[2] !== `${targetBaseName}.${file.fileKind}`);
+        return parts[2] !== `${targetBaseName}.${file.fileKind}`;
       });
       if (cufeChanged && namingChanged && storageWouldChange) {
         return Response.json({ error: "Guarda el cambio de CUFE por separado antes de cambiar datos que renombren archivos." }, { status: 409 });
       }
-      if (namingChanged) renamedFiles = await renameInvoiceStorage(files, targetBaseName);
+      if (namingChanged) {
+        for (const folder of new Set(activeFiles.map((file) => file.objectKey.split("/")[1]))) {
+          const inFolder = activeFiles.filter((file) => file.objectKey.split("/")[1] === folder);
+          renamedFiles.push(...await renameInvoiceStorage(inFolder, targetBaseName, folder));
+        }
+      }
     }
 
     const [updated] = await updateInvoiceWithEvent({

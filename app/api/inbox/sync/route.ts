@@ -3,7 +3,7 @@ import { unzipSync, strFromU8 } from "fflate";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
 import { isDocumentStorageConfigured, uploadDocument, uploadNewDocument } from "@/lib/document-storage";
-import { accountCollectionFilenameBase, invoiceFilenameBase } from "@/lib/document-naming.js";
+import { accountCollectionFilenameBase, existingInvoiceFolder, invoiceFilenameBase, invoiceStorageFolder } from "@/lib/document-naming.js";
 import { getMicrosoftGraphToken } from "@/lib/microsoft-graph";
 import { normalizeZip64EntryHeaders } from "@/lib/zip64";
 import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery, updateInvoiceWithEvent } from "@/lib/invoice-events";
@@ -12,6 +12,7 @@ import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { invoiceStartDate, isInvoiceExcluded } from "@/lib/invoice-visibility";
 import { normalizeNit } from "@/lib/dian-identifiers";
 import { inspectReceivedDocument } from "@/lib/received-document-xml";
+import { parseUblInvoiceNumber } from "@/lib/ubl-invoice-number";
 import { cufeConflictMessage, findInvoiceByCufe, findInvoiceBySourceKey } from "@/lib/invoice-identity";
 import { documentCounters, ingestionMessages, invoiceFiles, invoiceRecords } from "@/db/schema";
 
@@ -161,14 +162,7 @@ function parseInvoice(rawXml: string): ParsedInvoice {
   const xml = extractInvoiceXml(rawXml);
   const supplierBlock = extractPartyBlock(xml, "AccountingSupplierParty");
   const customerBlock = extractPartyBlock(xml, "AccountingCustomerParty");
-  const numberValue = extractTag(xml, "ID");
-  const prefixFromXml = extractTag(xml, "Prefix");
-  const fallbackNumber = extractTag(rawXml, "ParentDocumentID");
-  const rawNumber = numberValue && !/^[0-9a-f]{64}$/i.test(numberValue) ? numberValue : fallbackNumber;
-  const numberMatch = rawNumber.match(/^([A-Za-z]+)[-\s]?(\d+)$/);
-  const prefix = prefixFromXml || numberMatch?.[1] || "";
-  const folio = numberMatch?.[2] || rawNumber;
-  const number = prefix && folio && !rawNumber.includes("-") ? `${prefix}-${folio}` : rawNumber || folio;
+  const { number, prefix, folio } = parseUblInvoiceNumber(xml);
   const dueDate = extractTag(xml, "PaymentDueDate") || extractTag(xml, "DueDate") || null;
   const issueDate = extractTag(xml, "IssueDate");
   const invoiceLine = extractBlock(xml, "InvoiceLine") || extractBlock(xml, "CreditNoteLine") || extractBlock(xml, "DebitNoteLine");
@@ -472,7 +466,7 @@ async function ingestZip(
   if (!isDocumentStorageConfigured()) throw new Error("El almacenamiento de documentos no está configurado.");
   const existingFiles = await db.select().from(invoiceFiles).where(eq(invoiceFiles.invoiceId, invoiceId));
   const existingNames = new Set(existingFiles.map((file) => file.filename));
-  const storageFolder = existingFiles[0]?.objectKey.split("/")[1] || (existing ? "" : baseName);
+  const storageFolder = existingInvoiceFolder(existingFiles) || (existing ? "" : invoiceStorageFolder(baseName, invoiceId));
   if (!storageFolder) throw new Error("La factura existente no tiene una carpeta de documentos identificable. Solicita revisión.");
   for (const file of files) {
     const isPrimaryDocument = file === pdfFile || file === xmlFile;
@@ -617,7 +611,7 @@ async function ingestSupport(
   if (!isDocumentStorageConfigured()) throw new Error("El almacenamiento de documentos no está configurado.");
   const existingFiles = await db.select().from(invoiceFiles).where(eq(invoiceFiles.invoiceId, invoiceId));
   const existingNames = new Set(existingFiles.map((file) => file.filename));
-  const storageFolder = existingFiles[0]?.objectKey.split("/")[1] || baseName;
+  const storageFolder = existingInvoiceFolder(existingFiles) || invoiceStorageFolder(baseName, invoiceId);
   for (const file of files) {
     const filename = `${baseName}.pdf`;
     if (existingNames.has(filename) || existingFiles.some((existingFile) => existingFile.fileKind === "pdf")) continue;

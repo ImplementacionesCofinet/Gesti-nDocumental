@@ -8,6 +8,7 @@ import { insertInvoiceFileWithUpdateEventQuery, replaceInvoiceFileWithUpdateEven
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { isRolledBackDatabaseError } from "@/lib/db-errors";
 import { invoiceIsVisible } from "@/lib/invoice-visibility";
+import { existingInvoiceFolder } from "@/lib/document-naming.js";
 
 const maxFileSize = 4 * 1024 * 1024;
 
@@ -94,6 +95,7 @@ export async function POST(
       const existingFiles = await db.select({ id: invoiceFiles.id }).from(invoiceFiles).where(and(
         eq(invoiceFiles.invoiceId, invoiceId),
         ne(invoiceFiles.fileKind, "replaced_pdf"),
+        ne(invoiceFiles.fileKind, "replaced_xml"),
       ));
       if (existingFiles.length >= 6) {
         return Response.json({ error: "Este expediente ya tiene el máximo de seis archivos." }, { status: 409 });
@@ -127,11 +129,10 @@ export async function POST(
 
     const fileId = crypto.randomUUID();
     const filename = safeFilename(file.name);
-    const [existingFile] = await db.select({ objectKey: invoiceFiles.objectKey })
+    const existingFiles = await db.select({ objectKey: invoiceFiles.objectKey, fileKind: invoiceFiles.fileKind })
       .from(invoiceFiles)
-      .where(eq(invoiceFiles.invoiceId, invoiceId))
-      .limit(1);
-    const storageFolder = existingFile?.objectKey.split("/")[1] || invoiceId;
+      .where(eq(invoiceFiles.invoiceId, invoiceId));
+    const storageFolder = existingInvoiceFolder(existingFiles) || invoiceId;
     const objectKey = `invoices/${storageFolder}/${fileId}-${filename}`;
     try {
       await uploadDocument(objectKey, bytes, contentType);

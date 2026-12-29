@@ -53,12 +53,12 @@ export function extractRecoveryArchive(bytes: Uint8Array, expectedCufe: string |
     const inspection = inspectReceivedDocument(strFromU8(file.content));
     if (inspection.kind === "applicationResponse") return [];
     if (inspection.kind !== "invoice" || !inspection.invoiceXml) throw new Error("El ZIP contiene un XML de factura ambiguo o no reconocido.");
-    return [{ file, ...invoiceIdentifiers(inspection.invoiceXml) }];
+    return [{ file, invoiceXml: inspection.invoiceXml, ...invoiceIdentifiers(inspection.invoiceXml) }];
   });
   if (invoices.length !== 1) throw new Error("El ZIP no contiene exactamente una factura XML identificable.");
   const invoice = invoices[0];
   if (invoice.cufes.length !== 1 || normalizeCufe(invoice.cufes[0]) !== normalizeCufe(expectedCufe)) {
     throw new Error("El CUFE del XML falta, es ambiguo o no coincide con la factura.");
   }
-  return { pdf: pdfs[0], xml: invoice.file, issueDate: invoice.issueDate };
+  return { pdf: pdfs[0], xml: invoice.file, invoiceXml: invoice.invoiceXml, issueDate: invoice.issueDate };
 }

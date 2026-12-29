@@ -5,7 +5,7 @@ mock.module(new URL("../lib/microsoft-graph.ts", import.meta.url), {
   namedExports: { getMicrosoftGraphToken: async () => "test-token" },
 })
 process.env.SHAREPOINT_DRIVE_ID = "test-drive"
-const { uploadNewDocument } = await import("../lib/document-storage.ts")
+const { uploadNewDocument, renameInvoiceStorage, createExclusiveInvoiceFolder } = await import("../lib/document-storage.ts")
 
 test("consulta nombres y usa PUT directo con el id del archivo al existir una colisión", async (context) => {
   const originalFetch = globalThis.fetch
@@ -48,4 +48,50 @@ test("errores de PUT solo registran códigos Graph seguros", async (context) => 
     (error) => error.operation === "subir_archivo" && error.graphCode === undefined)
   assert.doesNotMatch(JSON.stringify(logs), /token secreto|dato sensible/)
   assert.match(JSON.stringify(logs), /no_disponible/)
+})
+
+test("renombra archivos activos sin mover la carpeta cuando se conserva su identidad", async (context) => {
+  const originalFetch = globalThis.fetch
+  context.after(() => { globalThis.fetch = originalFetch })
+  const requests = []
+  globalThis.fetch = async (input, options = {}) => {
+    requests.push({ url: String(input), method: options.method, body: options.body })
+    if (!options.method && String(input).includes("anterior.pdf")) return Response.json({ id: "pdf" })
+    if (options.method === "PATCH") return Response.json({ id: "pdf" })
+    throw new Error("Operación inesperada")
+  }
+  const result = await renameInvoiceStorage(
+    [{ id: "pdf", filename: "anterior.pdf", fileKind: "pdf", objectKey: "invoices/nueva-id/anterior.pdf" }],
+    "corregido",
+    "nueva-id",
+  )
+  assert.deepEqual(result, [{ id: "pdf", filename: "corregido.pdf", objectKey: "invoices/nueva-id/corregido.pdf" }])
+  assert.equal(requests.filter((request) => request.method === "PATCH").length, 1)
+  assert.ok(requests.every((request) => request.url.includes("nueva-id")))
+})
+
+test("reserva una carpeta nueva y detiene un reintento si ya existe", async (context) => {
+  const originalFetch = globalThis.fetch
+  const originalFolder = process.env.SHAREPOINT_DOCUMENT_FOLDER
+  process.env.SHAREPOINT_DOCUMENT_FOLDER = "base-prueba"
+  context.after(() => {
+    globalThis.fetch = originalFetch
+    if (originalFolder === undefined) delete process.env.SHAREPOINT_DOCUMENT_FOLDER
+    else process.env.SHAREPOINT_DOCUMENT_FOLDER = originalFolder
+  })
+  let created = false
+  globalThis.fetch = async (input, options = {}) => {
+    if (!options.method && String(input).includes("base-prueba")) return Response.json({ id: "padre" })
+    if (options.method === "POST") {
+      const body = JSON.parse(options.body)
+      assert.equal(body["@microsoft.graph.conflictBehavior"], "fail")
+      assert.equal(body.name, "reparacion-id")
+      if (created) return Response.json({ error: { code: "nameAlreadyExists" } }, { status: 409 })
+      created = true
+      return Response.json({ id: "carpeta", name: body.name }, { status: 201 })
+    }
+    throw new Error("Operación inesperada")
+  }
+  await createExclusiveInvoiceFolder("reparacion-id")
+  await assert.rejects(createExclusiveInvoiceFolder("reparacion-id"), (error) => error.status === 409)
 })

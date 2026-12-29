@@ -1,10 +1,26 @@
 import { eq, sql } from "drizzle-orm";
 import { getDb } from "@/db";
-import { invoiceRecords } from "@/db/schema";
+import { invoiceFiles, invoiceRecords } from "@/db/schema";
 import { isInvoiceExcluded } from "@/lib/invoice-visibility";
 
 export function normalizeCufe(cufe: string) {
   return cufe.trim().toLowerCase();
+}
+
+export function sharedPrimaryFilePredicate(invoiceId: string, cufe: string) {
+  const normalized = normalizeCufe(cufe);
+  return sql`exists (
+    select 1 from ${invoiceFiles} as active_file
+    join ${invoiceFiles} as other_file on other_file.object_key = active_file.object_key
+      and other_file.invoice_id <> active_file.invoice_id
+    join ${invoiceRecords} as other_invoice on other_invoice.id = other_file.invoice_id
+    where active_file.invoice_id = ${invoiceId}
+      and active_file.file_kind in ('pdf', 'xml')
+      and btrim(active_file.object_key) <> ''
+      and ${normalized} <> ''
+      and btrim(coalesce(other_invoice.cufe, '')) <> ''
+      and lower(btrim(other_invoice.cufe)) <> ${normalized}
+  )`;
 }
 
 export async function findInvoiceByCufe(cufe: string) {

@@ -3,6 +3,7 @@ import type { PgUpdateSetSource } from "drizzle-orm/pg-core/query-builders/updat
 import { getDb } from "@/db";
 import { invoiceEvents, invoiceFiles, invoiceRecords } from "@/db/schema";
 import type { InvoiceEventType } from "@/lib/invoice-event-types";
+import { sharedPrimaryFilePredicate } from "@/lib/invoice-identity";
 
 type InvoiceEventOrigin = "aplicativo" | "migracion_excel" | "admin" | "backfill";
 
@@ -181,6 +182,69 @@ export function replaceInvoiceFileWithUpdateEventQuery(
     .insert(invoiceEvents)
     .select(eventSelect(update.event, insertedFile.invoiceId, insertedFile))
     .returning({ invoiceId: invoiceEvents.invoiceId });
+}
+
+export function repairInvoiceFilesWithEventQuery(input: {
+  invoice: typeof invoiceRecords.$inferSelect;
+  previousPdf: typeof invoiceFiles.$inferSelect;
+  previousXml: typeof invoiceFiles.$inferSelect;
+  pdf: typeof invoiceFiles.$inferInsert;
+  xml: typeof invoiceFiles.$inferInsert;
+  number: string;
+  prefix: string;
+  folio: string;
+  event: InvoiceEventInput;
+}) {
+  const { invoice, previousPdf, previousXml, pdf, xml, event } = input;
+  return getDb().execute(sql`
+    WITH updated_invoice AS (
+      UPDATE ${invoiceRecords}
+      SET number = ${input.number}, prefix = ${input.prefix}, folio = ${input.folio},
+          updated_at = ${new Date().toISOString()}
+      WHERE id = ${invoice.id} AND updated_at = ${invoice.updatedAt}
+        AND number = ${invoice.number} AND cufe = ${invoice.cufe}
+        AND ${sharedPrimaryFilePredicate(invoice.id, invoice.cufe ?? "")}
+        AND (SELECT count(*) FROM ${invoiceFiles}
+             WHERE invoice_id = ${invoice.id} AND file_kind IN ('pdf', 'xml')) = 2
+        AND EXISTS (SELECT 1 FROM ${invoiceFiles} WHERE id = ${previousPdf.id}
+                    AND invoice_id = ${invoice.id} AND file_kind = 'pdf' AND object_key = ${previousPdf.objectKey})
+        AND EXISTS (SELECT 1 FROM ${invoiceFiles} WHERE id = ${previousXml.id}
+                    AND invoice_id = ${invoice.id} AND file_kind = 'xml' AND object_key = ${previousXml.objectKey})
+      RETURNING id
+    ), replaced_files AS (
+      UPDATE ${invoiceFiles}
+      SET file_kind = CASE WHEN file_kind = 'pdf' THEN 'replaced_pdf' ELSE 'replaced_xml' END
+      WHERE invoice_id = ${invoice.id}
+        AND ((id = ${previousPdf.id} AND file_kind = 'pdf' AND object_key = ${previousPdf.objectKey})
+          OR (id = ${previousXml.id} AND file_kind = 'xml' AND object_key = ${previousXml.objectKey}))
+        AND EXISTS (SELECT 1 FROM updated_invoice)
+      RETURNING id
+    ), inserted_files AS (
+      INSERT INTO ${invoiceFiles} (id, invoice_id, filename, file_kind, content_type, object_key, size, created_at)
+      SELECT f.id, updated_invoice.id, f.filename, f.file_kind, f.content_type, f.object_key, f.size, CURRENT_TIMESTAMP::text
+      FROM updated_invoice
+      CROSS JOIN (SELECT count(*) AS n FROM replaced_files) replaced
+      CROSS JOIN (VALUES
+        (${pdf.id}::text, ${pdf.filename}::text, 'pdf'::text, ${pdf.contentType}::text, ${pdf.objectKey}::text, ${pdf.size ?? 0}::integer),
+        (${xml.id}::text, ${xml.filename}::text, 'xml'::text, ${xml.contentType}::text, ${xml.objectKey}::text, ${xml.size ?? 0}::integer)
+      ) AS f(id, filename, file_kind, content_type, object_key, size)
+      WHERE replaced.n = 2
+      RETURNING id
+    )
+    INSERT INTO ${invoiceEvents}
+      (id, factura_id, tipo_evento, estado_origen, bandeja_origen, estado_destino, bandeja_destino,
+       area, usuario_id, rol, fecha_hora, motivo_comentario, origen, metadata)
+    SELECT gen_random_uuid(), updated_invoice.id, ${event.type}, ${event.fromStage ?? null}, ${event.fromRole ?? null},
+      ${event.toStage ?? null}, ${event.toRole ?? null}, ${event.area ?? null}, ${event.actor.email?.toLowerCase() ?? null},
+      ${event.actor.role}, ${event.occurredAt ?? new Date()}::timestamptz, ${event.reason ?? null}, ${event.origin ?? "aplicativo"},
+      ${JSON.stringify(eventMetadata(event))}::jsonb || jsonb_build_object('archivosReemplazados',
+        CASE WHEN replaced.n = 2 AND inserted.n = 2 THEN 2
+             ELSE ('reparacion_incompleta_' || replaced.n || '_' || inserted.n)::integer END)
+    FROM updated_invoice
+    CROSS JOIN (SELECT count(*) AS n FROM replaced_files) replaced
+    CROSS JOIN (SELECT count(*) AS n FROM inserted_files) inserted
+    RETURNING factura_id
+  `);
 }
 
 export async function updateInvoiceWithEvent(input: InvoiceUpdateEventInput) {

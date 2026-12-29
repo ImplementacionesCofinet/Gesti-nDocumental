@@ -83,6 +83,62 @@ await fetch("/api/admin/inbox-recovery", {
 
 Antes de ejecutar, pausar la sincronización del buzón y cualquier otra carga de archivos, esperar a que terminen las ejecuciones en curso y mantenerlas pausadas durante todos los lotes. La comprobación previa y el PUT no garantizan exclusión entre escritores concurrentes. Si el resultado indica `interrumpida`, revisar todas las rutas de `conciliacion` en SharePoint y la base de datos antes de reintentar; el sistema no elimina archivos huérfanos. Una recuperación parcial confirmada puede reanudarse y solo adjunta el tipo faltante. Un 404 del correo o adjunto se distingue de errores de permisos y de servicio, que requieren revisión.
 
+### Reparación de archivos compartidos
+
+Este modo es independiente de la recuperación anterior y acepta entre uno y diez IDs distintos por llamada. La factura `92418ea4-f611-445a-8505-86424b26452e` siempre se informa como excluida y no se modifica, aunque aparezca en la lista. Solo son elegibles facturas cuyo PDF o XML activo comparte `object_key` con otra factura de CUFE no vacío y distinto, comparado sin mayúsculas ni espacios exteriores. Los archivos históricos de la otra factura también cuentan: así la última factura de un grupo sigue siendo elegible después de reparar las demás. Sin evidencia de un CUFE distinto, se omite.
+
+Tras revisar y desplegar el código, respaldar los datos y pausar la sincronización, cargas y demás escrituras sobre las facturas afectadas hasta completar las verificaciones. Ejecutar desde una sesión autenticada con rol Administrador. El dry-run descarga el adjunto original, pero no escribe en SharePoint ni en PostgreSQL.
+
+1. Previsualizar en lotes de máximo diez las once facturas indicadas y revisar `cufeVerificado`, `numeroActual`, `numeroNuevo`, `archivosSubir`, `archivosReemplazar` y cualquier `detalle`. Comparar los números con el XML y con las fuentes disponibles. No continuar con facturas omitidas o resultados inesperados.
+
+```js
+const idsReparacion = [
+  "df7e46f8-71ae-40d0-a10b-826d64ad72ae",
+  "055d4c15-181a-45cd-9a97-5f8caf9737da",
+  "525a6148-24bc-4c4e-8a0e-10db0ea72f5a",
+  "20378878-0030-4f25-b39e-72d448af01be",
+  "d3ca2557-bccb-4987-9656-bad88a47d471",
+  "639c7a9e-4d3d-4a66-97c0-0c6c0c249b3c",
+  "4faf141b-2a50-4c9f-87c1-dae3e62a11e2",
+  "e2a434db-bc33-4194-9e93-51abfa32dd4f",
+  "eee91972-f438-45a6-a891-0c8407104952",
+  "350cb249-3a0c-4af6-ba4e-4cccf466d918",
+  "49bdafd1-3f6c-40a9-99fe-fef9186de50a",
+]
+const repararArchivos = (body) => fetch("/api/admin/inbox-recovery", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ modo: "reparar", ...body }),
+}).then(async (response) => {
+  const result = await response.json()
+  if (!response.ok) throw new Error(JSON.stringify(result))
+  return result
+})
+const vistaPrevia = []
+for (let i = 0; i < idsReparacion.length; i += 10) {
+  vistaPrevia.push(await repararArchivos({ ids: idsReparacion.slice(i, i + 10) }))
+}
+vistaPrevia
+```
+
+2. Ejecutar primero una sola factura aprobada y comprobar el evento, número y ambos archivos activos. Confirmar que sus soportes y causaciones permanecen intactos.
+
+```js
+await repararArchivos({ ids: [idsReparacion[0]], dryRun: false, confirmacion: "REPARAR ARCHIVOS" })
+```
+
+3. Solo si la primera quedó `reparada`, ejecutar los diez IDs restantes aprobados y verificar cada resultado de la misma manera. Si alguna factura no fue aprobada, retirarla de la lista antes de ejecutar.
+
+```js
+await repararArchivos({ ids: idsReparacion.slice(1), dryRun: false, confirmacion: "REPARAR ARCHIVOS" })
+```
+
+Cada factura se valida nuevamente: requiere archivo compartido con CUFE diferente, un único evento de radicación coherente con el registro, un PDF y un XML activos, un ZIP inequívoco, CUFE coincidente y un número XML inequívoco. El número proviene del XML, no de una lista fija. Se crea una carpeta nueva con el número y el ID, se cargan PDF/XML mediante consulta previa y PUT, y una sola sentencia PostgreSQL vuelve a comprobar que el archivo siga compartido, cambia número, prefijo y folio, marca los archivos anteriores como `replaced_pdf`/`replaced_xml`, registra los nuevos y agrega el evento administrativo. No se eliminan objetos de SharePoint ni se cambian etapas, asignaciones o montos. Por compatibilidad se conserva `modo: "reparar_contecar"` con la confirmación anterior; tiene las mismas validaciones y no limita los IDs a CONTECAR.
+
+SharePoint y PostgreSQL no comparten una transacción. Si aparece `interrumpida`, no reintentar ni continuar el lote: guardar la respuesta y conciliar todas las rutas indicadas y el evento/número/archivos en la base. Una carpeta de reparación ya existente bloquea la ejecución. Tras confirmar manualmente que la transacción no se aplicó, una persona autorizada puede renombrar la carpeta incompleta para conservarla y liberar el nombre antes de reintentar; no borrar archivos. Si la transacción se confirmó o existe cualquier duda, detenerse y revisar antes de actuar. Una respuesta de red incierta requiere la misma conciliación.
+
+La consulta `scripts/consultar-facturas-numero-sospechoso.sql` es de solo lectura y lista números terminados en `-1` o repetidos por proveedor; cuando falta NIT agrupa por nombre y requiere revisión manual.
+
 ## Base de datos
 
 ### Despliegue de la protección de CUFE

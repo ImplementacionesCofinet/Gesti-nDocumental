@@ -121,11 +121,29 @@ async function ensureFolderPath(token: string, driveId: string, segments: string
       parentId = folder.id;
     }
   }
+  return parentId;
 }
 
 async function ensureInvoiceFolder(token: string, driveId: string, folderName: string) {
   const segments = [...configuredDocumentFolder().split("/").filter(Boolean), folderName];
   await ensureFolderPath(token, driveId, segments);
+}
+
+export async function createExclusiveInvoiceFolder(folderName: string) {
+  if (!folderName || /[\\/]/.test(folderName)) throw new Error("Nombre de carpeta inválido.");
+  const token = await getMicrosoftGraphToken();
+  const driveId = await getDriveId(token);
+  const parentId = await ensureFolderPath(token, driveId, configuredDocumentFolder().split("/").filter(Boolean));
+  if (!parentId) throw new Error("No se pudo identificar la carpeta documental.");
+  const response = await fetch(`https://graph.microsoft.com/v1.0/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(parentId)}/children`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: folderName, folder: {}, "@microsoft.graph.conflictBehavior": "fail" }),
+    cache: "no-store",
+  });
+  if (!response.ok) throw await storageResponseError("crear_carpeta_exclusiva", response);
+  const folder = await response.json() as { id?: string; name?: string };
+  if (!folder.id || folder.name !== folderName) throw new Error("SharePoint no confirmó la carpeta de reparación.");
 }
 
 export async function uploadDocument(objectKey: string, content: Uint8Array, contentType: string) {
@@ -219,6 +237,7 @@ export async function deleteDocument(objectKey: string) {
 export async function renameInvoiceStorage(
   files: Array<{ id: string; filename: string; fileKind: string; objectKey: string }>,
   targetBaseName: string,
+  targetFolderName = targetBaseName,
 ) {
   if (files.length === 0) return [];
   const paths = files.map((file) => file.objectKey.split("/"));
@@ -231,9 +250,9 @@ export async function renameInvoiceStorage(
   if (!oldFolder) throw new Error("No fue posible determinar la carpeta actual del expediente.");
   const token = await getMicrosoftGraphToken();
   const oldFolderUrl = await folderUrl(oldFolder, token);
-  const targetFolderUrl = await folderUrl(targetBaseName, token);
+  const targetFolderUrl = await folderUrl(targetFolderName, token);
 
-  if (oldFolder !== targetBaseName) {
+  if (oldFolder !== targetFolderName) {
     const [currentFolder, destinationFolder] = await Promise.all([
       fetch(oldFolderUrl, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" }),
       fetch(targetFolderUrl, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" }),
@@ -249,13 +268,13 @@ export async function renameInvoiceStorage(
       throw new Error("No se encontró la carpeta del expediente en SharePoint.");
     }
     if (currentFolder.ok && destinationFolder.ok) {
-      throw new Error(`Ya existe una carpeta con el nombre destino en SharePoint: ${targetBaseName}`);
+      throw new Error(`Ya existe una carpeta con el nombre destino en SharePoint: ${targetFolderName}`);
     }
     if (currentFolder.ok) {
       const renamed = await fetch(oldFolderUrl, {
         method: "PATCH",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ name: targetBaseName }),
+        body: JSON.stringify({ name: targetFolderName }),
         cache: "no-store",
       });
       if (!renamed.ok) {
@@ -272,10 +291,10 @@ export async function renameInvoiceStorage(
     const targetName = file.fileKind === "pdf" || file.fileKind === "xml"
       ? `${targetBaseName}.${file.fileKind}`
       : currentName;
-    const targetObjectKey = `invoices/${targetBaseName}/${targetName}`;
+    const targetObjectKey = `invoices/${targetFolderName}/${targetName}`;
 
     if (file.fileKind === "pdf" || file.fileKind === "xml") {
-      const currentObjectKey = `invoices/${targetBaseName}/${currentName}`;
+      const currentObjectKey = `invoices/${targetFolderName}/${currentName}`;
       const currentUrl = await documentUrl(currentObjectKey, token);
       const targetUrl = await documentUrl(targetObjectKey, token);
       if (currentName !== targetName) {
