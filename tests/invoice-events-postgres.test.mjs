@@ -411,7 +411,7 @@ if (!connectionString) {
         const xml = `<Invoice><Extensions><ID>1</ID></Extensions>${variant === "missing-number" ? "" : `<ID>${number}</ID>`}<UUID>${variant === "cufe" ? "a".repeat(96) : currentCufe}</UUID><IssueDate>2026-12-05</IssueDate></Invoice>`
         return Response.json({ name: "factura.zip", contentBytes: Buffer.from(zipSync({ "factura.pdf": strToU8("%PDF-1.4"), "factura.xml": strToU8(xml) })).toString("base64") })
       }
-      return Response.json({ id: "message" })
+      return Response.json({ id: `message-${item[0]}`, subject: "Factura CONTECAR", receivedDateTime: "2026-12-05T12:00:00Z" })
     }
     const request = (body) => new Request("http://localhost/api/admin/inbox-recovery", { method: "POST", body: JSON.stringify({ modo: "reparar", ...body }) })
     const apply = (id) => recoverInbox(request({ dryRun: false, confirmacion: "REPARAR ARCHIVOS", ids: [id] }))
@@ -518,6 +518,127 @@ if (!connectionString) {
     }
   })
 
+  test("localiza correo sin IDs por CUFE y NIT antes de reparar", async () => {
+    const ids = ["busqueda-a", "busqueda-b"]
+    const cufes = ["4a".repeat(48), "4b".repeat(48)]
+    const fixtures = [
+      [ids[0], cufes[0], { messageId: null, attachmentId: null }],
+      [ids[1], cufes[1], { messageId: null, attachmentId: null }],
+      ["busqueda-conflicto", "4c".repeat(48), { source: "correo", messageId: "distinto" }],
+      ["busqueda-origen", "4d".repeat(48), { source: "manual" }],
+      ["busqueda-parcial", "4e".repeat(48), { source: "correo", messageId: "registro-antiguo" }],
+    ]
+    for (const [id, cufe, metadata] of fixtures) {
+      await pool.query(`INSERT INTO invoice_records
+        (id, source_key, number, prefix, folio, supplier, supplier_nit, cufe, received_at, recipient_name, recipient_nit,
+         stage, "current_role", mailbox, source_message_id, source_attachment_id)
+        VALUES ($1, $1, 'FESP-1', 'FESP', '1', 'Proveedor', '900.123-4', $2, '2026-12-05T12:00:00Z',
+          'Receptor', '901373083', 'En revisión', 'Contabilidad', 'buzon@example.test', 'registro-antiguo', 'adjunto-antiguo')`,
+      [id, cufe])
+      await pool.query("INSERT INTO factura_eventos (factura_id, tipo_evento, metadata) VALUES ($1, 'radicacion', $2::jsonb)",
+        [id, JSON.stringify(metadata)])
+      for (const kind of ["pdf", "xml", "support", "causation_document"]) {
+        await pool.query(`INSERT INTO invoice_files (id, invoice_id, filename, file_kind, content_type, object_key, size)
+          VALUES ($1, $2, $3, $4, 'application/octet-stream', $5, 1)`,
+        [`${id}-${kind}`, id, `${id}-${kind}`, kind, kind === "pdf" ? "invoices/busqueda/compartido" : `invoices/busqueda/${id}-${kind}`])
+      }
+    }
+    const before = (await pool.query("SELECT * FROM invoice_records WHERE id = 'busqueda-a'")).rows[0]
+    const beforeFiles = (await pool.query("SELECT * FROM invoice_files WHERE invoice_id = 'busqueda-a' ORDER BY id")).rows
+    const beforeEvents = (await pool.query("SELECT * FROM factura_eventos WHERE factura_id = 'busqueda-a' ORDER BY id")).rows
+    let mode = "unique"
+    let selectedCufe = cufes[0]
+    let searches = 0
+    globalThis.fetch = async (value) => {
+      const url = new URL(String(value))
+      if (url.pathname.endsWith("/messages")) {
+        searches += 1
+        return Response.json({ value: [{ id: "correo-encontrado", receivedDateTime: "2026-12-05T12:30:00Z", subject: "Factura original", hasAttachments: true }] })
+      }
+      if (url.pathname.endsWith("/attachments")) {
+        const value = [{ id: "adjunto-encontrado", name: "original.zip" }]
+        if (mode === "multiple") value.push({ id: "adjunto-duplicado", name: "original.zip" })
+        return Response.json({ value })
+      }
+      if (url.pathname.includes("/attachments/")) {
+        const xml = `<Invoice><ID>FESP-7548959</ID><UUID>${mode === "none" ? "c".repeat(96) : selectedCufe}</UUID><IssueDate>2026-12-05</IssueDate><AccountingSupplierParty><Party><CompanyID>900123</CompanyID></Party></AccountingSupplierParty></Invoice>`
+        return Response.json({ name: "original.zip", contentBytes: Buffer.from(zipSync({ "factura.pdf": strToU8("%PDF-1.4"), "factura.xml": strToU8(xml) })).toString("base64") })
+      }
+      throw new Error("Solicitud inesperada")
+    }
+    const request = (body) => new Request("http://localhost/api/admin/inbox-recovery", {
+      method: "POST", body: JSON.stringify({ modo: "reparar", ids: [ids[0]], ...body }),
+    })
+    try {
+      actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+      const uploadCount = uploads.length
+      const folderCount = repairFolders.size
+      for (const [scenario, detail] of [["none", /No se encontró/], ["multiple", /múltiples/]]) {
+        mode = scenario
+        const row = (await (await recoverInbox(request({ dryRun: false, confirmacion: "REPARAR ARCHIVOS" }))).json()).resultados[0]
+        assert.equal(row.estado, "omitida")
+        assert.match(row.detalle, detail)
+      }
+      mode = "unique"
+      const preview = (await (await recoverInbox(request({ ids: [ids[0], "92418ea4-f611-445a-8505-86424b26452e"] }))).json()).resultados
+      assert.equal(preview[0].estado, "previsualizada", JSON.stringify(preview[0]))
+      assert.equal(preview[0].cufeVerificado, true)
+      assert.equal(preview[0].numeroNuevo, "FESP-7548959")
+      assert.deepEqual(preview[0].correo, { fecha: "2026-12-05T12:30:00Z", asunto: "Factura original", adjunto: "original.zip" })
+      assert.deepEqual(preview[0].archivosReemplazar.map((file) => file.tipo).sort(), ["pdf", "xml"])
+      assert.equal(preview[0].archivosSubir.length, 2)
+      assert.match(preview[1].detalle, /excluida/)
+      assert.equal(uploads.length, uploadCount)
+      assert.equal(repairFolders.size, folderCount)
+      assert.deepEqual((await pool.query("SELECT * FROM invoice_records WHERE id = $1", [ids[0]])).rows[0], before)
+      assert.deepEqual((await pool.query("SELECT * FROM invoice_files WHERE invoice_id = $1 ORDER BY id", [ids[0]])).rows, beforeFiles)
+      assert.deepEqual((await pool.query("SELECT * FROM factura_eventos WHERE factura_id = $1 ORDER BY id", [ids[0]])).rows, beforeEvents)
+      const searchesBeforeConflict = searches
+      const conflict = (await (await recoverInbox(request({ ids: ["busqueda-conflicto"] }))).json()).resultados[0]
+      assert.equal(conflict.estado, "omitida")
+      assert.match(conflict.detalle, /no coinciden/)
+      const wrongSource = (await (await recoverInbox(request({ ids: ["busqueda-origen"] }))).json()).resultados[0]
+      assert.equal(wrongSource.estado, "omitida")
+      assert.match(wrongSource.detalle, /origen de correo/)
+      assert.equal(searches, searchesBeforeConflict)
+      selectedCufe = "4e".repeat(48)
+      const partialConflict = (await (await recoverInbox(request({ ids: ["busqueda-parcial"] }))).json()).resultados[0]
+      assert.equal(partialConflict.estado, "omitida")
+      assert.match(partialConflict.detalle, /contradice/)
+      assert.equal(uploads.length, uploadCount)
+      selectedCufe = cufes[0]
+      mode = "none"
+      const beforeSearches = searches
+      const changed = (await (await recoverInbox(request({ dryRun: false, confirmacion: "REPARAR ARCHIVOS" }))).json()).resultados[0]
+      assert.equal(changed.estado, "omitida")
+      assert.ok(searches > beforeSearches)
+      assert.equal(uploads.length, uploadCount)
+      mode = "unique"
+      const repaired = (await (await recoverInbox(request({ dryRun: false, confirmacion: "REPARAR ARCHIVOS" }))).json()).resultados[0]
+      assert.equal(repaired.estado, "reparada", JSON.stringify(repaired))
+      const event = (await pool.query("SELECT metadata FROM factura_eventos WHERE factura_id = $1 AND origen = 'admin'", [ids[0]])).rows[0].metadata
+      assert.equal(event.messageId, "correo-encontrado")
+      assert.equal(event.attachmentId, "adjunto-encontrado")
+      assert.equal(event.localizacion, "busqueda_cufe_nit")
+      assert.deepEqual(event.correo, preview[0].correo)
+      assert.deepEqual((await pool.query("SELECT file_kind FROM invoice_files WHERE invoice_id = $1 ORDER BY file_kind", [ids[0]])).rows.map((row) => row.file_kind),
+        ["causation_document", "pdf", "replaced_pdf", "replaced_xml", "support", "xml"])
+      assert.deepEqual((await pool.query('SELECT stage, "current_role", amount FROM invoice_records WHERE id = $1', [ids[0]])).rows[0],
+        { stage: before.stage, current_role: before.current_role, amount: before.amount })
+
+      selectedCufe = cufes[1]
+      beforeUpload = async () => { beforeUpload = async () => { throw new Error("fallo simulado") } }
+      const partial = (await (await recoverInbox(request({ ids: [ids[1]], dryRun: false, confirmacion: "REPARAR ARCHIVOS" }))).json()).resultados[0]
+      assert.equal(partial.estado, "interrumpida")
+      assert.ok(partial.conciliacion.some((path) => path.includes(ids[1])))
+      assert.equal((await pool.query("SELECT number FROM invoice_records WHERE id = $1", [ids[1]])).rows[0].number, "FESP-1")
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = $1 AND origen = 'admin'", [ids[1]])).rows[0].n, 0)
+    } finally {
+      beforeUpload = undefined
+      globalThis.fetch = originalFetch
+    }
+  })
+
   test("repara otro proveedor solo si comparte archivo con CUFE diferente", async () => {
     const entries = [
       ["otro-a", "OTRO-10001", "cufe-otro-a"],
@@ -566,7 +687,7 @@ if (!connectionString) {
       const url = decodeURIComponent(String(input))
       const item = entries.find(([id]) => url.includes(`msg-${id}`))
       if (!item) throw new Error("Correo inesperado")
-      if (!url.includes("/attachments/")) return Response.json({ id: "message" })
+      if (!url.includes("/attachments/")) return Response.json({ id: `msg-${item[0]}`, subject: "Factura proveedor", receivedDateTime: "2026-12-05T12:00:00Z" })
       const [, number, cufe] = item
       const xml = `<Invoice><ID>${number}</ID><UUID>${cufe}</UUID><IssueDate>2026-12-05</IssueDate></Invoice>`
       return Response.json({ name: "factura.zip", contentBytes: Buffer.from(zipSync({ "factura.pdf": strToU8("%PDF-1.4"), "factura.xml": strToU8(xml) })).toString("base64") })

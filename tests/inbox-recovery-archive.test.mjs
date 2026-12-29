@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { strToU8, zipSync } from "fflate"
-import { extractRecoveryArchive } from "../lib/inbox-recovery-archive.ts"
+import { extractRecoveryArchive, matchesRecoveryArchive } from "../lib/inbox-recovery-archive.ts"
 
 const cufe = "a".repeat(96)
 const xml = `<Invoice><UUID>${cufe}</UUID><IssueDate>2026-12-23</IssueDate></Invoice>`
@@ -32,4 +32,17 @@ test("rechaza archivos XML no reconocidos, PDF inválidos y ZIP con demasiadas e
 test("recupera AttachedDocument con factura embebida", () => {
   const attached = `<AttachedDocument><Description><![CDATA[${xml}]]></Description></AttachedDocument>`
   assert.equal(extractRecoveryArchive(archive({ "factura.xml": strToU8(attached) }), cufe).issueDate, "2026-12-23")
+})
+
+test("busca CUFE completo y NIT emisor sin confundir el NIT del receptor", () => {
+  const invoice = `<Invoice><UUID>${cufe}</UUID><AccountingSupplierParty><Party><PartyTaxScheme><CompanyID>900.123-4</CompanyID></PartyTaxScheme></Party></AccountingSupplierParty><AccountingCustomerParty><Party><CompanyID>999999</CompanyID></Party></AccountingCustomerParty></Invoice>`
+  const candidate = archive({ "factura.xml": strToU8(invoice) })
+  assert.equal(matchesRecoveryArchive(candidate, cufe.toUpperCase(), "900123"), true)
+  const attached = `<AttachedDocument><Description><![CDATA[${invoice}]]></Description></AttachedDocument>`
+  assert.equal(matchesRecoveryArchive(archive({ "factura.xml": strToU8(attached) }), cufe, "900123"), true)
+  assert.equal(matchesRecoveryArchive(candidate, cufe, "999999"), false)
+  assert.equal(matchesRecoveryArchive(candidate, "b".repeat(96), "900123"), false)
+  assert.throws(() => matchesRecoveryArchive(archive(), cufe, "900123"), /NIT/)
+  const ambiguous = invoice.replace("</PartyTaxScheme>", "<CompanyID>800000</CompanyID></PartyTaxScheme>")
+  assert.throws(() => matchesRecoveryArchive(archive({ "factura.xml": strToU8(ambiguous) }), cufe, "900123"), /inequívoco/)
 })

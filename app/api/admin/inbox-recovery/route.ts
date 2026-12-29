@@ -11,6 +11,7 @@ import { getMicrosoftGraphToken } from "@/lib/microsoft-graph";
 import { parseUblInvoiceNumber } from "@/lib/ubl-invoice-number";
 import { databaseErrorCode } from "@/lib/db-errors";
 import { sharedPrimaryFilePredicate } from "@/lib/invoice-identity";
+import { graphJson, MailGraphError, recoveryAttachmentBytes, searchRecoveryMail, type LocatedRecoveryMail } from "@/lib/inbox-repair-search";
 
 const recoveryReason = "Recuperación de archivos tras falla de carga";
 const confirmation = "RECUPERAR ARCHIVOS";
@@ -31,24 +32,6 @@ type RecoveryResult = {
   detalle?: string;
   conciliacion?: string[];
 };
-
-class MailGraphError extends Error {
-  constructor(public readonly status: number, public readonly operation: string, public readonly graphCode?: string) {
-    super(`Microsoft Graph: ${operation}, HTTP ${status}${graphCode ? `, ${graphCode}` : ""}.`);
-  }
-}
-
-async function graphJson<T>(url: string, token: string, operation: string): Promise<T> {
-  const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
-  if (!response.ok) {
-    let code: unknown;
-    try { code = (await response.json())?.error?.code; } catch { code = undefined; }
-    const graphCode = typeof code === "string" && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(code) ? code : undefined;
-    console.error("Error de Microsoft Graph", { operation, status: response.status, graphCode: graphCode ?? "no_disponible" });
-    throw new MailGraphError(response.status, operation, graphCode);
-  }
-  return await response.json() as T;
-}
 
 function creationTime(value: string) {
   const normalized = value.trim().replace(" ", "T");
@@ -82,16 +65,24 @@ async function inspectEligibility(invoice: Invoice, repair = false) {
   }
   if (radications.length !== 1) return { error: "El evento de radicación falta o es ambiguo." } as const;
   const metadata = radications[0].metadata;
-  if (metadata.source !== "correo" || typeof metadata.mailbox !== "string" || !metadata.mailbox.trim() ||
-      typeof metadata.messageId !== "string" || !metadata.messageId ||
-      typeof metadata.attachmentId !== "string" || !metadata.attachmentId) {
+  if ((!repair || metadata.source != null) && metadata.source !== "correo") {
+    return { error: "La radicación no identifica un origen de correo válido." } as const;
+  }
+  const eventMailbox = typeof metadata.mailbox === "string" ? metadata.mailbox.trim() : "";
+  const mailbox = eventMailbox || (repair && (metadata.mailbox == null || typeof metadata.mailbox === "string") ? invoice.mailbox.trim() : "");
+  const messageId = typeof metadata.messageId === "string" && metadata.messageId.trim() ? metadata.messageId : "";
+  const attachmentId = typeof metadata.attachmentId === "string" && metadata.attachmentId.trim() ? metadata.attachmentId : "";
+  if (!mailbox || (repair && !/^[^@\s]+@[^@\s]+$/.test(mailbox)) ||
+      (metadata.messageId != null && typeof metadata.messageId !== "string") ||
+      (metadata.attachmentId != null && typeof metadata.attachmentId !== "string") ||
+      (!repair && (!messageId || !attachmentId))) {
     return { error: "La radicación no contiene los datos completos del buzón." } as const;
   }
-  if (metadata.messageId !== invoice.sourceMessageId || metadata.attachmentId !== invoice.sourceAttachmentId ||
-      metadata.mailbox.trim().toLowerCase() !== invoice.mailbox.trim().toLowerCase()) {
+  if ((messageId && messageId !== invoice.sourceMessageId) || (attachmentId && attachmentId !== invoice.sourceAttachmentId) ||
+      mailbox.toLowerCase() !== invoice.mailbox.trim().toLowerCase()) {
     return { error: "Los datos de origen de la factura y la radicación no coinciden." } as const;
   }
-  return { metadata: { mailbox: metadata.mailbox.trim(), messageId: metadata.messageId, attachmentId: metadata.attachmentId }, files, primary } as const;
+  return { metadata: { mailbox, messageId, attachmentId, search: repair && (!messageId || !attachmentId) }, files, primary } as const;
 }
 
 async function recoverInvoice(invoice: Invoice, actor: Actor, dryRun: boolean, token: string): Promise<RecoveryResult> {
@@ -171,6 +162,7 @@ async function repairInvoice(invoice: Invoice, actor: Actor, dryRun: boolean, ge
     id: string; numeroActual: string; numeroNuevo: string | null; cufeVerificado: boolean;
     archivosSubir: Array<{ tipo: string; ruta: string }>;
     archivosReemplazar: Array<{ id: string; tipo: string; nombre: string; ruta: string }>;
+    correo?: { fecha: string; asunto: string | null; adjunto: string };
     estado: string; detalle?: string; conciliacion?: string[];
   } = {
     id: invoice.id, numeroActual: invoice.number, numeroNuevo: null, cufeVerificado: false,
@@ -187,16 +179,40 @@ async function repairInvoice(invoice: Invoice, actor: Actor, dryRun: boolean, ge
     id: file.id, tipo: file.fileKind, nombre: file.filename, ruta: file.objectKey,
   }));
   const { metadata } = eligibility;
-  const base = `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(metadata.mailbox)}/messages/${encodeURIComponent(metadata.messageId)}`;
   try {
     const token = await getToken();
-    await graphJson<{ id: string }>(`${base}?$select=id`, token, "consultar_correo");
-    const attachment = await graphJson<{ name?: string; contentBytes?: string; size?: number }>(
-      `${base}/attachments/${encodeURIComponent(metadata.attachmentId)}`, token, "descargar_adjunto",
-    );
-    if (!attachment.name?.toLowerCase().endsWith(".zip") || !attachment.contentBytes) throw new Error("El adjunto no es un ZIP descargable.");
-    if ((attachment.size ?? 0) > 25 * 1024 * 1024 || attachment.contentBytes.length > 36 * 1024 * 1024) throw new Error("El ZIP supera el límite de tamaño.");
-    const archive = extractRecoveryArchive(new Uint8Array(Buffer.from(attachment.contentBytes, "base64")), invoice.cufe);
+    let located: LocatedRecoveryMail;
+    if (metadata.search) {
+      located = await searchRecoveryMail({
+        mailbox: metadata.mailbox, receivedAt: creationTime(invoice.receivedAt),
+        cufe: invoice.cufe, supplierNit: invoice.supplierNit, token,
+      });
+      if ((metadata.messageId && metadata.messageId !== located.messageId) ||
+          (metadata.attachmentId && metadata.attachmentId !== located.attachmentId)) {
+        throw new Error("El correo o adjunto encontrado contradice los datos de la radicación.");
+      }
+    } else {
+      const base = `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(metadata.mailbox)}/messages/${encodeURIComponent(metadata.messageId)}`;
+      const message = await graphJson<{ id?: string; subject?: string | null; receivedDateTime?: string }>(
+        `${base}?$select=id,subject,receivedDateTime`, token, "consultar_correo",
+      );
+      if (message.id !== metadata.messageId || typeof message.receivedDateTime !== "string" ||
+          !Number.isFinite(Date.parse(message.receivedDateTime)) ||
+          (message.subject !== null && typeof message.subject !== "string")) {
+        throw new Error("El correo original no contiene fecha o asunto verificables.");
+      }
+      const attachment = await graphJson<{ name?: string; contentBytes?: string; size?: number }>(
+        `${base}/attachments/${encodeURIComponent(metadata.attachmentId)}`, token, "descargar_adjunto",
+      );
+      const bytes = recoveryAttachmentBytes(attachment);
+      if (!attachment.name) throw new Error("El adjunto no tiene nombre verificable.");
+      located = {
+        mailbox: metadata.mailbox, messageId: metadata.messageId, attachmentId: metadata.attachmentId,
+        fecha: message.receivedDateTime, asunto: message.subject ?? null, adjunto: attachment.name, bytes,
+      };
+    }
+    result.correo = { fecha: located.fecha, asunto: located.asunto, adjunto: located.adjunto };
+    const archive = extractRecoveryArchive(located.bytes, invoice.cufe);
     result.cufeVerificado = true;
     const identity = parseUblInvoiceNumber(archive.invoiceXml);
     result.numeroNuevo = identity.number;
@@ -234,7 +250,9 @@ async function repairInvoice(invoice: Invoice, actor: Actor, dryRun: boolean, ge
             source: "reparacion_archivos_compartidos", numeroAnterior: invoice.number, numeroNuevo: identity.number,
             prefixAnterior: invoice.prefix, folioAnterior: invoice.folio, previousFileId: previousPdf.id,
             archivosAnteriores: result.archivosReemplazar, archivosNuevos: [pdf, xml],
-            messageId: metadata.messageId, attachmentId: metadata.attachmentId,
+            mailbox: located.mailbox, messageId: located.messageId, attachmentId: located.attachmentId,
+            localizacion: metadata.search ? "busqueda_cufe_nit" : "radicacion",
+            correo: result.correo,
           },
         },
       });

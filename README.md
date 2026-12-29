@@ -89,6 +89,10 @@ Este modo es independiente de la recuperación anterior y acepta entre uno y die
 
 Tras revisar y desplegar el código, respaldar los datos y pausar la sincronización, cargas y demás escrituras sobre las facturas afectadas hasta completar las verificaciones. Ejecutar desde una sesión autenticada con rol Administrador. El dry-run descarga el adjunto original, pero no escribe en SharePoint ni en PostgreSQL.
 
+Si la radicación no contiene uno o ambos IDs del correo, el modo busca en el buzón registrado durante las 48 horas anteriores y posteriores a `received_at`. Inspecciona los ZIP y compara el CUFE completo y el NIT emisor del XML con los de la factura; no se filtra por dirección de remitente. Debe haber exactamente un adjunto coincidente. Si no hay ninguno, hay varios o no se pueden inspeccionar todos, se omite y se informa el motivo. La búsqueda admite hasta 20 páginas por colección, 2000 correos y 1000 ZIP de hasta 25 MiB cada uno; superar un límite también impide verificar la unicidad. Las discrepancias explícitas entre la radicación y el registro siguen bloqueando la reparación.
+
+La vista previa incluye `correo.fecha`, `correo.asunto` y `correo.adjunto`, además del CUFE verificado, números y archivos. Revisar estos datos antes de aprobar cada factura. La ejecución vuelve a buscar y verificar el correo; no reutiliza la vista previa. El evento guarda los IDs encontrados y el método de localización.
+
 1. Previsualizar en lotes de máximo diez las once facturas indicadas y revisar `cufeVerificado`, `numeroActual`, `numeroNuevo`, `archivosSubir`, `archivosReemplazar` y cualquier `detalle`. Comparar los números con el XML y con las fuentes disponibles. No continuar con facturas omitidas o resultados inesperados.
 
 ```js
