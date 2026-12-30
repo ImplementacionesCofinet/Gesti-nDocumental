@@ -2215,6 +2215,145 @@ if (!connectionString) {
     }
   })
 
+  test("detalle y archivos de seguimiento respetan la vista y no autorizan escrituras", async () => {
+    const pending = "follow-up-detail-pending"
+    const approved = "follow-up-detail-approved"
+    const other = "follow-up-detail-other"
+    const returned = "follow-up-detail-returned"
+    const hidden = "follow-up-detail-hidden"
+    await seedFollowUpInvoice({
+      id: pending,
+      assignedTo: "otro@example.test",
+      history: ["Movimiento registrado"],
+      workflowState: { approverAssignmentMode: "individual", netAmount: 75, comments: [{ id: "c", text: "Observación" }], internalReturnReason: "Falta soporte" },
+    })
+    await seedFollowUpInvoice({ id: approved, currentRole: "Tesorería", workflowState: { netAmount: 80 } })
+    await seedFollowUpInvoice({ id: other, currentRole: "Legalizaciones" })
+    await seedFollowUpInvoice({
+      id: returned, assignedTo: "otro@example.test",
+      workflowState: { approverAssignmentMode: "individual" },
+    })
+    await seedFollowUpInvoice({ id: hidden, workflowState: { invoiceExclusion: { reason: "oculta" } } })
+    for (const id of [pending, approved, other, returned, hidden]) {
+      await pool.query(`INSERT INTO invoice_files
+        (id, invoice_id, filename, file_kind, content_type, object_key, size)
+        VALUES ($1, $2, 'factura.pdf', 'pdf', 'application/pdf', $3, 12),
+               ($4, $2, 'soporte.pdf', 'support', 'application/pdf', $5, 12)`,
+      [`${id}-pdf`, id, `invoices/${id}/factura.pdf`, `${id}-support`, `invoices/${id}/soporte.pdf`])
+    }
+    for (const [id, email] of [[approved, "aprobador@example.test"], [returned, "aprobador@example.test"], [other, "otro@example.test"], [hidden, "aprobador@example.test"]]) {
+      await pool.query(`INSERT INTO factura_eventos (factura_id, tipo_evento, usuario_id, rol, fecha_hora)
+        VALUES ($1, 'aprobacion', $2, 'Aprobador', '2026-12-10T10:00:00Z')`, [id, email])
+    }
+    const detail = async (view, id) => {
+      const params = new URLSearchParams({ view, invoiceId: id })
+      const response = await listInvoices(new Request(`http://localhost/api/invoices?${params}`))
+      assert.equal(response.status, 200)
+      return (await response.json()).invoices[0]
+    }
+    const download = (id, suffix = "pdf", query = "") =>
+      downloadInvoiceFile(new Request(`http://localhost/api/inbox/files/${id}-${suffix}${query}`), {
+        params: Promise.resolve({ fileId: `${id}-${suffix}` }),
+      })
+    const assertWritesDenied = async (id) => {
+      const before = await pool.query(`SELECT stage, "current_role", workflow_state, history FROM invoice_records WHERE id = $1`, [id])
+      const beforeFiles = await pool.query("SELECT count(*)::int AS n FROM invoice_files WHERE invoice_id = $1", [id])
+      const beforeEvents = await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = $1", [id])
+      for (const updates of [
+        { stage: "Devuelta", currentRole: "Radicador" },
+        { netAmount: 50 },
+        { causationDocument: "CP-12345" },
+        { comments: [{ id: "otro", text: "edición" }] },
+        { documentTypeCorrection: "Nota crédito", documentTypeCorrectionReason: "Corrección" },
+      ]) {
+        const response = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+          method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ updates }),
+        }), { params: Promise.resolve({ invoiceId: id }) })
+        assert.ok(response.status >= 400 && response.status < 500, `${JSON.stringify(updates)}: ${response.status}`)
+      }
+      for (const kind of ["support", "causation_document", "replace_pdf"]) {
+        const form = new FormData()
+        form.set("kind", kind)
+        form.set("reason", "Corrección")
+        form.set("file", new File(["%PDF-1.4 test"], "soporte.pdf", { type: "application/pdf" }))
+        const response = await uploadFile(new Request("http://localhost/api/invoices/test/files", {
+          method: "POST", body: form,
+        }), { params: Promise.resolve({ invoiceId: id }) })
+        assert.equal(response.status, 403, kind)
+      }
+      assert.deepEqual((await pool.query(`SELECT stage, "current_role", workflow_state, history FROM invoice_records WHERE id = $1`, [id])).rows, before.rows)
+      assert.deepEqual((await pool.query("SELECT count(*)::int AS n FROM invoice_files WHERE invoice_id = $1", [id])).rows, beforeFiles.rows)
+      assert.deepEqual((await pool.query("SELECT count(*)::int AS n FROM factura_eventos WHERE factura_id = $1", [id])).rows, beforeEvents.rows)
+    }
+
+    for (const [role, email] of [["Contabilidad", "contabilidad@example.test"], ["Preparación de pago", "pagos@example.test"]]) {
+      actor = { email, name: role, role }
+      const listed = await (await listPendingApprovals()).json()
+      assert.ok(listed.invoices.some((row) => row.id === pending))
+      assert.ok(!listed.invoices.some((row) => row.id === hidden))
+      const invoice = await detail("pending-approval-detail", pending)
+      assert.equal(invoice.id, pending)
+      assert.equal(invoice.netAmount, 75)
+      assert.equal(invoice.comments[0].text, "Observación")
+      assert.equal(invoice.history[0], "Movimiento registrado")
+      assert.equal(invoice.internalReturnReason, "Falta soporte")
+      assert.match(invoice.pdfUrl, /follow-up-detail-pending-pdf$/)
+      assert.equal(invoice.supportFiles[0], "soporte.pdf")
+      assert.equal((await download(pending)).status, 200)
+      const support = await download(pending, "support", "?download=1")
+      assert.equal(support.status, 200)
+      assert.match(support.headers.get("content-disposition"), /^attachment/)
+      assert.match(support.headers.get("cache-control"), /no-store/)
+      assert.equal(await detail("pending-approval-detail", other), undefined)
+      assert.equal(await detail("pending-approval-detail", hidden), undefined)
+      assert.equal(await detail("pending-approval-detail", "prelaunch-invoice"), undefined)
+      assert.equal((await download(other)).status, 403)
+      assert.equal((await download(hidden)).status, 404)
+      await assertWritesDenied(pending)
+    }
+
+    actor = { email: "aprobador@example.test", name: "Aprobador", role: "Aprobador" }
+    const listed = await (await listApprovedByMe()).json()
+    assert.ok(listed.invoices.some((row) => row.id === approved))
+    assert.ok(!listed.invoices.some((row) => row.id === other || row.id === hidden))
+    const invoice = await detail("approved-detail", approved)
+    assert.equal(invoice.id, approved)
+    assert.equal(invoice.netAmount, undefined)
+    assert.equal((await download(approved)).status, 200)
+    assert.equal((await download(approved, "support")).status, 200)
+    assert.equal(await detail("approved-detail", other), undefined)
+    assert.equal(await detail("approved-detail", hidden), undefined)
+    assert.equal(await detail("approved-detail", "prelaunch-invoice"), undefined)
+    assert.equal((await download(other)).status, 403)
+    assert.equal((await download(hidden)).status, 404)
+    assert.equal((await download(returned)).status, 200)
+    await assertWritesDenied(approved)
+    await assertWritesDenied(returned)
+
+    actor = { email: "radicador@example.test", name: "Radicador", role: "Radicador" }
+    assert.equal((await listInvoices(new Request(`http://localhost/api/invoices?view=pending-approval-detail&invoiceId=${pending}`))).status, 403)
+    assert.equal((await listInvoices(new Request(`http://localhost/api/invoices?view=approved-detail&invoiceId=${approved}`))).status, 403)
+    assert.equal((await download(pending)).status, 403)
+
+    await pool.query(`UPDATE invoice_records SET stage = 'Archivada' WHERE id = $1`, [pending])
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+    assert.equal(await detail("pending-approval-detail", pending), undefined)
+    assert.equal((await download(pending)).status, 200, "El permiso previo de archivo global continúa vigente")
+    await pool.query(`UPDATE invoice_records SET stage = 'En revisión', source_key = 'pdf:excluded' WHERE id = $1`, [pending])
+    assert.equal(await detail("pending-approval-detail", pending), undefined)
+    assert.equal((await download(pending)).status, 403)
+    await pool.query(`UPDATE invoice_records SET source_key = $1, "current_role" = 'Legalizaciones' WHERE id = $1`, [pending])
+    for (const [role, email] of [["Contabilidad", "contabilidad@example.test"], ["Preparación de pago", "pagos@example.test"]]) {
+      actor = { email, name: role, role }
+      assert.equal(await detail("pending-approval-detail", pending), undefined)
+      assert.equal((await download(pending)).status, 403)
+    }
+    await pool.query(`UPDATE invoice_records SET document_type = 'Otro' WHERE id = $1`, [approved])
+    actor = { email: "aprobador@example.test", name: "Aprobador", role: "Aprobador" }
+    assert.equal(await detail("approved-detail", approved), undefined)
+    assert.equal((await download(approved)).status, 403)
+  })
+
   function moveRequest(body) {
     return new Request("http://localhost/api/invoices/test/move", {
       method: "POST",

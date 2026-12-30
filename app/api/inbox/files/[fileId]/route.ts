@@ -7,6 +7,7 @@ import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 import { invoiceIsVisible } from "@/lib/invoice-visibility";
 import { paymentApprovalFollowUpCondition } from "@/lib/payment-approval-follow-up";
+import { approvedByUserCondition, pendingApprovalCondition } from "@/lib/invoice-follow-up-conditions";
 
 const globalArchiveRoles = new Set(["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"]);
 const globalReadRoles = new Set(["Administrador", "Consulta global", "Dirección contable"]);
@@ -58,11 +59,18 @@ export async function GET(
           paymentApprovalFollowUpCondition(),
         )).limit(1)
       : [];
+    const [consultationInvoice] = ["Contabilidad", "Preparación de pago", "Aprobador"].includes(user.role)
+      ? await db.select({ id: invoiceRecords.id }).from(invoiceRecords).where(and(
+          eq(invoiceRecords.id, invoice.id),
+          user.role === "Aprobador" ? approvedByUserCondition(user.email) : pendingApprovalCondition(),
+        )).limit(1)
+      : [];
     if (
       !globalReadRoles.has(user.role) &&
       invoice.currentRole !== user.role &&
       !canViewGlobalArchive &&
       !paymentFollowUpInvoice &&
+      !consultationInvoice &&
       !isCurrentAreaApprover &&
       !canViewOwnPaidInvoice
     ) {
@@ -73,11 +81,12 @@ export async function GET(
       invoice.currentRole === "Aprobador" &&
       invoice.assignedTo?.toLowerCase() !== user.email.toLowerCase() &&
       !isCurrentAreaApprover &&
-      !canViewOwnPaidInvoice
+      !canViewOwnPaidInvoice &&
+      !consultationInvoice
     ) {
       return Response.json({ error: "Esta factura está asignada a otro aprobador." }, { status: 403 });
     }
-    if (user.role === "Aprobador" && invoice.currentRole !== user.role && !canViewOwnPaidInvoice) {
+    if (user.role === "Aprobador" && invoice.currentRole !== user.role && !canViewOwnPaidInvoice && !consultationInvoice) {
       return Response.json({ error: "Solo puedes consultar las facturas archivadas que aprobaste y fueron pagadas." }, { status: 403 });
     }
 
@@ -89,7 +98,7 @@ export async function GET(
         "Content-Type": file.contentType,
         "Content-Length": String(file.size),
         "Content-Disposition": `${download ? "attachment" : "inline"}; filename="${safeHeaderFilename(file.filename)}"`,
-        "Cache-Control": "private, max-age=300",
+        "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff",
       },
     });

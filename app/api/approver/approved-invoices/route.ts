@@ -1,18 +1,10 @@
-import { desc, inArray, notLike, sql } from "drizzle-orm";
+import { and, desc, inArray, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { invoiceEvents, invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { invoiceCurrentLocation } from "@/lib/follow-up-views";
-import { invoiceEventTypes } from "@/lib/invoice-event-types";
+import { approvalEventByUserCondition, approvedByUserCondition } from "@/lib/invoice-follow-up-conditions";
 import { invoiceIsVisible } from "@/lib/invoice-visibility";
-
-const acceptedDocumentTypes = [
-  "Factura electrónica",
-  "Nota crédito",
-  "Nota débito",
-  "Documento equivalente",
-  "Cuenta de cobro",
-];
 
 export async function GET() {
   const user = await requireApiUser(["Aprobador"]);
@@ -22,16 +14,14 @@ export async function GET() {
     const approvalEvents = await getDb().select({
       invoiceId: invoiceEvents.invoiceId,
       approvedAt: invoiceEvents.occurredAt,
-    }).from(invoiceEvents).where(sql`
-      ${invoiceEvents.eventType} = ${invoiceEventTypes.approval}
-      AND ${invoiceEvents.role} = 'Aprobador'
-      AND lower(${invoiceEvents.userId}) = ${user.email.toLowerCase()}
-      AND EXISTS (
-        SELECT 1 FROM ${invoiceRecords}
-        WHERE ${invoiceRecords.id} = ${invoiceEvents.invoiceId}
-          AND ${invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState)}
-      )
-    `).orderBy(desc(invoiceEvents.occurredAt));
+    }).from(invoiceEvents).where(and(
+      approvalEventByUserCondition(user.email),
+      sql`exists (
+        select 1 from ${invoiceRecords}
+        where ${invoiceRecords.id} = ${invoiceEvents.invoiceId}
+          and ${invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState)}
+      )`,
+    )).orderBy(desc(invoiceEvents.occurredAt));
 
     const latestApprovalByInvoice = new Map<string, Date>();
     for (const event of approvalEvents) {
@@ -51,12 +41,10 @@ export async function GET() {
       stage: invoiceRecords.stage,
       currentRole: invoiceRecords.currentRole,
       workflowState: invoiceRecords.workflowState,
-    }).from(invoiceRecords).where(sql`
-      ${inArray(invoiceRecords.id, invoiceIds)}
-      AND ${invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState)}
-      AND ${notLike(invoiceRecords.sourceKey, "pdf:%")}
-      AND ${inArray(invoiceRecords.documentType, acceptedDocumentTypes)}
-    `);
+    }).from(invoiceRecords).where(and(
+      inArray(invoiceRecords.id, invoiceIds),
+      approvedByUserCondition(user.email),
+    ));
 
     const invoices = rows.map((row) => ({
       id: row.id,

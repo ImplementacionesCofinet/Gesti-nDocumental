@@ -20,13 +20,15 @@ A partir del **14-dic-2026**, las aprobaciones se realizan en la aplicación, no
 
 - **Por revisar**: documentos que están actualmente en la bandeja de Contabilidad y requieren revisión.
 - **Causadas**: documentos en Contabilidad que ya tienen un número de causación registrado.
-- **Pendientes por aprobar**: consulta de solo lectura de facturas pendientes en la bandeja del Aprobador, en todas las áreas. Permite buscar y filtrar por área; no permite abrir acciones, mover ni editar esas facturas.
+- **Pendientes por aprobar**: consulta de solo lectura de facturas pendientes en la bandeja del Aprobador, en todas las áreas. Permite buscar, filtrar por área y abrir el expediente sin moverlo ni editarlo. Esta consulta también está disponible para Preparación de pago.
 - **Todos**: facturas disponibles para consulta desde Contabilidad.
 - **Archivo**: expedientes archivados que puedes consultar.
 
 En las listas puedes buscar por factura, proveedor, NIT o área. También puedes filtrar por **PDF de causación** para encontrar facturas a las que les falta ese documento. Selecciona una fila para abrir el expediente.
 
 ![captura: bandejas Por revisar, Causadas y Pendientes por aprobar]
+
+En **Pendientes por aprobar**, selecciona una fila o el número de la factura para desplegar sus datos, motivos, comentarios e historial. Puedes previsualizar el PDF y ver o descargar los documentos y soportes. Selecciona de nuevo la fila o usa **Cerrar detalle** para cerrarlo sin perder la búsqueda ni el filtro. El acceso desde esta vista termina cuando la factura deja de estar pendiente, salvo que corresponda consultarla por otra bandeja o permiso existente.
 
 ## Revisar un documento
 

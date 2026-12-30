@@ -23,7 +23,7 @@ A partir del **14-dic-2026**, las aprobaciones se realizan en esta aplicación, 
 ## Bandejas y vistas
 
 - **Mis tareas** abre **Pendientes**: facturas que están actualmente asignadas a ti o a un grupo de tus áreas y requieren revisión. Selecciona una fila para abrir el expediente.
-- **Aprobadas**: seguimiento de las facturas que aprobaste. Muestra la fecha de aprobación, el área que aparece actualmente en la factura y la bandeja y el estado actuales. Es una vista de solo lectura: no permite abrir acciones, editar ni aprobar.
+- **Aprobadas**: seguimiento de las facturas que aprobaste. Muestra la fecha de aprobación, el área que aparece actualmente en la factura y la bandeja y el estado actuales. Puedes abrir el expediente en solo lectura; no permite editar ni aprobar desde esta vista.
 - **Devueltas**: Normalmente estará vacía: cuando devuelves una factura, pasa a la bandeja del Radicador.
 - **Todos**: reúne las facturas que puedes consultar desde tu rol, incluidas las tareas pendientes y las archivadas que te corresponde ver.
 - **Archivo**: muestra las facturas archivadas que puedes consultar; para el Aprobador son las que aprobaste y tienen comprobante de pago.
@@ -31,6 +31,8 @@ A partir del **14-dic-2026**, las aprobaciones se realizan en esta aplicación, 
 En las listas puedes buscar por factura, proveedor o NIT. Si tienes más de un área, usa el filtro **Área**. También puedes cambiar el orden por fecha de vencimiento.
 
 ![captura: menú de bandejas, pestañas, búsqueda y filtro por área]
+
+En **Aprobadas**, selecciona una fila o el número de la factura para consultar sus datos, motivos, comentarios e historial. Puedes previsualizar el PDF y ver o descargar los documentos y soportes. Selecciona de nuevo la fila o usa **Cerrar detalle** para cerrarlo sin perder la búsqueda ni el filtro. Solo aparecen facturas con una aprobación registrada por tu usuario; las aprobaciones de otras personas no dan acceso por esta vista.
 
 ## Revisar una factura
 

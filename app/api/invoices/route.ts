@@ -14,6 +14,7 @@ import { invoiceIsVisible } from "@/lib/invoice-visibility";
 import { cufeConflictMessage, findInvoiceByCufe } from "@/lib/invoice-identity";
 import { databaseErrorCode } from "@/lib/db-errors";
 import { paymentApprovalFollowUpCondition } from "@/lib/payment-approval-follow-up";
+import { approvedByUserCondition, pendingApprovalCondition } from "@/lib/invoice-follow-up-conditions";
 
 type InvoiceFileRow = typeof invoiceFiles.$inferSelect;
 
@@ -85,14 +86,31 @@ export async function GET(request?: Request) {
   if (user instanceof Response) return user;
 
   try {
-    const paymentFollowUp = request ? new URL(request.url).searchParams.get("view") === "payment-approval" : false;
+    const params = request ? new URL(request.url).searchParams : null;
+    const view = params?.get("view");
+    const paymentFollowUp = view === "payment-approval";
+    const pendingApprovalDetail = view === "pending-approval-detail";
+    const approvedDetail = view === "approved-detail";
     if (paymentFollowUp && user.role !== "Preparación de pago") {
       return Response.json({ error: "No tienes permiso para esta operación." }, { status: 403 });
+    }
+    if ((pendingApprovalDetail && !["Contabilidad", "Preparación de pago"].includes(user.role)) ||
+        (approvedDetail && user.role !== "Aprobador")) {
+      return Response.json({ error: "No tienes permiso para esta operación." }, { status: 403 });
+    }
+    const detailInvoiceId = params?.get("invoiceId");
+    if ((pendingApprovalDetail || approvedDetail) && !detailInvoiceId) {
+      return Response.json({ error: "Indica la factura que deseas consultar." }, { status: 400 });
     }
     const db = getDb();
     const approverArea = user.role === "Aprobador" ? await areasForEmail(user.email) : [];
     const [rows, fileRows, replacementEvents, activeBatchItems] = await Promise.all([
-      (paymentFollowUp
+      (pendingApprovalDetail || approvedDetail
+        ? db.select().from(invoiceRecords).where(and(
+            eq(invoiceRecords.id, detailInvoiceId!),
+            pendingApprovalDetail ? pendingApprovalCondition() : approvedByUserCondition(user.email),
+          ))
+        : paymentFollowUp
         ? db.select().from(invoiceRecords).where(paymentApprovalFollowUpCondition())
         : user.role === "Administrador" || user.role === "Consulta global" || user.role === "Dirección contable"
         ? db.select().from(invoiceRecords).where(and(
@@ -192,7 +210,9 @@ export async function GET(request?: Request) {
       filesByInvoice.set(file.invoiceId, files);
     }
 
-    const visibleRows = user.role === "Aprobador"
+    const visibleRows = approvedDetail
+      ? rows
+      : user.role === "Aprobador"
       ? rows.filter((row) => {
           if (row.currentRole === "Aprobador" && isAssignedToApproverGroup(row.workflowState, approverArea)) return true;
           if (row.stage !== "Archivada") return true;
@@ -207,6 +227,13 @@ export async function GET(request?: Request) {
         ? rows.filter((row) => batchesByInvoice.get(row.id)?.batchId === row.workflowState.paymentBatchId)
         : rows;
     const invoices = visibleRows.map((row) => {
+      const workflowState = { ...row.workflowState };
+      if (approvedDetail) {
+        delete workflowState.netAmount;
+        delete workflowState.netAmountRecordedByRole;
+        delete workflowState.netAmountRecordedByEmail;
+        delete workflowState.netAmountRecordedAt;
+      }
       const files = filesByInvoice.get(row.id) ?? [];
       const causationDocumentFiles = files
         .filter((file) => file.fileKind === "causation_document")
@@ -248,7 +275,7 @@ export async function GET(request?: Request) {
       });
 
       return {
-        ...row.workflowState,
+        ...workflowState,
         ...(paymentFollowUp ? {
           paymentBatchId: batchesByInvoice.get(row.id)?.batchId,
           paymentDate: batchesByInvoice.get(row.id)?.paymentDate,
@@ -263,7 +290,7 @@ export async function GET(request?: Request) {
         supplier: row.supplier,
         nit: row.supplierNit,
         amount: row.amount,
-        paymentBatchTotals: typeof row.workflowState.paymentBatchId === "string"
+        paymentBatchTotals: !approvedDetail && typeof row.workflowState.paymentBatchId === "string"
           ? batchTotals.get(row.workflowState.paymentBatchId)
           : undefined,
         dueDate: row.dueDate ?? "",

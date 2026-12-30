@@ -1,18 +1,10 @@
-import { and, desc, eq, inArray, notLike, sql } from "drizzle-orm";
+import { desc, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { invoiceRecords } from "@/db/schema";
 import { requireApiUser } from "@/lib/api-auth";
 import { daysPendingSince, resolveAssignmentDate } from "@/lib/follow-up-views";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
-import { invoiceIsVisible } from "@/lib/invoice-visibility";
-
-const acceptedDocumentTypes = [
-  "Factura electrónica",
-  "Nota crédito",
-  "Nota débito",
-  "Documento equivalente",
-  "Cuenta de cobro",
-];
+import { pendingApprovalCondition } from "@/lib/invoice-follow-up-conditions";
 
 export async function GET() {
   const user = await requireApiUser(["Contabilidad", "Preparación de pago"]);
@@ -40,13 +32,7 @@ export async function GET() {
         ORDER BY e.fecha_hora DESC
         LIMIT 1
       )`,
-    }).from(invoiceRecords).where(and(
-      invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
-      eq(invoiceRecords.currentRole, "Aprobador"),
-      sql`${invoiceRecords.stage} <> 'Archivada'`,
-      notLike(invoiceRecords.sourceKey, "pdf:%"),
-      inArray(invoiceRecords.documentType, acceptedDocumentTypes),
-    )).orderBy(desc(invoiceRecords.receivedAt));
+    }).from(invoiceRecords).where(pendingApprovalCondition()).orderBy(desc(invoiceRecords.receivedAt));
 
     const invoices = rows.map((row) => {
       const state = row.workflowState;

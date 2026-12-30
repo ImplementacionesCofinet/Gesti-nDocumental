@@ -607,6 +607,7 @@ export default function Home() {
   const [pendingApprovalRows, setPendingApprovalRows] = useState<PendingApprovalViewRow[]>([])
   const [approvedInvoiceRows, setApprovedInvoiceRows] = useState<ApprovedInvoiceViewRow[]>([])
   const [paymentFollowUpRows, setPaymentFollowUpRows] = useState<Invoice[]>([])
+  const [followUpDetail, setFollowUpDetail] = useState<{ id: string; invoice?: Invoice; error?: string } | null>(null)
   const [followUpLoading, setFollowUpLoading] = useState(false)
   const [followUpError, setFollowUpError] = useState("")
   const [approvers, setApprovers] = useState<AppUserOption[]>([])
@@ -906,6 +907,35 @@ export default function Home() {
       window.clearTimeout(loadingTimer)
     }
   }, [isAccountingPendingView, isApprovedTrackingView, isPaymentFollowUpView])
+
+  useEffect(() => {
+    if ((!isAccountingPendingView && !isApprovedTrackingView) || !expandedId) return
+    let active = true
+    const timer = window.setTimeout(() => {
+      setFollowUpDetail({ id: expandedId })
+      const view = isAccountingPendingView ? "pending-approval-detail" : "approved-detail"
+      const params = new URLSearchParams({ view, invoiceId: expandedId })
+      void (async () => {
+        try {
+          const response = await fetch(`/api/invoices?${params}`, { cache: "no-store" })
+          const payload = await response.json() as { invoices?: Invoice[]; error?: string }
+          if (!response.ok) throw new Error(payload.error || "No fue posible consultar el detalle.")
+          const invoice = payload.invoices?.[0]
+          if (!invoice) throw new Error("La factura ya no está disponible en esta vista. Actualiza la consulta.")
+          if (active) setFollowUpDetail({ id: expandedId, invoice })
+        } catch (error) {
+          if (active) setFollowUpDetail({
+            id: expandedId,
+            error: error instanceof Error ? error.message : "No fue posible consultar el detalle.",
+          })
+        }
+      })()
+    }, 0)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
+  }, [expandedId, isAccountingPendingView, isApprovedTrackingView])
 
   const hydrateNotifications = useCallback(async () => {
     try {
@@ -1521,6 +1551,27 @@ export default function Home() {
       return
     }
     loadInvoice(invoice)
+  }
+
+  function selectFollowUpInvoice(id: string) {
+    setPdfZoom(1)
+    setFollowUpDetail(null)
+    setExpandedId((current) => current === id ? null : id)
+  }
+
+  function renderFollowUpExpanded(id: string) {
+    if (expandedId !== id) return null
+    return (
+      <tr>
+        <td colSpan={6} className="p-0">
+          {followUpDetail?.id === id && followUpDetail.invoice
+            ? renderExpanded(followUpDetail.invoice, true)
+            : followUpDetail?.id === id && followUpDetail.error
+              ? <p role="alert" className="px-6 py-5 text-sm text-[#b54d4d]">{followUpDetail.error}</p>
+              : <p role="status" className="px-6 py-5 text-sm text-[#84959a]">Cargando detalle…</p>}
+        </td>
+      </tr>
+    )
   }
 
   function updateSelected(updates: Partial<Invoice>, message: string) {
@@ -3093,6 +3144,14 @@ export default function Home() {
               ) : (
                 <p className="mt-3 text-xs text-[#84959a]">Aún no hay comentarios. Cualquier rol puede dejar contexto adicional.</p>
               )}
+              {readOnly && invoice.history.length > 0 && (
+                <div className="mt-4 border-t border-[#e5eeee] pt-3">
+                  <p className="text-xs font-semibold text-[#557079]">Historial</p>
+                  <ul className="mt-2 space-y-2">
+                    {invoice.history.map((entry, index) => <li key={`${index}-${entry}`} className="break-words text-xs text-[#4e6870]">{entry}</li>)}
+                  </ul>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -3491,24 +3550,30 @@ export default function Home() {
                       <tbody className="divide-y divide-[#edf2f2]">
                         {isAccountingPendingView
                           ? visiblePendingApprovalRows.map((invoice) => (
-                            <tr key={invoice.id} className="bg-white">
-                              <td className="px-5 py-4 text-sm font-semibold text-[#21414b]">{invoice.number}</td>
+                            <Fragment key={invoice.id}>
+                            <tr className="cursor-pointer bg-white" onClick={() => selectFollowUpInvoice(invoice.id)}>
+                              <td className="px-5 py-4 text-sm font-semibold text-[#21414b]"><button type="button" aria-expanded={expandedId === invoice.id} className="text-[#147c70] underline">{invoice.number}</button></td>
                               <td className="px-4 py-4"><p className="text-sm text-[#36525a]">{invoice.supplier}</p><p className="mt-0.5 text-xs text-[#84959a]">NIT {invoice.supplierNit}</p></td>
                               <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.area}</td>
                               <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.assignment}</td>
                               <td className="px-4 py-4"><p className="text-sm text-[#36525a]">{formatDate(invoice.assignedAt ?? undefined)}</p>{invoice.assignmentDateEstimated && <p className="mt-0.5 text-xs font-medium text-[#a34b18]">Fecha estimada</p>}</td>
                               <td className="px-4 py-4 text-sm font-semibold text-[#36525a]">{invoice.daysPending === null ? "No disponible" : `${invoice.daysPending} día${invoice.daysPending === 1 ? "" : "s"}`}</td>
                             </tr>
+                            {renderFollowUpExpanded(invoice.id)}
+                            </Fragment>
                           ))
                           : visibleApprovedInvoiceRows.map((invoice) => (
-                            <tr key={invoice.id} className="bg-white">
-                              <td className="px-5 py-4 text-sm font-semibold text-[#21414b]">{invoice.number}</td>
+                            <Fragment key={invoice.id}>
+                            <tr className="cursor-pointer bg-white" onClick={() => selectFollowUpInvoice(invoice.id)}>
+                              <td className="px-5 py-4 text-sm font-semibold text-[#21414b]"><button type="button" aria-expanded={expandedId === invoice.id} className="text-[#147c70] underline">{invoice.number}</button></td>
                               <td className="px-4 py-4"><p className="text-sm text-[#36525a]">{invoice.supplier}</p><p className="mt-0.5 text-xs text-[#84959a]">NIT {invoice.supplierNit}</p></td>
                               <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.area}</td>
                               <td className="px-4 py-4 text-sm text-[#36525a]">{formatDate(invoice.approvedAt ?? undefined)}</td>
                               <td className="px-4 py-4 text-sm font-semibold text-[#147c70]">{invoice.currentLocation}</td>
                               <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.currentStage} · {invoice.currentRole}</td>
                             </tr>
+                            {renderFollowUpExpanded(invoice.id)}
+                            </Fragment>
                           ))}
                       </tbody>
                     </table>
