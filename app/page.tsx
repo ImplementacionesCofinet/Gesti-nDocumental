@@ -1,6 +1,7 @@
 "use client"
 
 import { matchesApprovalArea } from "@/lib/approval-area-filter"
+import { hasCausationDocument, matchesCausationFilter, matchesPaymentFollowUp } from "@/lib/payment-follow-up-filter"
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
 import Link from "next/link"
@@ -154,6 +155,8 @@ type Invoice = {
   paymentApprovalStatus?: "Pendiente" | "En espera" | "Aprobada"
   paymentBatchId?: string
   paymentDate?: string
+  paymentBatchCreatedBy?: string
+  paymentBatchCreatedAt?: string
   internalReturnReason?: string
   accountingReturnReason?: string
   treasuryReturnReason?: string
@@ -318,7 +321,7 @@ const roleConfig: Record<Role, { title: string; subtitle: string; icon: LucideIc
     title: "Preparación de pago",
     subtitle: "Agrupa los documentos aprobados para pago en un lote con fecha y envíalos a Tesorería.",
     icon: WalletCards,
-    nav: ["Pendientes", "Archivadas"],
+    nav: ["Pendientes", "Pendientes de aprobación", "Archivadas"],
   },
   "Rechazos DIAN manuales": {
     title: "Rechazos DIAN manuales",
@@ -594,6 +597,7 @@ export default function Home() {
   const [invoices, setInvoices] = useState<Invoice[]>([])
   const [pendingApprovalRows, setPendingApprovalRows] = useState<PendingApprovalViewRow[]>([])
   const [approvedInvoiceRows, setApprovedInvoiceRows] = useState<ApprovedInvoiceViewRow[]>([])
+  const [paymentFollowUpRows, setPaymentFollowUpRows] = useState<Invoice[]>([])
   const [followUpLoading, setFollowUpLoading] = useState(false)
   const [followUpError, setFollowUpError] = useState("")
   const [approvers, setApprovers] = useState<AppUserOption[]>([])
@@ -613,6 +617,8 @@ export default function Home() {
   const [causationPdfDraft, setCausationPdfDraft] = useState("")
   const [causationPdfUpload, setCausationPdfUpload] = useState<File | null>(null)
   const [causationPdfFilter, setCausationPdfFilter] = useState<"all" | "missing">("all")
+  const [causationFilter, setCausationFilter] = useState<"all" | "present" | "missing">("all")
+  const [onlyMyBatches, setOnlyMyBatches] = useState(false)
   const [relatedDocumentDraft, setRelatedDocumentDraft] = useState("")
   const [documentReasonDraft, setDocumentReasonDraft] = useState("")
   const [legalizationDraft, setLegalizationDraft] = useState("")
@@ -676,11 +682,12 @@ export default function Home() {
   const config = roleConfig[role]
   const isAccountingPendingView = role === "Contabilidad" && activeTab === "Pendientes por aprobar"
   const isApprovedTrackingView = role === "Aprobador" && activeTab === "Aprobadas"
-  const isReadOnlyFollowUpView = isAccountingPendingView || isApprovedTrackingView
+  const isPaymentFollowUpView = role === "Preparación de pago" && activeTab === "Pendientes de aprobación"
+  const isReadOnlyFollowUpView = isAccountingPendingView || isApprovedTrackingView || isPaymentFollowUpView
   const isTrackingView = role === "Administrador" && activeTab === "Seguimiento"
   const isConsultationView = role === "Administrador" && activeTab === "Consulta"
   const isAdminUtilityView = isTrackingView || isConsultationView
-  const pageTitle = isAccountingPendingView
+  const pageTitle = isAccountingPendingView || isPaymentFollowUpView
     ? "Pendientes de aprobación"
     : isApprovedTrackingView
       ? "Facturas aprobadas por mí"
@@ -716,7 +723,7 @@ export default function Home() {
       .filter((invoice) => {
         const matchesSearch =
           !query ||
-          [invoice.number, invoice.prefix, invoice.folio, invoice.supplier, invoice.nit, invoice.cufe, invoice.area, invoice.costCenter, invoice.recipientNit, invoice.documentType, String(invoice.amount), money.format(invoice.amount)]
+          [invoice.number, invoice.prefix, invoice.folio, invoice.supplier, invoice.nit, invoice.cufe, invoice.area, invoice.costCenter, invoice.recipientNit, invoice.documentType, ...(role === "Preparación de pago" ? [invoice.causationDocument] : []), String(invoice.amount), money.format(invoice.amount)]
             .join(" ")
             .toLowerCase()
             .includes(query)
@@ -724,13 +731,18 @@ export default function Home() {
         const matchesCausationPdf = role !== "Contabilidad" ||
           causationPdfFilter === "all" ||
           !(invoice.causationDocumentFileId && invoice.causationDocumentPdfUrl)
-        return matchesTab(invoice, role, activeTab) && matchesSearch && matchesArea && matchesCausationPdf
+        const matchesCausation = role !== "Preparación de pago" ||
+          matchesCausationFilter(invoice.causationDocument, causationFilter)
+        return matchesTab(invoice, role, activeTab) && matchesSearch && matchesArea && matchesCausationPdf && matchesCausation
       })
       .sort((a, b) => {
         const difference = a.dueDate.localeCompare(b.dueDate)
         return sortAscending ? difference : difference * -1
       })
-  }, [activeTab, areaFilter, causationPdfFilter, role, roleInvoices, search, sortAscending])
+  }, [activeTab, areaFilter, causationFilter, causationPdfFilter, role, roleInvoices, search, sortAscending])
+  const visiblePaymentFollowUpRows = useMemo(() => paymentFollowUpRows.filter((invoice) =>
+    matchesPaymentFollowUp(invoice, search, onlyMyBatches, activeUserEmail),
+  ), [activeUserEmail, onlyMyBatches, paymentFollowUpRows, search])
   const visiblePendingApprovalRows = useMemo(() => pendingApprovalRows.filter((invoice) =>
     (areaFilter === "__all__" || invoice.area.toLowerCase() === areaFilter.toLowerCase()) &&
     (!search.trim() || [invoice.number, invoice.supplier, invoice.supplierNit, invoice.area, invoice.assignment]
@@ -826,7 +838,7 @@ export default function Home() {
       ? "/api/accounting/pending-approvals"
       : isApprovedTrackingView
         ? "/api/approver/approved-invoices"
-        : null
+        : isPaymentFollowUpView ? "/api/invoices?view=payment-approval" : null
     if (!endpoint) return
 
     let active = true
@@ -844,9 +856,12 @@ export default function Home() {
           if (isAccountingPendingView) {
             const payload = await response.json() as { invoices?: PendingApprovalViewRow[] }
             if (active) setPendingApprovalRows(payload.invoices ?? [])
-          } else {
+          } else if (isApprovedTrackingView) {
             const payload = await response.json() as { invoices?: ApprovedInvoiceViewRow[] }
             if (active) setApprovedInvoiceRows(payload.invoices ?? [])
+          } else {
+            const payload = await response.json() as { invoices?: Invoice[] }
+            if (active) setPaymentFollowUpRows(payload.invoices ?? [])
           }
         } catch (error) {
           if (!active) return
@@ -863,7 +878,7 @@ export default function Home() {
       active = false
       window.clearTimeout(loadingTimer)
     }
-  }, [isAccountingPendingView, isApprovedTrackingView])
+  }, [isAccountingPendingView, isApprovedTrackingView, isPaymentFollowUpView])
 
   const hydrateNotifications = useCallback(async () => {
     try {
@@ -2411,9 +2426,35 @@ export default function Home() {
     )
   }
 
-  function renderExpanded(invoice: Invoice) {
+  function renderCausationDocument(invoice: Invoice, treasury = false) {
+    const textColor = treasury ? "text-[#51458a]" : "text-[#36525a]"
+    return (
+      <>
+        <p className={"mt-1 break-all text-sm font-semibold " + (hasCausationDocument(invoice.causationDocument) ? textColor : "text-[#a34b18]")}>
+          {hasCausationDocument(invoice.causationDocument) ? invoice.causationDocument : treasury || role === "Dirección contable" ? "Pendiente de registrar" : "Sin documento de causación"}
+        </p>
+        {invoice.causationDocumentPdfUrl && invoice.causationDocumentPdf && (
+          <a href={`${invoice.causationDocumentPdfUrl}?download=1`} className={"mt-2 inline-flex items-center gap-2 text-xs font-semibold underline " + (treasury ? "text-[#51458a]" : "text-[#147c70]")}>
+            <Download className="size-3.5" />Descargar {invoice.causationDocumentPdf}
+          </a>
+        )}
+        {invoice.causationDocumentHistory?.some((file) => !file.current) && (
+          <div className="mt-3 border-t border-[#e8efef] pt-3">
+            <p className="text-xs font-semibold text-[#557079]">PDF anteriores</p>
+            {invoice.causationDocumentHistory.filter((file) => !file.current).map((file) => (
+              <p key={file.id} className="mt-1 text-xs text-[#718089]">
+                <a href={`${file.url}?download=1`} className="underline">{file.filename}</a> · {formatDate(file.createdAt)}
+              </p>
+            ))}
+          </div>
+        )}
+      </>
+    )
+  }
+
+  function renderExpanded(invoice: Invoice, readOnly = false) {
     const recipientOk = matchesRecipientNit(invoice.recipientNit)
-    const isCurrentRole = role === invoice.currentRole
+    const isCurrentRole = !readOnly && role === invoice.currentRole
     const isCreditNote = (invoice.documentType || "").toLowerCase().includes("nota")
     const isSupportDocument = /cuenta de cobro|documento soporte/i.test(invoice.documentType || "")
     const workflowVisits = invoice.workflowVisits ?? []
@@ -2769,22 +2810,7 @@ export default function Home() {
             {(["Preparación de pago", "Dirección contable"] as Role[]).includes(role) && (
               <div className="rounded-xl border border-[#dce7e7] bg-white p-4">
                 <p className="text-sm font-semibold text-[#36525a]">Documento de causación · solo lectura</p>
-                <p className="mt-1 break-all text-sm font-semibold text-[#36525a]">{invoice.causationDocument || "Pendiente de registrar"}</p>
-                {invoice.causationDocumentPdfUrl && invoice.causationDocumentPdf && (
-                  <a href={`${invoice.causationDocumentPdfUrl}?download=1`} className="mt-2 inline-flex items-center gap-2 text-sm font-semibold text-[#147c70] underline">
-                    <Download className="size-4" />Descargar {invoice.causationDocumentPdf}
-                  </a>
-                )}
-                {invoice.causationDocumentHistory?.some((file) => !file.current) && (
-                  <div className="mt-3 border-t border-[#e8efef] pt-3">
-                    <p className="text-xs font-semibold text-[#557079]">PDF anteriores</p>
-                    {invoice.causationDocumentHistory.filter((file) => !file.current).map((file) => (
-                      <p key={file.id} className="mt-1 text-xs text-[#718089]">
-                        <a href={`${file.url}?download=1`} className="underline">{file.filename}</a> · {formatDate(file.createdAt)}
-                      </p>
-                    ))}
-                  </div>
-                )}
+                {renderCausationDocument(invoice)}
               </div>
             )}
 
@@ -2840,16 +2866,7 @@ export default function Home() {
                 <div><p className="text-sm font-semibold text-[#51458a]">Cerrar el pago</p><p className="mt-1 text-xs leading-5 text-[#756ca1]">La factura permanece en Tesorería hasta guardar el comprobante y archivarla.</p></div>
                 <div className="rounded-lg border border-[#e1dcf2] bg-white px-3 py-2.5">
                   <p className="text-xs font-medium text-[#756ca1]">Documento de causación</p>
-                  <p className="mt-1 break-all text-sm font-semibold text-[#51458a]">{invoice.causationDocument || "Pendiente de registrar"}</p>
-                  {invoice.causationDocumentPdfUrl && invoice.causationDocumentPdf && <a href={`${invoice.causationDocumentPdfUrl}?download=1`} className="mt-2 inline-flex items-center gap-2 text-xs font-semibold text-[#51458a] underline"><Download className="size-3.5" />Descargar {invoice.causationDocumentPdf}</a>}
-                  {invoice.causationDocumentHistory?.some((file) => !file.current) && (
-                    <div className="mt-2 border-t border-[#e1dcf2] pt-2">
-                      <p className="text-xs font-semibold text-[#756ca1]">PDF anteriores</p>
-                      {invoice.causationDocumentHistory.filter((file) => !file.current).map((file) => (
-                        <p key={file.id} className="mt-1 text-xs text-[#756ca1]"><a href={`${file.url}?download=1`} className="underline">{file.filename}</a> · {formatDate(file.createdAt)}</p>
-                      ))}
-                    </div>
-                  )}
+                  {renderCausationDocument(invoice, true)}
                   {invoice.paymentBatchId && <p className="mt-2 text-xs text-[#756ca1]">Lote {invoice.paymentBatchId} · Fecha de pago {formatDate(invoice.paymentDate)}</p>}
                   <p className="mt-1 text-xs text-[#84959a]">Los soportes adjuntos se pueden abrir desde “Documentos y soportes” del expediente.</p>
                 </div>
@@ -2928,7 +2945,9 @@ export default function Home() {
                 const active = activeTab === tab
                 const showCount = !["Resumen", "Indicadores", "Consulta"].includes(label)
                 const navInvoices = role === "Administrador" ? invoices : roleInvoices
-                const navCount = label === "Pendientes por aprobar"
+                const navCount = label === "Pendientes de aprobación"
+                  ? paymentFollowUpRows.length
+                  : label === "Pendientes por aprobar"
                   ? pendingApprovalRows.length
                   : label === "Aprobadas"
                     ? approvedInvoiceRows.length
@@ -2937,9 +2956,10 @@ export default function Home() {
                   <button key={label} onClick={() => {
                     setActiveTab(tab)
                     setExpandedId(null)
-                    if (tab === "Pendientes por aprobar" || tab === "Aprobadas") {
+                    if (tab === "Pendientes por aprobar" || tab === "Aprobadas" || tab === "Pendientes de aprobación") {
                       setAreaFilter("__all__")
                       setSearch("")
+                      setOnlyMyBatches(false)
                     }
                     setMobileNav(false)
                   }} className={"flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition " + (active ? "bg-[#164552] text-white shadow-inner" : "text-[#b6cccc] hover:bg-white/7 hover:text-white")}>
@@ -3192,7 +3212,58 @@ export default function Home() {
               <Card className="rounded-2xl border-[#dce7e7] py-0 shadow-[0_8px_22px_rgb(32_69_77/3%)]"><CardContent className="flex items-center gap-4 p-5"><div className="flex size-10 items-center justify-center rounded-xl bg-[#edf3f4] text-[#607a80]"><ShieldCheck className="size-5" /></div><div><p className="text-xs text-[#84959a]">NIT esperado</p><p className="mt-1 text-lg font-semibold text-[#21414b]">{expectedRecipientNit}</p></div></CardContent></Card>
             </div>}
 
-            {isTrackingView ? renderTrackingView() : isConsultationView ? renderConsultationView() : isReadOnlyFollowUpView ? (
+            {isTrackingView ? renderTrackingView() : isConsultationView ? renderConsultationView() : isPaymentFollowUpView ? (
+              <Card className="gap-0 overflow-hidden rounded-2xl border-[#dce7e7] py-0 shadow-[0_12px_35px_rgb(32_69_77/5%)]">
+                <CardHeader className="border-b border-[#e5eeee] px-5 py-5 sm:px-6">
+                  <CardTitle className="text-lg tracking-[-0.02em] text-[#21414b]">Lotes pendientes de aprobación</CardTitle>
+                  <p className="mt-1 text-sm text-[#84959a]">Consulta en solo lectura las facturas pendientes o en espera en Aprobación de pago.</p>
+                </CardHeader>
+                <div className="flex flex-col gap-3 border-b border-[#e5eeee] px-5 py-4 sm:flex-row sm:items-center sm:px-6">
+                  <div className="relative min-w-0 flex-1">
+                    <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-[#8aa0a5]" />
+                    <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar por proveedor, factura, lote o causación" aria-label="Buscar pendientes de aprobación de pago" className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] pl-9 text-sm shadow-none" />
+                  </div>
+                  <label className="flex items-center gap-2 text-sm text-[#557079]">
+                    <input type="checkbox" checked={onlyMyBatches} onChange={(event) => setOnlyMyBatches(event.target.checked)} className="size-4 accent-[#147c70]" />
+                    Solo mis lotes
+                  </label>
+                  <span className="text-xs text-[#84959a]">{visiblePaymentFollowUpRows.length} facturas</span>
+                </div>
+                {followUpError ? (
+                  <p role="alert" className="px-6 py-10 text-center text-sm text-[#b54d4d]">{followUpError}</p>
+                ) : followUpLoading ? (
+                  <p role="status" className="px-6 py-10 text-center text-sm text-[#84959a]">Cargando vista de seguimiento…</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[1450px] text-left">
+                      <thead className="bg-[#f8fbfb] text-[11px] font-semibold uppercase tracking-[0.08em] text-[#83949a]">
+                        <tr><th className="px-4 py-3">Factura</th><th className="px-4 py-3">Proveedor</th><th className="px-4 py-3">NIT</th><th className="px-4 py-3">Valor</th><th className="px-4 py-3">Documento de causación</th><th className="px-4 py-3">Lote</th><th className="px-4 py-3">Fecha de pago</th><th className="px-4 py-3">Preparado por</th><th className="px-4 py-3">Fecha de envío</th><th className="px-4 py-3">Estado</th></tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#edf2f2]">
+                        {visiblePaymentFollowUpRows.map((invoice) => (
+                          <Fragment key={invoice.id}>
+                            <tr className="bg-white">
+                              <td className="px-4 py-4"><button type="button" onClick={() => selectInvoice(invoice)} aria-expanded={expandedId === invoice.id} className="text-sm font-semibold text-[#147c70] underline">{invoice.number}</button></td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.supplier}</td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.nit}</td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{money.format(invoice.amount)}</td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{hasCausationDocument(invoice.causationDocument) ? invoice.causationDocument : <span className="font-semibold text-[#a34b18]">Sin documento de causación</span>}</td>
+                              <td className="break-all px-4 py-4 text-sm text-[#36525a]">{invoice.paymentBatchId}</td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{formatDate(invoice.paymentDate)}</td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.paymentBatchCreatedBy}</td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{formatDate(invoice.paymentBatchCreatedAt)}</td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.paymentApprovalStatus === "En espera" ? <><span className="font-semibold text-[#a34b18]">En espera</span><p className="mt-1 text-xs">Sin motivo registrado</p></> : "Pendiente"}</td>
+                            </tr>
+                            {expandedId === invoice.id && <tr><td colSpan={10} className="p-0">{renderExpanded(invoice, true)}</td></tr>}
+                          </Fragment>
+                        ))}
+                      </tbody>
+                    </table>
+                    {visiblePaymentFollowUpRows.length === 0 && <p className="px-6 py-14 text-center text-sm text-[#84959a]">No hay facturas pendientes de aprobación para mostrar.</p>}
+                  </div>
+                )}
+              </Card>
+            ) : isReadOnlyFollowUpView ? (
               <Card className="gap-0 overflow-hidden rounded-2xl border-[#dce7e7] py-0 shadow-[0_12px_35px_rgb(32_69_77/5%)]">
                 <CardHeader className="border-b border-[#e5eeee] px-5 py-5 sm:px-6">
                   <CardTitle className="text-lg tracking-[-0.02em] text-[#21414b]">
@@ -3289,7 +3360,14 @@ export default function Home() {
               </CardHeader>
 
               <div className="flex flex-col gap-3 border-b border-[#e5eeee] px-5 py-4 sm:flex-row sm:items-center sm:px-6">
-                <div className="relative min-w-0 flex-1"><Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-[#8aa0a5]" /><Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar por proveedor, factura o NIT" className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] pl-9 text-sm shadow-none placeholder:text-[#93a5a9] focus-visible:ring-[#6ed1c2]/40" /></div>
+                <div className="relative min-w-0 flex-1"><Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-[#8aa0a5]" /><Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={role === "Preparación de pago" ? "Buscar por proveedor, factura, NIT o causación" : "Buscar por proveedor, factura o NIT"} className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] pl-9 text-sm shadow-none placeholder:text-[#93a5a9] focus-visible:ring-[#6ed1c2]/40" /></div>
+                {role === "Preparación de pago" && <label className="flex items-center gap-2 text-sm text-[#557079]">Documento de causación
+                  <select value={causationFilter} onChange={(event) => setCausationFilter(event.target.value as "all" | "present" | "missing")} className="h-10 rounded-xl border border-[#d7e4e4] bg-white px-3" aria-label="Filtrar por documento de causación">
+                    <option value="all">Todos</option>
+                    <option value="present">Con documento</option>
+                    <option value="missing">Sin documento</option>
+                  </select>
+                </label>}
                 {role === "Aprobador" && <label className="flex items-center gap-2 text-sm text-[#557079]">Área
                   <select value={areaFilter} onChange={(event) => setAreaFilter(event.target.value)} className="h-10 rounded-xl border border-[#d7e4e4] bg-white px-3">
                     <option value="__all__">Todas</option>
@@ -3333,7 +3411,7 @@ export default function Home() {
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[1040px] text-left">
                   <thead className="bg-[#f8fbfb] text-[11px] font-semibold uppercase tracking-[0.08em] text-[#83949a]">
-                    <tr><th className="w-16 px-4 py-3 text-center font-semibold">{role === "Preparación de pago" ? <input type="checkbox" checked={allVisiblePaymentInvoicesSelected} disabled={selectablePaymentInvoices.length === 0} onChange={toggleVisiblePaymentInvoices} aria-label="Seleccionar todos los documentos visibles para pago" className="size-4 accent-[#147c70] disabled:cursor-not-allowed disabled:opacity-40" /> : "N.º"}</th><th className="px-6 py-3 font-semibold">Factura</th><th className="px-4 py-3 font-semibold">Proveedor</th>{role === "Aprobador" && <th className="px-4 py-3 font-semibold">Área</th>}<th className="px-4 py-3 font-semibold">Bandeja actual</th><th className="px-4 py-3 font-semibold">Tiempo en bandeja</th><th className="px-4 py-3 font-semibold">Vencimiento</th><th className="px-4 py-3 font-semibold">Valor</th><th className="px-4 py-3 font-semibold">Estado</th><th className="px-4 py-3" /></tr>
+                    <tr><th className="w-16 px-4 py-3 text-center font-semibold">{role === "Preparación de pago" ? <input type="checkbox" checked={allVisiblePaymentInvoicesSelected} disabled={selectablePaymentInvoices.length === 0} onChange={toggleVisiblePaymentInvoices} aria-label="Seleccionar todos los documentos visibles para pago" className="size-4 accent-[#147c70] disabled:cursor-not-allowed disabled:opacity-40" /> : "N.º"}</th><th className="px-6 py-3 font-semibold">Factura</th><th className="px-4 py-3 font-semibold">Proveedor</th>{role === "Aprobador" && <th className="px-4 py-3 font-semibold">Área</th>}{role === "Preparación de pago" && <th className="px-4 py-3 font-semibold">Documento de causación</th>}<th className="px-4 py-3 font-semibold">Bandeja actual</th><th className="px-4 py-3 font-semibold">Tiempo en bandeja</th><th className="px-4 py-3 font-semibold">Vencimiento</th><th className="px-4 py-3 font-semibold">Valor</th><th className="px-4 py-3 font-semibold">Estado</th><th className="px-4 py-3" /></tr>
                   </thead>
                   <tbody className="divide-y divide-[#edf2f2]">
                     {visibleInvoices.map((invoice, index) => {
@@ -3345,6 +3423,7 @@ export default function Home() {
                             <td className="px-6 py-4"><div className="flex items-center gap-3"><span className={"flex size-9 items-center justify-center rounded-lg " + (isExpanded ? "bg-[#d7f0eb] text-[#147c70]" : "bg-[#eef4f4] text-[#6b8288]")}><FileText className="size-4" /></span><div><p className="text-sm font-semibold text-[#21414b]">{invoice.number}</p><p className="mt-0.5 text-xs text-[#84959a]">{invoice.documentType || "Factura electrónica"} · Recibida {invoice.received}</p>{role === "Contabilidad" && !invoice.causationDocumentPdfUrl && invoice.currentRole === "Contabilidad" && invoice.stage !== "Archivada" && <p className="mt-1 text-[11px] font-semibold text-[#a34b18]">Falta PDF de causación</p>}</div></div></td>
                             <td className="max-w-[250px] px-4 py-4"><p className="truncate text-sm font-medium text-[#36525a]">{invoice.supplier}</p><p className="mt-0.5 text-xs text-[#84959a]">NIT {invoice.nit}</p></td>
                             {role === "Aprobador" && <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.approverArea || invoice.area || "Sin área"}</td>}
+                            {role === "Preparación de pago" && <td className="px-4 py-4 text-sm text-[#36525a]">{hasCausationDocument(invoice.causationDocument) ? invoice.causationDocument : <span className="font-semibold text-[#a34b18]">Sin documento de causación</span>}</td>}
                             <td className="px-4 py-4"><span className="text-sm text-[#36525a]">{invoice.currentRole}</span>{invoice.approverArea && invoice.currentRole === "Aprobador" ? <p className="mt-0.5 text-xs text-[#84959a]">Área: {invoice.approverArea}</p> : invoice.assignedTo && <p className="mt-0.5 text-xs text-[#84959a]">{invoice.assignedTo}</p>}</td>
                             <td className="px-4 py-4"><p className={"text-sm font-semibold " + (invoice.stage === "Archivada" ? "text-[#657b80]" : "text-[#147c70]")}>{invoice.stage === "Archivada" ? "Cerrada" : formatElapsedSince(invoice.stageEnteredAt)}</p><p className="mt-0.5 text-xs text-[#84959a]">{invoice.stage === "Archivada" ? "En Archivo" : `Desde ${formatDate(invoice.stageEnteredAt)}`}</p></td>
                             <td className="px-4 py-4"><p className="whitespace-nowrap text-sm font-semibold text-[#36525a]">{formatDate(invoice.dueDate)}</p><DueMark date={invoice.dueDate} archived={invoice.stage === "Archivada"} /></td>
@@ -3352,7 +3431,7 @@ export default function Home() {
                             <td className="px-4 py-4"><StageBadge stage={invoice.stage} />{invoice.paymentApprovalStatus === "En espera" && <p className="mt-1 text-[11px] font-medium text-[#a34b18]">En espera de aprobación</p>}</td>
                             <td className="px-4 py-4 text-right">{isExpanded ? <ChevronDown className="ml-auto size-4 text-[#147c70]" /> : <ChevronRight className="ml-auto size-4 text-[#b0bfc2]" />}</td>
                           </tr>
-                          {isExpanded && <tr><td colSpan={role === "Aprobador" ? 10 : 9} className="p-0">{renderExpanded(invoice)}</td></tr>}
+                          {isExpanded && <tr><td colSpan={role === "Aprobador" || role === "Preparación de pago" ? 10 : 9} className="p-0">{renderExpanded(invoice)}</td></tr>}
                         </Fragment>
                       )
                     })}

@@ -6,6 +6,7 @@ import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
 import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { invoiceFiles, invoiceRecords } from "@/db/schema";
 import { invoiceIsVisible } from "@/lib/invoice-visibility";
+import { paymentApprovalFollowUpCondition } from "@/lib/payment-approval-follow-up";
 
 const globalArchiveRoles = new Set(["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"]);
 const globalReadRoles = new Set(["Administrador", "Consulta global", "Dirección contable"]);
@@ -51,10 +52,17 @@ export async function GET(
       invoice.stage === "Archivada" &&
       getPaymentApproverEmail(invoice.workflowState) === user.email.toLowerCase() &&
       paymentProof?.id === paymentProofId;
+    const [paymentFollowUpInvoice] = user.role === "Preparación de pago" && invoice.currentRole !== user.role
+      ? await db.select({ id: invoiceRecords.id }).from(invoiceRecords).where(and(
+          eq(invoiceRecords.id, invoice.id),
+          paymentApprovalFollowUpCondition(),
+        )).limit(1)
+      : [];
     if (
       !globalReadRoles.has(user.role) &&
       invoice.currentRole !== user.role &&
       !canViewGlobalArchive &&
+      !paymentFollowUpInvoice &&
       !isCurrentAreaApprover &&
       !canViewOwnPaidInvoice
     ) {

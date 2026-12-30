@@ -1540,6 +1540,83 @@ if (!connectionString) {
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM payment_batch_items WHERE invoice_id = ANY($1::text[])", [[three, four]])).rows[0].n, 0)
   })
 
+  test("Preparación consulta lotes pendientes en solo lectura y solo descarga sus archivos elegibles", async () => {
+    const pending = await create("seguimiento-pendiente")
+    const waiting = await create("seguimiento-espera")
+    const otherBatch = await create("seguimiento-otro")
+    const unbatched = await create("seguimiento-sin-lote")
+    const inPreparation = await create("seguimiento-en-preparacion")
+    for (const id of [pending, waiting, otherBatch]) await readyForPayment(id)
+    await readyForPayment(inPreparation)
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Aprobación de pago', stage = 'En revisión',
+      workflow_state = '{"paymentApprovalStatus":"Pendiente"}'::jsonb WHERE id = $1`, [unbatched])
+    actor = { email: "pagos@example.test", name: "Pagos", role: "Preparación de pago" }
+    const first = await preparePayment(paymentRequest([pending, waiting]))
+    assert.equal(first.status, 200, await first.clone().text())
+    const firstBatch = await first.json()
+    actor = { email: "otro@example.test", name: "Otro", role: "Preparación de pago" }
+    const second = await preparePayment(paymentRequest([otherBatch]))
+    assert.equal(second.status, 200, await second.clone().text())
+    const secondBatch = await second.json()
+    await pool.query(`UPDATE invoice_records SET workflow_state = workflow_state || '{"paymentApprovalStatus":"En espera"}'::jsonb WHERE id = $1`, [waiting])
+    await pool.query(`UPDATE invoice_records SET workflow_state = workflow_state - 'causationDocument' WHERE id = $1`, [waiting])
+
+    const request = () => new Request("http://localhost/api/invoices?view=payment-approval")
+    actor = { email: "pagos@example.test", name: "Pagos", role: "Preparación de pago" }
+    const response = await listInvoices(request())
+    assert.equal(response.status, 200, await response.clone().text())
+    const rows = (await response.json()).invoices
+    const own = rows.find((invoice) => invoice.id === pending)
+    const held = rows.find((invoice) => invoice.id === waiting)
+    const other = rows.find((invoice) => invoice.id === otherBatch)
+    assert.ok(!rows.some((invoice) => invoice.id === unbatched || invoice.id === inPreparation))
+    assert.equal(own.paymentBatchId, firstBatch.batchId)
+    assert.equal(own.paymentBatchCreatedBy, "pagos@example.test")
+    assert.ok(own.paymentBatchCreatedAt)
+    assert.equal(own.paymentDate, "2026-12-20")
+    assert.equal(own.causationDocument, "CP-123")
+    assert.equal(held.paymentApprovalStatus, "En espera")
+    assert.equal(held.causationDocument, undefined)
+    assert.equal(other.paymentBatchId, secondBatch.batchId)
+    assert.equal(other.paymentBatchCreatedBy, "otro@example.test")
+    assert.ok(!(await (await listInvoices()).json()).invoices.some((invoice) => invoice.id === pending))
+
+    const params = { params: Promise.resolve({ fileId: `causation-${pending}` }) }
+    assert.equal((await downloadInvoiceFile(new Request("http://localhost/api/inbox/files/test"), params)).status, 200)
+    const invoiceParams = { params: Promise.resolve({ invoiceId: pending }) }
+    const update = (updates) => updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ updates }),
+    }), invoiceParams)
+    assert.notEqual((await update({ causationDocument: "CP-999" })).status, 200)
+    assert.equal((await update({ comments: [] })).status, 403)
+    assert.equal((await uploadFile(fileRequest(), invoiceParams)).status, 403)
+    assert.notEqual((await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ updates: { causationDocument: "CP-999" } }),
+    }), { params: Promise.resolve({ invoiceId: inPreparation }) })).status, 200)
+
+    actor = { email: "aprobador@example.test", name: "Aprobador", role: "Aprobador" }
+    assert.equal((await listInvoices(request())).status, 403)
+    actor = { email: "admin@example.test", name: "Admin", role: "Administrador" }
+    assert.equal((await listInvoices(request())).status, 403)
+    actor = { email: "pagos@example.test", name: "Pagos", role: "Preparación de pago" }
+    await pool.query(`UPDATE invoice_records SET workflow_state = jsonb_set(workflow_state, '{paymentApprovalStatus}', '"Aprobada"') WHERE id = $1`, [otherBatch])
+    assert.ok(!(await (await listInvoices(request())).json()).invoices.some((invoice) => invoice.id === otherBatch))
+    assert.equal((await downloadInvoiceFile(new Request("http://localhost/api/inbox/files/test"), {
+      params: Promise.resolve({ fileId: `causation-${otherBatch}` }),
+    })).status, 403)
+    await pool.query(`UPDATE payment_batch_items SET active = false WHERE invoice_id = $1`, [pending])
+    assert.equal((await downloadInvoiceFile(new Request("http://localhost/api/inbox/files/test"), params)).status, 403)
+    assert.ok(!(await (await listInvoices(request())).json()).invoices.some((invoice) => invoice.id === pending))
+    await pool.query(`UPDATE invoice_records SET workflow_state = jsonb_set(workflow_state, '{paymentBatchId}', '"inconsistente"') WHERE id = $1`, [waiting])
+    assert.ok(!(await (await listInvoices(request())).json()).invoices.some((invoice) => invoice.id === waiting))
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Tesorería', stage = 'En pago' WHERE id = $1`, [otherBatch])
+    assert.ok(!(await (await listInvoices(request())).json()).invoices.some((invoice) => invoice.id === otherBatch))
+    assert.equal((await downloadInvoiceFile(new Request("http://localhost/api/inbox/files/test"), {
+      params: Promise.resolve({ fileId: `causation-${otherBatch}` }),
+    })).status, 403)
+  })
+
   test("buzón registra radicación y eventos de sus archivos", async () => {
     const xml = `<Invoice><ID>FE-900</ID><IssueDate>2026-12-01</IssueDate>
       <UUID>cufe-buzon</UUID><AccountingSupplierParty><RegistrationName>Proveedor</RegistrationName><CompanyID>900123456</CompanyID></AccountingSupplierParty>

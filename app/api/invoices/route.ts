@@ -5,13 +5,14 @@ import { DocumentStorageError, isDocumentStorageConfigured, uploadNewDocument } 
 import { existingInvoiceFolder, invoiceFilenameBase, invoiceStorageFolder } from "@/lib/document-naming.js";
 import { getPaymentApproverEmail } from "@/lib/invoice-workflow";
 import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
-import { invoiceEvents, invoiceFiles, invoiceRecords, paymentBatchItems } from "@/db/schema";
+import { invoiceEvents, invoiceFiles, invoiceRecords, paymentBatchItems, paymentBatches } from "@/db/schema";
 import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { normalizeNit } from "@/lib/dian-identifiers";
 import { invoiceIsVisible } from "@/lib/invoice-visibility";
 import { cufeConflictMessage, findInvoiceByCufe } from "@/lib/invoice-identity";
 import { databaseErrorCode } from "@/lib/db-errors";
+import { paymentApprovalFollowUpCondition } from "@/lib/payment-approval-follow-up";
 
 type InvoiceFileRow = typeof invoiceFiles.$inferSelect;
 
@@ -78,15 +79,21 @@ function parseHistory(value: string): string[] {
   }
 }
 
-export async function GET() {
+export async function GET(request?: Request) {
   const user = await requireApiUser();
   if (user instanceof Response) return user;
 
   try {
+    const paymentFollowUp = request ? new URL(request.url).searchParams.get("view") === "payment-approval" : false;
+    if (paymentFollowUp && user.role !== "Preparación de pago") {
+      return Response.json({ error: "No tienes permiso para esta operación." }, { status: 403 });
+    }
     const db = getDb();
     const approverArea = user.role === "Aprobador" ? await areasForEmail(user.email) : [];
     const [rows, fileRows, replacementEvents, activeBatchItems] = await Promise.all([
-      (user.role === "Administrador" || user.role === "Consulta global" || user.role === "Dirección contable"
+      (paymentFollowUp
+        ? db.select().from(invoiceRecords).where(paymentApprovalFollowUpCondition())
+        : user.role === "Administrador" || user.role === "Consulta global" || user.role === "Dirección contable"
         ? db.select().from(invoiceRecords).where(and(
             invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
             notLike(invoiceRecords.sourceKey, "pdf:%"),
@@ -141,6 +148,18 @@ export async function GET() {
       db.select({ invoiceId: paymentBatchItems.invoiceId }).from(paymentBatchItems).where(eq(paymentBatchItems.active, true)),
     ]);
 
+    const batchRows = paymentFollowUp && rows.length
+      ? await db.select({
+          invoiceId: paymentBatchItems.invoiceId,
+          batchId: paymentBatches.id,
+          paymentDate: paymentBatches.paymentDate,
+          createdBy: paymentBatches.createdBy,
+          createdAt: paymentBatches.createdAt,
+        }).from(paymentBatchItems)
+          .innerJoin(paymentBatches, eq(paymentBatchItems.batchId, paymentBatches.id))
+          .where(and(eq(paymentBatchItems.active, true), inArray(paymentBatchItems.invoiceId, rows.map((row) => row.id))))
+      : [];
+    const batchesByInvoice = new Map(batchRows.map((batch) => [batch.invoiceId, batch]));
     const activeBatchInvoiceIds = new Set(activeBatchItems.map((item) => item.invoiceId));
     const replacementsByFileId = new Map(replacementEvents.map((event) => [event.metadata.previousFileId, event]));
     const filesByInvoice = new Map<string, InvoiceFileRow[]>();
@@ -161,7 +180,9 @@ export async function GET() {
               file.id === paymentProofId && file.fileKind === "payment_proof",
             );
         })
-      : rows;
+      : paymentFollowUp
+        ? rows.filter((row) => batchesByInvoice.get(row.id)?.batchId === row.workflowState.paymentBatchId)
+        : rows;
     const invoices = visibleRows.map((row) => {
       const files = filesByInvoice.get(row.id) ?? [];
       const causationDocumentFiles = files
@@ -205,6 +226,12 @@ export async function GET() {
 
       return {
         ...row.workflowState,
+        ...(paymentFollowUp ? {
+          paymentBatchId: batchesByInvoice.get(row.id)?.batchId,
+          paymentDate: batchesByInvoice.get(row.id)?.paymentDate,
+          paymentBatchCreatedBy: batchesByInvoice.get(row.id)?.createdBy,
+          paymentBatchCreatedAt: batchesByInvoice.get(row.id)?.createdAt,
+        } : {}),
         id: row.id,
         number: row.number,
         displayName: pdfFile?.filename,

@@ -241,12 +241,18 @@ Prueba manual después de aplicar SQL y publicar: como administrador asignar una
 
 | Requisito | Estado | Archivos y migraciones |
 |---|---|---|
-| 4.1 Vista de pendientes de aprobación de pago | Pendiente | Por determinar; sin migración creada. |
-| 4.2 Documento de causación para preparador | Pendiente | Por determinar; sin migración creada. |
+| 4.1 Vista de pendientes de aprobación de pago | **Implementado localmente; pendiente de prueba manual** | `app/page.tsx`, `app/api/invoices/route.ts`, `app/api/inbox/files/[fileId]/route.ts`, `lib/payment-approval-follow-up.ts` y `lib/payment-follow-up-filter.ts`. Sin migración ni SQL de producción. |
+| 4.2 Documento de causación para preparador | **Implementado localmente; pendiente de prueba manual** | `app/page.tsx` y `lib/payment-follow-up-filter.ts`; reutiliza `workflow_state.causationDocument` y el PDF existentes. Sin migración ni SQL de producción. |
 | 4.3 Reemplazo de documentos con historial | Pendiente | Por determinar; sin migración creada. |
 | 4.4 Devolución al aprobador de pago | Pendiente | Por determinar; sin migración creada. El usuario confirmó que devuelve Tesorería. |
 | 4.5 Comprobante por lote | Pendiente | Hay modelos previos en `db/schema.ts` y migraciones `0006`–`0009`; aún no se ha verificado su suficiencia ni implementado este requisito. Sin migración nueva creada. |
 | 4.6 Informe de tesorería XLSX | Pendiente | Por determinar; sin migración creada. |
+
+En 4.1, Preparación consulta los lotes de todos los preparadores por defecto y puede elegir «Solo mis lotes». La vista incluye facturas pendientes y en espera, vinculadas al ítem activo del lote correspondiente, con detalle y soportes en solo lectura. El acceso a los soportes vuelve a validar la condición en el backend. La acción actual de espera no registra un motivo específico, por lo que se muestra «Sin motivo registrado» sin atribuir comentarios ajenos a dicha acción.
+
+En 4.2, la bandeja permite buscar por causación y filtrar por presencia del documento; el detalle y la tabla advierten «Sin documento de causación» cuando falta. El rol Preparación sigue sin permiso para modificarlo. No existe actualmente un manual específico de Preparación de pago.
+
+Validación local: 45/45 pruebas de API con PostgreSQL 16 en un contenedor nuevo y desechable `--rm`; 2/2 pruebas de filtros; lint y `tsc --noEmit` satisfactorios. No se ejecutó el build. Prueba manual pendiente: como Preparación, crear lotes con dos usuarios; comprobar ambos estados, la búsqueda, «Solo mis lotes», detalle y descarga de soportes; aprobar una factura y verificar que deja de aparecer y que sus soportes dejan de ser accesibles desde esta vista. En la bandeja propia, comprobar columna, búsqueda, filtro y aviso de causación ausente con datos de prueba históricos, y verificar que no se puede editar.
 
 ## Fase 5 — Administrador
 
