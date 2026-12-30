@@ -20,6 +20,8 @@ export const invoiceEventTypes = {
   paymentProofUploaded: "comprobante_pago",
   adminMove: "movimiento_administrador",
   invoiceUpdated: "actualizacion_factura",
+  documentTypeCorrected: "correccion_tipo_documental",
+  netAmountUpdated: "actualizacion_valor_neto",
   xmlMetadataUpdated: "actualizacion_metadatos_xml",
   collectionNumberAssigned: "asignacion_consecutivo_cuenta_cobro",
 } as const;

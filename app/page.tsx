@@ -2,6 +2,8 @@
 
 import { matchesApprovalArea } from "@/lib/approval-area-filter"
 import { hasCausationDocument, matchesCausationFilter, matchesPaymentFollowUp } from "@/lib/payment-follow-up-filter"
+import { parseNetAmountInput, validNetAmount } from "@/lib/net-payment"
+import { invoiceReportTotals, invoiceValueHeaders } from "@/lib/invoice-report"
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
 import Link from "next/link"
@@ -112,6 +114,10 @@ type Invoice = {
   supplier: string
   nit: string
   amount: number
+  netAmount?: number
+  netAmountRecordedByRole?: Role
+  netAmountRecordedByEmail?: string
+  netAmountRecordedAt?: string
   dueDate: string
   dueSource: string
   received: string
@@ -157,9 +163,11 @@ type Invoice = {
   paymentDate?: string
   paymentBatchCreatedBy?: string
   paymentBatchCreatedAt?: string
+  paymentBatchTotals?: { billed: number; net: number; missing: number }
   internalReturnReason?: string
   accountingReturnReason?: string
   treasuryReturnReason?: string
+  preparationReturnReason?: string
   legalizationReturnReason?: string
   rejectionReason?: string
   returnReasonCategory?: string
@@ -321,7 +329,7 @@ const roleConfig: Record<Role, { title: string; subtitle: string; icon: LucideIc
     title: "Preparación de pago",
     subtitle: "Agrupa los documentos aprobados para pago en un lote con fecha y envíalos a Tesorería.",
     icon: WalletCards,
-    nav: ["Pendientes", "Pendientes de aprobación", "Archivadas"],
+    nav: ["Pendientes", "Pendientes por aprobar", "Pendientes de aprobación", "Archivadas"],
   },
   "Rechazos DIAN manuales": {
     title: "Rechazos DIAN manuales",
@@ -502,6 +510,7 @@ function DueMark({ date, archived = false }: { date: string; archived?: boolean 
 }
 
 const globalArchiveRoles = new Set<Role>(["Contabilidad", "Aprobación de pago", "Preparación de pago", "Tesorería"])
+const netAmountVisibleRoles = new Set<Role>(["Contabilidad", "Preparación de pago", "Aprobación de pago", "Tesorería", "Consulta global"])
 
 function getRoleInvoices(invoices: Invoice[], role: Role, email: string, areas: string[]) {
   if (role === "Administrador" || role === "Consulta global" || role === "Dirección contable") return invoices
@@ -633,7 +642,9 @@ export default function Home() {
   const [replacementInvoiceId, setReplacementInvoiceId] = useState<string | null>(null)
   const [replacementFile, setReplacementFile] = useState<File | null>(null)
   const [replacementReason, setReplacementReason] = useState("")
-  const [decisionMode, setDecisionMode] = useState<"return" | "returnToApprover" | "returnToAccounting" | "returnFromLegalizations" | "rejection" | null>(null)
+  const [decisionMode, setDecisionMode] = useState<"return" | "returnToApprover" | "returnToAccounting" | "returnFromPreparation" | "returnFromLegalizations" | "rejection" | "accountingRejection" | null>(null)
+  const [typeCorrectionReason, setTypeCorrectionReason] = useState("")
+  const [netAmountDraft, setNetAmountDraft] = useState("")
   const [legalizationReturnTarget, setLegalizationReturnTarget] = useState<LegalizationReturnTarget | "">("")
   const [decisionReason, setDecisionReason] = useState("")
   const [decisionReasonCategory, setDecisionReasonCategory] = useState("")
@@ -680,15 +691,17 @@ export default function Home() {
   })
 
   const config = roleConfig[role]
-  const isAccountingPendingView = role === "Contabilidad" && activeTab === "Pendientes por aprobar"
+  const isAccountingPendingView = (role === "Contabilidad" || role === "Preparación de pago") && activeTab === "Pendientes por aprobar"
   const isApprovedTrackingView = role === "Aprobador" && activeTab === "Aprobadas"
   const isPaymentFollowUpView = role === "Preparación de pago" && activeTab === "Pendientes de aprobación"
   const isReadOnlyFollowUpView = isAccountingPendingView || isApprovedTrackingView || isPaymentFollowUpView
   const isTrackingView = role === "Administrador" && activeTab === "Seguimiento"
   const isConsultationView = role === "Administrador" && activeTab === "Consulta"
   const isAdminUtilityView = isTrackingView || isConsultationView
-  const pageTitle = isAccountingPendingView || isPaymentFollowUpView
-    ? "Pendientes de aprobación"
+  const pageTitle = isPaymentFollowUpView
+    ? "Pendiente aprobación de pago GF"
+    : isAccountingPendingView
+    ? "Pendientes por aprobar"
     : isApprovedTrackingView
       ? "Facturas aprobadas por mí"
       : isTrackingView
@@ -743,6 +756,20 @@ export default function Home() {
   const visiblePaymentFollowUpRows = useMemo(() => paymentFollowUpRows.filter((invoice) =>
     matchesPaymentFollowUp(invoice, search, onlyMyBatches, activeUserEmail),
   ), [activeUserEmail, onlyMyBatches, paymentFollowUpRows, search])
+  const paymentBatchTotals = useMemo(() => {
+    const totals = new Map<string, { billed: number; net: number; missing: number }>()
+    for (const invoice of visiblePaymentFollowUpRows) {
+      if (invoice.paymentBatchId && invoice.paymentBatchTotals) totals.set(invoice.paymentBatchId, invoice.paymentBatchTotals)
+    }
+    return [...totals]
+  }, [visiblePaymentFollowUpRows])
+  const visibleBatchTotals = useMemo(() => {
+    const totals = new Map<string, { billed: number; net: number; missing: number }>()
+    for (const invoice of visibleInvoices) {
+      if (invoice.paymentBatchId && invoice.paymentBatchTotals) totals.set(invoice.paymentBatchId, invoice.paymentBatchTotals)
+    }
+    return [...totals]
+  }, [visibleInvoices])
   const visiblePendingApprovalRows = useMemo(() => pendingApprovalRows.filter((invoice) =>
     (areaFilter === "__all__" || invoice.area.toLowerCase() === areaFilter.toLowerCase()) &&
     (!search.trim() || [invoice.number, invoice.supplier, invoice.supplierNit, invoice.area, invoice.assignment]
@@ -1482,6 +1509,8 @@ export default function Home() {
     setDecisionMode(null)
     setDecisionReason("")
     setDecisionReasonCategory("")
+    setTypeCorrectionReason("")
+    setNetAmountDraft(validNetAmount(invoice.netAmount) ? String(invoice.netAmount) : "")
     setApprovalObservationDraft("")
     setCommentDraft("")
   }
@@ -1600,6 +1629,22 @@ export default function Home() {
         }
       }
     }
+    if (decisionMode === "accountingRejection") {
+      if (!selected || !relatedDocumentDraft.trim()) {
+        showToast("Indica la factura relacionada con la nota crédito.", "error")
+        return
+      }
+      updateSelected(
+        {
+          currentRole: "Rechazos DIAN manuales",
+          stage: "Por rechazar",
+          rejectionReason: decisionReason.trim(),
+          returnReasonCategory: "Nota crédito aplicada",
+          relatedDocumentReference: relatedDocumentDraft.trim(),
+        },
+        "Nota crédito enviada a rechazo manual. Motivo: " + decisionReason.trim(),
+      )
+    }
     if (decisionMode === "return") {
       updateSelected(
         {
@@ -1633,6 +1678,17 @@ export default function Home() {
         "Factura devuelta a Contabilidad por Tesorería. Motivo: " + decisionReason.trim(),
       )
     }
+    if (decisionMode === "returnFromPreparation") {
+      updateSelected(
+        {
+          currentRole: "Contabilidad",
+          stage: "En revisión",
+          preparationReturnReason: decisionReason.trim(),
+          returnReasonCategory: decisionReasonCategory,
+        },
+        "Documento devuelto a Contabilidad por Preparación de pago. Motivo: " + decisionReason.trim(),
+      )
+    }
     if (decisionMode === "returnFromLegalizations") {
       const target = legalizationOrigin(selected?.workflowVisits) || legalizationReturnTarget
       if (!target) {
@@ -1663,6 +1719,64 @@ export default function Home() {
     setDecisionMode(null)
     setDecisionReason("")
     setDecisionReasonCategory("")
+  }
+
+  async function correctDocumentType(invoice: Invoice) {
+    if (!typeCorrectionReason.trim()) {
+      showToast("Escribe el motivo de la corrección del tipo.", "error")
+      return
+    }
+    try {
+      const response = await fetch(`/api/invoices/${encodeURIComponent(invoice.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ updates: {
+          documentTypeCorrection: invoice.documentType === "Nota crédito" ? "Factura electrónica" : "Nota crédito",
+          documentTypeCorrectionReason: typeCorrectionReason.trim(),
+        } }),
+      })
+      const result = await response.json() as { error?: string }
+      if (!response.ok) throw new Error(result.error || "No fue posible corregir el tipo.")
+      const refreshed = await hydratePersistedInvoices()
+      setTypeCorrectionReason("")
+      showToast(refreshed ? "Tipo documental corregido." : "Tipo corregido, pero no fue posible actualizar la bandeja.", refreshed ? "success" : "error")
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "No fue posible corregir el tipo.", "error")
+    }
+  }
+
+  async function saveNetAmount(invoice: Invoice) {
+    const amount = parseNetAmountInput(netAmountDraft)
+    if (amount === null) {
+      showToast("Ingresa pesos enteros sin separadores o con puntos de miles bien ubicados, por ejemplo 1.545.340. No uses decimales, comas ni signos.", "error")
+      return
+    }
+    const confirmed = amount <= invoice.amount || window.confirm("El valor neto supera el valor de la factura. ¿Deseas continuar?")
+    if (!confirmed) return
+    try {
+      const response = await fetch(`/api/invoices/${encodeURIComponent(invoice.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ updates: { netAmount: amount, netAmountConfirmed: confirmed } }),
+      })
+      const result = await response.json() as { error?: string }
+      if (!response.ok) throw new Error(result.error || "No fue posible guardar el valor neto.")
+      const refreshed = await hydratePersistedInvoices()
+      showToast(refreshed ? "Valor neto guardado." : "Valor neto guardado, pero no fue posible actualizar la bandeja.", refreshed ? "success" : "error")
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "No fue posible guardar el valor neto.", "error")
+    }
+  }
+
+  function renderNetAmountPreview() {
+    const amount = parseNetAmountInput(netAmountDraft)
+    return <p aria-live="polite" className={"mt-1 text-xs " + (amount === null && netAmountDraft ? "text-[#b54d4d]" : "text-[#557079]")}>
+      {amount === null
+        ? netAmountDraft
+          ? "Formato inválido. Usa solo dígitos o puntos de miles en grupos de tres; sin decimales, comas ni signos."
+          : "Usa solo dígitos o puntos de miles, por ejemplo 1.545.340."
+        : `Valor a guardar: ${money.format(amount)} COP`}
+    </p>
   }
 
   function saveCausation() {
@@ -1711,6 +1825,10 @@ export default function Home() {
   }
 
   function sendToPaymentPreparation() {
+    if (!validNetAmount(selected?.netAmount)) {
+      showToast("Registra el valor neto a pagar antes de enviar a Preparación de pago.", "error")
+      return
+    }
     if (!selected?.causationDocument || !normalizeCausationDocument(selected.causationDocument)) {
       showToast("Falta guardar el número del documento de causación.", "error")
       return
@@ -1770,6 +1888,11 @@ export default function Home() {
     const invoiceIds = selectedPaymentInvoices.map((invoice) => invoice.id)
     if (invoiceIds.length === 0 || invoiceIds.length > 500) {
       showToast("Selecciona entre 1 y 500 documentos de Preparación de pago para crear el lote.", "error")
+      return
+    }
+    const missingNet = selectedPaymentInvoices.filter((invoice) => !validNetAmount(invoice.netAmount))
+    if (missingNet.length) {
+      showToast(`Falta valor neto en: ${missingNet.map((invoice) => invoice.number).join(", ")}.`, "error")
       return
     }
     if (!paymentBatchDate) {
@@ -1928,24 +2051,24 @@ export default function Home() {
       "No. de documento",
       "Fecha factura recibida",
       "Fecha de vencimiento",
-      "Valor",
+      ...invoiceValueHeaders,
       "Área",
       "Centro de costos",
       "Bandeja actual",
       "Estado",
     ]
     const sortedInvoices = [...invoices].sort((a, b) => a.dueDate.localeCompare(b.dueDate))
-    const totalAmount = sortedInvoices.reduce((sum, invoice) => sum + invoice.amount, 0)
     try {
+      const totals = invoiceReportTotals(headers, sortedInvoices)
       await downloadReportWorkbook({
         title: "Relación de facturas recibidas",
         details: [
           `Inversora Arcilaza S.A.S. · NIT ${expectedRecipientNit}`,
-          `Documentos incluidos: ${sortedInvoices.length} · Valor total: $ ${totalAmount.toLocaleString("es-CO")}`,
+          `Documentos incluidos: ${sortedInvoices.length} · Total facturado: $ ${totals.billed.toLocaleString("es-CO")} · Total neto: $ ${totals.net.toLocaleString("es-CO")}${totals.missing ? ` (incompleto: ${totals.missing} sin neto)` : ""}`,
           "Facturas ordenadas por fecha de vencimiento · Fuente: Correo electrónico / DIAN",
         ],
         headers,
-        rows: sortedInvoices.map((invoice, index) => {
+        rows: [...sortedInvoices.map((invoice, index) => {
           const days = daysUntil(invoice.dueDate)
           const dueLabel = days < 0 ? "Vencida" : days === 0 ? "Vence hoy" : days <= 3 ? "Revisar pronto" : "En plazo"
           return [
@@ -1953,10 +2076,10 @@ export default function Home() {
             invoice.documentReference ?? "—", invoice.cufe ?? "No encontrado", invoice.relatedDocumentReference ?? "—",
             invoice.documentReason ?? "—", invoice.causationDocument ?? "Pendiente", invoice.legalizationDocument ?? "—",
             invoice.prefix || "—", invoice.folio, invoice.received, `${formatDate(invoice.dueDate)}\n${dueLabel}`,
-            invoice.amount, invoice.area || "Pendiente", invoice.costCenter || "Pendiente", invoice.currentRole, invoice.stage,
+            invoice.amount, validNetAmount(invoice.netAmount) ? invoice.netAmount : "Sin valor neto registrado", invoice.area || "Pendiente", invoice.costCenter || "Pendiente", invoice.currentRole, invoice.stage,
           ]
-        }),
-        moneyColumns: [15],
+        }), totals.row],
+        moneyColumns: totals.moneyColumns,
       }, "relacion-facturas-recibidas-inversora-arcilaza.xlsx")
       showToast("Relación para Excel descargada.")
     } catch (error) {
@@ -2358,7 +2481,7 @@ export default function Home() {
         ? "Motivo de devolución al Radicador"
         : decisionMode === "returnToApprover"
           ? "Motivo de devolución al Aprobador"
-          : decisionMode === "returnToAccounting"
+          : decisionMode === "returnToAccounting" || decisionMode === "returnFromPreparation"
             ? "Motivo de devolución a Contabilidad"
             : decisionMode === "returnFromLegalizations"
               ? "Motivo de devolución de Legalizaciones"
@@ -2368,7 +2491,7 @@ export default function Home() {
         ? "Devolver al Radicador"
         : decisionMode === "returnToApprover"
           ? "Devolver al Aprobador"
-          : decisionMode === "returnToAccounting"
+          : decisionMode === "returnToAccounting" || decisionMode === "returnFromPreparation"
             ? "Devolver a Contabilidad"
             : decisionMode === "returnFromLegalizations"
               ? "Confirmar devolución"
@@ -2387,14 +2510,14 @@ export default function Home() {
             </Select>
           )
         )}
-        <Select value={decisionReasonCategory} onValueChange={setDecisionReasonCategory}>
+        {decisionMode === "accountingRejection" ? <p className="mt-3 text-xs font-semibold text-[#7e421f]">Categoría: Nota crédito aplicada</p> : <Select value={decisionReasonCategory} onValueChange={setDecisionReasonCategory}>
           <SelectTrigger className="mt-3 h-10 rounded-xl border-[#e6cdbb] bg-white text-sm text-[#36525a] shadow-none">
             <SelectValue placeholder="Selecciona el motivo principal" />
           </SelectTrigger>
           <SelectContent>
             {returnReasonOptions.map((option) => <SelectItem key={option} value={option}>{option}</SelectItem>)}
           </SelectContent>
-        </Select>
+        </Select>}
         <Input
           value={decisionReason}
           onChange={(event) => setDecisionReason(event.target.value)}
@@ -2413,6 +2536,12 @@ export default function Home() {
             <input id={"rejection-credit-note-" + selected.id} type="file" accept=".pdf,application/pdf" className="sr-only" onChange={(event) => { const file = event.target.files?.[0] ?? null; setRejectionCreditNoteUpload(file); setRejectionCreditNoteDraft(file?.name ?? "") }} />
             {selected.rejectionCreditNote && !rejectionCreditNoteUpload && <p className="mt-2 text-xs text-[#7f3f3f]">Nota guardada: <a href={selected.rejectionCreditNoteUrl} target="_blank" rel="noreferrer" className="underline">{selected.rejectionCreditNote}</a></p>}
           </div>
+        )}
+        {decisionMode === "accountingRejection" && (
+          <label className="mt-3 block text-xs font-semibold text-[#7e421f]">
+            Factura relacionada
+            <Input value={relatedDocumentDraft} onChange={(event) => setRelatedDocumentDraft(event.target.value)} className="mt-1 h-10 bg-white" />
+          </label>
         )}
         <div className="mt-3 flex flex-wrap justify-end gap-2">
           <Button type="button" variant="ghost" onClick={() => setDecisionMode(null)} className="h-9 rounded-xl text-sm text-[#6d7475]">
@@ -2489,9 +2618,13 @@ export default function Home() {
                 <p className="mt-1 text-xs text-[#a34b18]">{invoice.dueSource}</p>
               </div>
               <div>
-                <p className="text-xs text-[#84959a]">Valor total</p>
+                <p className="text-xs text-[#84959a]">Valor de la factura</p>
                 <p className="mt-1 text-sm font-semibold text-[#294a54]">{money.format(invoice.amount).replace(" ", " ")}</p>
               </div>
+              {netAmountVisibleRoles.has(role) && <div>
+                <p className="text-xs text-[#84959a]">Valor neto a pagar</p>
+                <p className="mt-1 text-sm font-semibold text-[#294a54]">{validNetAmount(invoice.netAmount) ? money.format(invoice.netAmount) : "Sin valor neto registrado"}</p>
+              </div>}
               <div>
                 <p className="text-xs text-[#84959a]">NIT proveedor</p>
                 <p className="mt-1 text-sm text-[#36525a]">{invoice.nit}</p>
@@ -2624,7 +2757,13 @@ export default function Home() {
               )}
             </div>
 
-            {(invoice.internalReturnReason || invoice.accountingReturnReason || invoice.treasuryReturnReason || invoice.legalizationReturnReason || invoice.rejectionReason) && <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#84959a]">Motivos registrados</p>}
+            {(invoice.internalReturnReason || invoice.accountingReturnReason || invoice.treasuryReturnReason || invoice.preparationReturnReason || invoice.legalizationReturnReason || invoice.rejectionReason) && <p className="text-xs font-semibold uppercase tracking-[0.1em] text-[#84959a]">Motivos registrados</p>}
+            {invoice.preparationReturnReason && (
+              <div className="min-w-0 rounded-xl border border-[#e8cdb9] bg-[#fff8f2] p-4">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#a34b18]">Devolución de Preparación a Contabilidad</p>
+                <p className="mt-1.5 break-words text-sm leading-5 text-[#7e421f]">{invoice.preparationReturnReason}</p>
+              </div>
+            )}
             {invoice.legalizationReturnReason && (
               <div className="min-w-0 rounded-xl border border-[#e8cdb9] bg-[#fff8f2] p-4">
                 <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#a34b18]">Devolución de Legalizaciones</p>
@@ -2749,7 +2888,22 @@ export default function Home() {
             {isCurrentRole && role === "Contabilidad" && invoice.stage !== "Archivada" && (
               <div className="space-y-3 rounded-xl border border-[#dce7e7] bg-white p-4">
                 <div><p className="text-sm font-semibold text-[#36525a]">Revisión contable</p><p className="mt-1 text-xs leading-5 text-[#84959a]">Registra la causación solo cuando el documento genere una obligación de pago. Si fue un gasto de viaje pagado de contado, envíalo a Legalizaciones.</p></div>
+                {invoice.stage === "En revisión" && ["Factura electrónica", "Nota crédito"].includes(invoice.documentType || "") && (
+                  <div className="rounded-xl border border-[#dce7e7] p-3">
+                    <label className="block text-xs font-semibold text-[#557079]">Motivo de corrección del tipo documental
+                      <Input value={typeCorrectionReason} onChange={(event) => setTypeCorrectionReason(event.target.value)} className="mt-1 h-10" />
+                    </label>
+                    <Button type="button" onClick={() => void correctDocumentType(invoice)} variant="outline" className="mt-2">
+                      Corregir a {invoice.documentType === "Nota crédito" ? "Factura electrónica" : "Nota crédito"}
+                    </Button>
+                  </div>
+                )}
                 {isCreditNote && <div className="rounded-xl border border-[#d8d6ea] bg-[#faf8ff] px-3 py-2.5 text-xs text-[#51458a]"><span className="font-semibold">Nota crédito relacionada:</span> {invoice.relatedDocumentReference || "Pendiente de registrar por el Gestor"}. <span className="font-semibold">Motivo:</span> {invoice.documentReason || "Pendiente"}.</div>}
+                <label className="block text-xs font-semibold text-[#557079]">Valor neto a pagar (COP)
+                  <Input type="text" inputMode="numeric" value={netAmountDraft} onChange={(event) => setNetAmountDraft(event.target.value)} className="mt-1 h-10" />
+                </label>
+                {renderNetAmountPreview()}
+                <Button type="button" onClick={() => void saveNetAmount(invoice)} variant="outline">Guardar valor neto</Button>
                 <label htmlFor={"causation-" + invoice.id} className="text-xs font-semibold text-[#557079]">Documento de causación <span className="text-[#b54d4d]">*</span></label>
                 <Input id={"causation-" + invoice.id} value={causationDraft} onChange={(event) => setCausationDraft(event.target.value)} placeholder="Ej. CP-12345, FP-12345 o CF-12345" className="h-10 rounded-xl border-[#d7e4e4] bg-[#fbfdfd] text-sm shadow-none focus-visible:ring-[#6ed1c2]/40" aria-label="Documento de causación" />
                 <p className="text-xs text-[#84959a]">Formato requerido: prefijo-número (por ejemplo, CP-12345).</p>
@@ -2794,8 +2948,13 @@ export default function Home() {
                 <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                   <Button onClick={() => setDecisionMode("returnToApprover")} variant="outline" className="h-10 rounded-xl border-[#d8e4e4] text-sm text-[#4d6870] shadow-none hover:bg-[#f7fbfb]"><RotateCcw className="size-4" />Devolver al Aprobador</Button>
                   <Button onClick={saveCausation} variant="outline" className="h-10 rounded-xl border-[#d7e4e4] text-sm text-[#36525a] shadow-none hover:bg-[#f7fbfb]"><Check className="size-4" />Guardar causación</Button>
-                  <Button onClick={sendToPaymentPreparation} disabled={!normalizeCausationDocument(invoice.causationDocument ?? "") || !invoice.causationDocumentPdfUrl} className="h-10 rounded-xl bg-[#147c70] text-white hover:bg-[#10685f] disabled:cursor-not-allowed disabled:opacity-50"><Send className="size-4" />Enviar a Preparación de pago</Button>
+                  <Button onClick={sendToPaymentPreparation} disabled={!normalizeCausationDocument(invoice.causationDocument ?? "") || !invoice.causationDocumentPdfUrl || !validNetAmount(invoice.netAmount)} className="h-10 rounded-xl bg-[#147c70] text-white hover:bg-[#10685f] disabled:cursor-not-allowed disabled:opacity-50"><Send className="size-4" />Enviar a Preparación de pago</Button>
                   <Button onClick={sendToLegalizations} variant="outline" className="h-10 rounded-xl border-[#cce7e1] text-sm text-[#147c70] shadow-none hover:bg-[#f0faf7]"><Archive className="size-4" />Enviar a Legalizaciones</Button>
+                  {invoice.documentType === "Nota crédito" && invoice.stage === "En revisión" && <Button onClick={() => {
+                    setDecisionReasonCategory("Nota crédito aplicada")
+                    setDecisionReason("Nota crédito aplicada a la factura relacionada.")
+                    setDecisionMode("accountingRejection")
+                  }} variant="outline" className="h-10 rounded-xl border-[#efc7c7] text-[#b54d4d]">Enviar a rechazo manual</Button>}
                 </div>
                 {invoice.causationDocument && <p className="text-xs font-medium text-[#147c70]">Causación guardada: {invoice.causationDocument}</p>}
                 {(!normalizeCausationDocument(invoice.causationDocument ?? "") || !invoice.causationDocumentPdfUrl) && (
@@ -2811,6 +2970,19 @@ export default function Home() {
               <div className="rounded-xl border border-[#dce7e7] bg-white p-4">
                 <p className="text-sm font-semibold text-[#36525a]">Documento de causación · solo lectura</p>
                 {renderCausationDocument(invoice)}
+              </div>
+            )}
+            {isCurrentRole && role === "Preparación de pago" && invoice.stage === "En revisión" && (
+              <div className="rounded-xl border border-[#dce7e7] bg-white p-4">
+                {(!validNetAmount(invoice.netAmount) || invoice.netAmountRecordedByRole === "Preparación de pago") && <>
+                  <label className="block text-xs font-semibold text-[#557079]">Valor neto a pagar (COP)
+                    <Input type="text" inputMode="numeric" value={netAmountDraft} onChange={(event) => setNetAmountDraft(event.target.value)} className="mt-1 h-10" />
+                  </label>
+                  {renderNetAmountPreview()}
+                  <Button type="button" onClick={() => void saveNetAmount(invoice)} variant="outline" className="mt-2">Guardar valor neto</Button>
+                </>}
+                <Button onClick={() => setDecisionMode("returnFromPreparation")} variant="outline">Devolver a Contabilidad</Button>
+                {renderDecisionForm()}
               </div>
             )}
 
@@ -2966,7 +3138,7 @@ export default function Home() {
                     <span className={"flex size-5 items-center justify-center " + (active ? "text-[#77d5c7]" : "text-[#83a8ab]")}>
                       {index === 0 ? <Inbox className="size-[18px]" /> : index === config.nav.length - 1 ? <Archive className="size-[17px]" /> : <FileText className="size-[17px]" />}
                     </span>
-                    <span className="flex-1">{label}</span>
+                    <span className="flex-1">{role === "Preparación de pago" && label === "Pendientes de aprobación" ? "Pendiente aprobación de pago GF" : label}</span>
                     {showCount && <span className={"rounded-full px-2 py-0.5 text-[11px] font-semibold " + (active ? "bg-[#6ed1c2] text-[#0d2833]" : "bg-white/10 text-[#b6cccc]")}>{navCount}</span>}
                   </button>
                 )
@@ -3215,7 +3387,7 @@ export default function Home() {
             {isTrackingView ? renderTrackingView() : isConsultationView ? renderConsultationView() : isPaymentFollowUpView ? (
               <Card className="gap-0 overflow-hidden rounded-2xl border-[#dce7e7] py-0 shadow-[0_12px_35px_rgb(32_69_77/5%)]">
                 <CardHeader className="border-b border-[#e5eeee] px-5 py-5 sm:px-6">
-                  <CardTitle className="text-lg tracking-[-0.02em] text-[#21414b]">Lotes pendientes de aprobación</CardTitle>
+                  <CardTitle className="text-lg tracking-[-0.02em] text-[#21414b]">Pendiente aprobación de pago GF</CardTitle>
                   <p className="mt-1 text-sm text-[#84959a]">Consulta en solo lectura las facturas pendientes o en espera en Aprobación de pago.</p>
                 </CardHeader>
                 <div className="flex flex-col gap-3 border-b border-[#e5eeee] px-5 py-4 sm:flex-row sm:items-center sm:px-6">
@@ -3229,6 +3401,7 @@ export default function Home() {
                   </label>
                   <span className="text-xs text-[#84959a]">{visiblePaymentFollowUpRows.length} facturas</span>
                 </div>
+                {paymentBatchTotals.map(([batchId, totals]) => <p key={batchId} className="px-6 py-2 text-xs text-[#36525a]">Lote {batchId} · Total facturado: {money.format(totals.billed)} · Total neto: {money.format(totals.net)}{totals.missing ? ` (incompleto: ${totals.missing} sin neto)` : ""}</p>)}
                 {followUpError ? (
                   <p role="alert" className="px-6 py-10 text-center text-sm text-[#b54d4d]">{followUpError}</p>
                 ) : followUpLoading ? (
@@ -3237,7 +3410,7 @@ export default function Home() {
                   <div className="overflow-x-auto">
                     <table className="w-full min-w-[1450px] text-left">
                       <thead className="bg-[#f8fbfb] text-[11px] font-semibold uppercase tracking-[0.08em] text-[#83949a]">
-                        <tr><th className="px-4 py-3">Factura</th><th className="px-4 py-3">Proveedor</th><th className="px-4 py-3">NIT</th><th className="px-4 py-3">Valor</th><th className="px-4 py-3">Documento de causación</th><th className="px-4 py-3">Lote</th><th className="px-4 py-3">Fecha de pago</th><th className="px-4 py-3">Preparado por</th><th className="px-4 py-3">Fecha de envío</th><th className="px-4 py-3">Estado</th></tr>
+                        <tr><th className="px-4 py-3">Factura</th><th className="px-4 py-3">Proveedor</th><th className="px-4 py-3">NIT</th><th className="px-4 py-3">Valor factura</th><th className="px-4 py-3">Valor neto</th><th className="px-4 py-3">Documento de causación</th><th className="px-4 py-3">Lote</th><th className="px-4 py-3">Fecha de pago</th><th className="px-4 py-3">Preparado por</th><th className="px-4 py-3">Fecha de envío</th><th className="px-4 py-3">Estado</th></tr>
                       </thead>
                       <tbody className="divide-y divide-[#edf2f2]">
                         {visiblePaymentFollowUpRows.map((invoice) => (
@@ -3247,6 +3420,7 @@ export default function Home() {
                               <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.supplier}</td>
                               <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.nit}</td>
                               <td className="px-4 py-4 text-sm text-[#36525a]">{money.format(invoice.amount)}</td>
+                              <td className="px-4 py-4 text-sm text-[#36525a]">{validNetAmount(invoice.netAmount) ? money.format(invoice.netAmount) : "Sin valor neto registrado"}</td>
                               <td className="px-4 py-4 text-sm text-[#36525a]">{hasCausationDocument(invoice.causationDocument) ? invoice.causationDocument : <span className="font-semibold text-[#a34b18]">Sin documento de causación</span>}</td>
                               <td className="break-all px-4 py-4 text-sm text-[#36525a]">{invoice.paymentBatchId}</td>
                               <td className="px-4 py-4 text-sm text-[#36525a]">{formatDate(invoice.paymentDate)}</td>
@@ -3254,7 +3428,7 @@ export default function Home() {
                               <td className="px-4 py-4 text-sm text-[#36525a]">{formatDate(invoice.paymentBatchCreatedAt)}</td>
                               <td className="px-4 py-4 text-sm text-[#36525a]">{invoice.paymentApprovalStatus === "En espera" ? <><span className="font-semibold text-[#a34b18]">En espera</span><p className="mt-1 text-xs">Sin motivo registrado</p></> : "Pendiente"}</td>
                             </tr>
-                            {expandedId === invoice.id && <tr><td colSpan={10} className="p-0">{renderExpanded(invoice, true)}</td></tr>}
+                            {expandedId === invoice.id && <tr><td colSpan={11} className="p-0">{renderExpanded(invoice, true)}</td></tr>}
                           </Fragment>
                         ))}
                       </tbody>
@@ -3393,7 +3567,8 @@ export default function Home() {
                   <div>
                     <p className="text-sm font-semibold text-[#36525a]">Preparar lote de pago</p>
                     <p className="mt-1 text-xs text-[#84959a]">Selecciona documentos con causación y asigna la fecha de pago para enviarlos a Aprobación de pago.</p>
-                    <p className="mt-2 text-xs font-medium text-[#147c70]">{selectedPaymentInvoices.length} seleccionados · {money.format(selectedPaymentInvoices.reduce((sum, invoice) => sum + invoice.amount, 0)).replace(" ", " ")}</p>
+                    <p className="mt-2 text-xs font-medium text-[#147c70]">{selectedPaymentInvoices.length} seleccionados · Total facturado: {money.format(selectedPaymentInvoices.reduce((sum, invoice) => sum + invoice.amount, 0))} · Total neto: {money.format(selectedPaymentInvoices.reduce((sum, invoice) => sum + (validNetAmount(invoice.netAmount) ? invoice.netAmount : 0), 0))}</p>
+                    {selectedPaymentInvoices.some((invoice) => !validNetAmount(invoice.netAmount)) && <p className="mt-1 text-xs text-[#a34b18]">Sin valor neto registrado: {selectedPaymentInvoices.filter((invoice) => !validNetAmount(invoice.netAmount)).map((invoice) => invoice.number).join(", ")}. Total neto incompleto.</p>}
                   </div>
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
                     <div>
@@ -3408,6 +3583,7 @@ export default function Home() {
                 </div>
               )}
 
+              {netAmountVisibleRoles.has(role) && role !== "Contabilidad" && role !== "Preparación de pago" && visibleBatchTotals.map(([batchId, totals]) => <p key={batchId} className="px-6 py-2 text-xs text-[#36525a]">Lote {batchId} · Total facturado: {money.format(totals.billed)} · Total neto: {money.format(totals.net)}{totals.missing ? ` (incompleto: ${totals.missing} sin neto)` : ""}</p>)}
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[1040px] text-left">
                   <thead className="bg-[#f8fbfb] text-[11px] font-semibold uppercase tracking-[0.08em] text-[#83949a]">
@@ -3427,7 +3603,7 @@ export default function Home() {
                             <td className="px-4 py-4"><span className="text-sm text-[#36525a]">{invoice.currentRole}</span>{invoice.approverArea && invoice.currentRole === "Aprobador" ? <p className="mt-0.5 text-xs text-[#84959a]">Área: {invoice.approverArea}</p> : invoice.assignedTo && <p className="mt-0.5 text-xs text-[#84959a]">{invoice.assignedTo}</p>}</td>
                             <td className="px-4 py-4"><p className={"text-sm font-semibold " + (invoice.stage === "Archivada" ? "text-[#657b80]" : "text-[#147c70]")}>{invoice.stage === "Archivada" ? "Cerrada" : formatElapsedSince(invoice.stageEnteredAt)}</p><p className="mt-0.5 text-xs text-[#84959a]">{invoice.stage === "Archivada" ? "En Archivo" : `Desde ${formatDate(invoice.stageEnteredAt)}`}</p></td>
                             <td className="px-4 py-4"><p className="whitespace-nowrap text-sm font-semibold text-[#36525a]">{formatDate(invoice.dueDate)}</p><DueMark date={invoice.dueDate} archived={invoice.stage === "Archivada"} /></td>
-                            <td className="px-4 py-4 text-sm font-semibold text-[#2e4e57]">{money.format(invoice.amount).replace(" ", " ")}</td>
+                            <td className="px-4 py-4 text-sm font-semibold text-[#2e4e57]"><p>Factura: {money.format(invoice.amount).replace(" ", " ")}</p>{netAmountVisibleRoles.has(role) && role !== "Contabilidad" && <p>Neto: {validNetAmount(invoice.netAmount) ? money.format(invoice.netAmount) : "Sin valor neto registrado"}</p>}</td>
                             <td className="px-4 py-4"><StageBadge stage={invoice.stage} />{invoice.paymentApprovalStatus === "En espera" && <p className="mt-1 text-[11px] font-medium text-[#a34b18]">En espera de aprobación</p>}</td>
                             <td className="px-4 py-4 text-right">{isExpanded ? <ChevronDown className="ml-auto size-4 text-[#147c70]" /> : <ChevronRight className="ml-auto size-4 text-[#b0bfc2]" />}</td>
                           </tr>

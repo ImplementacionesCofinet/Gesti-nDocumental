@@ -2,6 +2,12 @@
 
 Fuente: [prompt completo](./PROMPT.md). Parte A validada en producción por JP; Parte B en preparación. «Hecho localmente» no implica despliegue ni ejecución contra producción.
 
+## Pendientes identificados en el flujo de pagos
+
+- Implementado localmente: corrección auditada del tipo en Contabilidad; envío de notas crédito a Rechazos; consulta de pendientes y seguimiento GF en Preparación; devolución atómica a Contabilidad; neto en COP con trazabilidad, validación de lotes y totales separados en pantalla y Excel. No requiere cambios de esquema.
+- La detección del tipo por XML, incluido `AttachedDocument`, y la normalización del tipo en la carga masiva DIAN quedan para un cambio separado. La corrección manual auditada en Contabilidad no reclasifica documentos automáticamente.
+- La devolución existente de Tesorería a Contabilidad no es atómica: actualiza la factura antes de desactivar el elemento del lote y conserva el identificador de lote en `workflowState`. No se modifica en este cambio.
+
 ## Fase 0 — Parte B: avance parcial
 
 - B4: `scripts/reporte-informativo.ts` genera un XLSX de solo lectura con recepción por mes y candidatos NIT desde el 1-dic, incluyendo el NIT del XML en SharePoint cuando está disponible. Si no puede leer o interpretar un XML existente, informa el error y no da el reporte por completo. Comando: `pnpm reports:phase0`. Los conteos de producción quedan pendientes de la ejecución por JP.

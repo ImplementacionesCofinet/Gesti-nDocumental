@@ -1,9 +1,9 @@
 import { and, DrizzleQueryError, eq, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { requireApiUser } from "@/lib/api-auth";
-import { approverEmailsForArea, areasForEmail, isAssignedToApproverGroup, rolesForEmail } from "@/lib/app-users";
+import { approverEmailsForArea, areasForEmail, environmentRoleAssignments, fixedAdminEmail, isAssignedToApproverGroup, rolesForEmail } from "@/lib/app-users";
 import type { AppRole } from "@/lib/api-auth";
-import { invoiceFiles, invoiceRecords, paymentBatchItems, workflowNotifications } from "@/db/schema";
+import { appUsers, invoiceEvents, invoiceFiles, invoiceRecords, paymentBatchItems, workflowNotifications } from "@/db/schema";
 import { updateInvoiceWithEvent } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { normalizeNit } from "@/lib/dian-identifiers";
@@ -14,6 +14,7 @@ import { sendMicrosoftGraphMail } from "@/lib/microsoft-graph";
 import { invoiceIsVisible } from "@/lib/invoice-visibility";
 import { cufeConflictMessage, findInvoiceByCufe } from "@/lib/invoice-identity";
 import { databaseConstraint, databaseErrorCode } from "@/lib/db-errors";
+import { validNetAmount } from "@/lib/net-payment";
 
 const workflowFieldsByRole: Record<AppRole, Set<string>> = {
   Administrador: new Set([
@@ -75,7 +76,7 @@ const allowedTransitions: Record<AppRole, Set<AppRole>> = {
   Administrador: new Set(validRoles),
   Radicador: new Set(["Aprobador", "Legalizaciones"]),
   Aprobador: new Set(["Radicador", "Contabilidad", "Rechazos DIAN manuales"]),
-  Contabilidad: new Set(["Aprobador", "Preparación de pago", "Legalizaciones"]),
+  Contabilidad: new Set(["Aprobador", "Preparación de pago", "Legalizaciones", "Rechazos DIAN manuales"]),
   "Consulta global": new Set(["Preparación de pago", "Tesorería"]),
   "Aprobación de pago": new Set(["Preparación de pago", "Tesorería"]),
   "Preparación de pago": new Set(),
@@ -148,6 +149,179 @@ export async function PATCH(
       invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
     )).limit(1);
     if (!invoice) return Response.json({ error: "Factura no encontrada." }, { status: 404 });
+    if ("netAmount" in updates || "netAmountConfirmed" in updates) {
+      const state = invoice.workflowState;
+      const accounting = user.role === "Contabilidad" && invoice.currentRole === "Contabilidad";
+      const preparation = user.role === "Preparación de pago" && invoice.currentRole === "Preparación de pago" &&
+        (!validNetAmount(state.netAmount) || state.netAmountRecordedByRole === "Preparación de pago");
+      if (invoice.stage !== "En revisión" || (!accounting && !preparation)) {
+        return Response.json({ error: "No tienes permiso para modificar el valor neto en esta bandeja." }, { status: 403 });
+      }
+      const amount = updates.netAmount;
+      if (Object.keys(updates).some((field) => !["netAmount", "netAmountConfirmed"].includes(field)) ||
+          !validNetAmount(amount)) {
+        return Response.json({ error: "El valor neto debe ser un número entero igual o mayor que cero." }, { status: 400 });
+      }
+      if (amount > invoice.amount && updates.netAmountConfirmed !== true) {
+        return Response.json({ error: "Confirma que el valor neto supera el valor de la factura." }, { status: 400 });
+      }
+      if (amount === state.netAmount) return Response.json({ id: invoiceId, workflowState: state });
+      const now = new Date();
+      const workflowState = {
+        ...state,
+        netAmount: amount,
+        netAmountRecordedByRole: user.role,
+        netAmountRecordedByEmail: user.email.toLowerCase(),
+        netAmountRecordedAt: now.toISOString(),
+      };
+      const [updated] = await updateInvoiceWithEvent({
+        set: { workflowState, updatedAt: now.toISOString() },
+        where: and(eq(invoiceRecords.id, invoiceId), eq(invoiceRecords.updatedAt, invoice.updatedAt)),
+        event: {
+          type: invoiceEventTypes.netAmountUpdated,
+          actor: { email: user.email, name: user.name, role: user.role },
+          fromStage: invoice.stage, fromRole: invoice.currentRole,
+          toStage: invoice.stage, toRole: invoice.currentRole,
+          area: invoice.area || null, occurredAt: now,
+          reason: "Valor neto a pagar actualizado.",
+          metadata: { netAmountBefore: validNetAmount(state.netAmount) ? state.netAmount : null, netAmountAfter: amount },
+        },
+      });
+      if (!updated) return Response.json({ error: "El expediente cambió; actualiza e inténtalo de nuevo." }, { status: 409 });
+      return Response.json({ id: invoiceId, workflowState });
+    }
+    if ("documentTypeCorrection" in updates || "documentTypeCorrectionReason" in updates) {
+      if (user.role !== "Contabilidad" || invoice.currentRole !== "Contabilidad" || invoice.stage !== "En revisión") {
+        return Response.json({ error: "Solo Contabilidad puede corregir el tipo de documentos en revisión de su bandeja." }, { status: 403 });
+      }
+      const types = ["Factura electrónica", "Nota crédito"];
+      const newType = updates.documentTypeCorrection;
+      const reason = typeof updates.documentTypeCorrectionReason === "string" ? updates.documentTypeCorrectionReason.trim() : "";
+      if (Object.keys(updates).some((field) => !["documentTypeCorrection", "documentTypeCorrectionReason"].includes(field)) ||
+          !types.includes(invoice.documentType) || typeof newType !== "string" || !types.includes(newType) ||
+          newType === invoice.documentType || !reason || reason.length > 5000) {
+        return Response.json({ error: "Selecciona un tipo distinto entre factura y nota crédito e indica el motivo." }, { status: 400 });
+      }
+      const now = new Date();
+      const [updated] = await updateInvoiceWithEvent({
+        set: { documentType: newType, updatedAt: now.toISOString() },
+        where: and(eq(invoiceRecords.id, invoiceId), eq(invoiceRecords.updatedAt, invoice.updatedAt)),
+        event: {
+          type: invoiceEventTypes.documentTypeCorrected,
+          actor: { email: user.email, name: user.name, role: user.role },
+          fromStage: invoice.stage, fromRole: invoice.currentRole,
+          toStage: invoice.stage, toRole: invoice.currentRole,
+          area: invoice.area || null, reason, occurredAt: now,
+          metadata: { documentTypeBefore: invoice.documentType, documentTypeAfter: newType },
+        },
+      });
+      if (!updated) return Response.json({ error: "El expediente cambió; actualiza e inténtalo de nuevo." }, { status: 409 });
+      return Response.json({ id: invoiceId });
+    }
+    if (user.role === "Preparación de pago" && updates.currentRole === "Contabilidad") {
+      const category = typeof updates.returnReasonCategory === "string" ? updates.returnReasonCategory.trim() : "";
+      const reason = typeof updates.preparationReturnReason === "string" ? updates.preparationReturnReason.trim() : "";
+      if (invoice.currentRole !== "Preparación de pago" || invoice.stage !== "En revisión" || updates.stage !== "En revisión") {
+        return Response.json({ error: "Solo puedes devolver documentos en revisión de tu bandeja." }, { status: 403 });
+      }
+      if (!validReturnCategories.has(category) || !reason || reason.length > 5000 ||
+          Object.keys(updates).some((field) => !["currentRole", "stage", "returnReasonCategory", "preparationReturnReason", "lastMovement"].includes(field))) {
+        return Response.json({ error: "La devolución requiere categoría y motivo válidos." }, { status: 400 });
+      }
+      const now = new Date().toISOString();
+      const previousState = invoice.workflowState;
+      const visits = Array.isArray(previousState.workflowVisits)
+        ? previousState.workflowVisits.filter((visit): visit is Record<string, unknown> => Boolean(visit) && typeof visit === "object")
+        : [];
+      const updatedVisits = [...visits];
+      let lastVisit = updatedVisits.at(-1);
+      if (!lastVisit || typeof lastVisit.endedAt === "string") {
+        lastVisit = {
+          role: invoice.currentRole,
+          user: invoice.assignedTo ?? "Sin asignar",
+          startedAt: previousState.stageEnteredAt ?? invoice.receivedAt,
+        };
+        updatedVisits.push(lastVisit);
+      }
+      if (lastVisit && typeof lastVisit.endedAt !== "string") {
+        const start = typeof lastVisit.startedAt === "string" ? Date.parse(lastVisit.startedAt) : NaN;
+        updatedVisits[updatedVisits.length - 1] = {
+          ...lastVisit, endedAt: now,
+          durationSeconds: Number.isFinite(start) ? Math.max(0, Math.floor((Date.parse(now) - start) / 1000)) : 0,
+        };
+      }
+      updatedVisits.push({ role: "Contabilidad", user: "Sin asignar", startedAt: now });
+      const returnEvents = Array.isArray(previousState.returnEvents) ? previousState.returnEvents : [];
+      const priorBatchId = previousState.paymentBatchId;
+      const remainingState = { ...previousState };
+      delete remainingState.paymentBatchId;
+      delete remainingState.paymentDate;
+      const movement = `Documento devuelto a Contabilidad por Preparación de pago. Motivo: ${reason}`;
+      const workflowState = {
+        ...remainingState,
+        paymentApprovalStatus: "Pendiente",
+        preparationReturnReason: reason,
+        returnEvents: [...returnEvents, { category, detail: reason, route: "Contabilidad", at: now, user: user.email, role: user.role }].slice(-500),
+        workflowVisits: updatedVisits,
+        stageEnteredAt: now,
+        lastMovement: movement,
+      };
+      const history = JSON.stringify([`${now} · ${user.name} (${user.role}) · ${movement}`, ...parseHistory(invoice.history)].slice(0, 2000));
+      const environmentAccounting = Object.entries(environmentRoleAssignments())
+        .filter(([email, roles]) => email !== fixedAdminEmail() && roles.includes("Contabilidad"))
+        .map(([email]) => email);
+      const result = await db.execute(sql`
+        WITH updated AS (
+          UPDATE ${invoiceRecords}
+          SET "current_role" = 'Contabilidad', stage = 'En revisión', assigned_to = NULL,
+              workflow_state = ${JSON.stringify(workflowState)}::jsonb, history = ${history}, updated_at = ${now}
+          WHERE id = ${invoiceId} AND updated_at = ${invoice.updatedAt}
+            AND "current_role" = 'Preparación de pago' AND stage = 'En revisión'
+          RETURNING id
+        ), removed AS (
+          UPDATE ${paymentBatchItems} SET active = false
+          WHERE invoice_id IN (SELECT id FROM updated) AND active = true
+          RETURNING batch_id
+        ), causation_actor AS (
+          SELECT usuario_id FROM ${invoiceEvents}
+          WHERE factura_id = ${invoiceId} AND tipo_evento = ${invoiceEventTypes.causation}
+            AND rol = 'Contabilidad' AND usuario_id IS NOT NULL
+          ORDER BY fecha_hora DESC, id DESC LIMIT 1
+        ), eligible AS (
+          SELECT email FROM ${appUsers}
+          WHERE active = true AND roles @> '["Contabilidad"]'::jsonb AND lower(email) <> ${fixedAdminEmail()}
+          UNION
+          SELECT email FROM jsonb_array_elements_text(${JSON.stringify(environmentAccounting)}::jsonb) AS env(email)
+          WHERE NOT EXISTS (SELECT 1 FROM ${appUsers} stored WHERE lower(stored.email) = lower(env.email))
+        ), recipients AS (
+          SELECT email FROM eligible
+          WHERE lower(email) = lower((SELECT usuario_id FROM causation_actor))
+             OR NOT EXISTS (SELECT 1 FROM eligible WHERE lower(email) = lower((SELECT usuario_id FROM causation_actor)))
+        ), inserted_event AS (
+          INSERT INTO ${invoiceEvents}
+            (factura_id, tipo_evento, estado_origen, bandeja_origen, estado_destino, bandeja_destino,
+             area, usuario_id, rol, fecha_hora, motivo_comentario, origen, metadata)
+          SELECT id, ${invoiceEventTypes.return}, ${invoice.stage}, ${invoice.currentRole}, 'En revisión', 'Contabilidad',
+                 ${invoice.area || null}, ${user.email.toLowerCase()}, ${user.role}, ${now}::timestamptz, ${reason}, 'aplicativo',
+                 jsonb_build_object('actorName', ${user.name}::text, 'returnReasonCategory', ${category}::text,
+                   'paymentBatchIdBefore', ${typeof priorBatchId === "string" ? priorBatchId : null}::text,
+                   'removedBatchIds', (SELECT coalesce(jsonb_agg(batch_id), '[]'::jsonb) FROM removed))
+          FROM updated RETURNING factura_id
+        ), notifications AS (
+          INSERT INTO ${workflowNotifications} (recipient_email, invoice_id, title, message, created_at)
+          SELECT recipients.email, updated.id, 'Documento devuelto a Contabilidad', ${movement}, ${now}
+          FROM recipients CROSS JOIN updated RETURNING id
+        )
+        SELECT (SELECT count(*)::int FROM updated) AS updated_count,
+          1 / CASE WHEN (SELECT count(*) FROM updated) = 0 OR
+            ((SELECT count(*) FROM inserted_event) = 1 AND (SELECT count(*) FROM notifications) > 0)
+            THEN 1 ELSE 0 END AS checked
+      `);
+      if (Number(result.rows[0]?.updated_count) !== 1) {
+        return Response.json({ error: "El expediente cambió; actualiza e inténtalo de nuevo." }, { status: 409 });
+      }
+      return Response.json({ id: invoiceId, workflowState, history });
+    }
     if (user.role === "Dirección contable") {
       return Response.json({ error: "Dirección contable es un rol de solo lectura." }, { status: 403 });
     }
@@ -312,6 +486,20 @@ export async function PATCH(
     if (!stagesByRole[targetRole as AppRole].has(targetStage)) {
       return Response.json({ error: "El estado no corresponde a la bandeja seleccionada." }, { status: 400 });
     }
+    if (user.role === "Contabilidad" && targetRole === "Rechazos DIAN manuales") {
+      if (invoice.currentRole !== "Contabilidad" || invoice.stage !== "En revisión" ||
+          invoice.documentType !== "Nota crédito" || targetStage !== "Por rechazar") {
+        return Response.json({ error: "Solo puedes enviar notas crédito en revisión de Contabilidad a rechazo manual." }, { status: 403 });
+      }
+      const reference = typeof updates.relatedDocumentReference === "string"
+        ? updates.relatedDocumentReference.trim()
+        : invoice.relatedDocumentReference?.trim() ?? "";
+      if (!reference || typeof updates.rejectionReason !== "string" || !updates.rejectionReason.trim() ||
+          updates.returnReasonCategory !== "Nota crédito aplicada") {
+        return Response.json({ error: "Indica la factura relacionada y el motivo de la nota crédito." }, { status: 400 });
+      }
+      updates.relatedDocumentReference = reference;
+    }
     if ((user.role === "Radicador" && targetRole === "Legalizaciones" && invoice.currentRole === "Radicador") ||
         (user.role === "Legalizaciones" && targetRole !== "Legalizaciones" && invoice.currentRole === "Legalizaciones")) {
       if (!(await rolesForEmail(user.email)).includes(user.role)) {
@@ -354,6 +542,9 @@ export async function PATCH(
         : [];
       if (!causationFile) {
         return Response.json({ error: "Falta el PDF del documento de causación. Adjunta y guarda el PDF antes de enviar a Preparación de pago." }, { status: 400 });
+      }
+      if (invoice.currentRole === "Contabilidad" && !validNetAmount(invoice.workflowState.netAmount)) {
+        return Response.json({ error: "Registra el valor neto a pagar antes de enviar a Preparación de pago." }, { status: 400 });
       }
     }
     if (
@@ -602,6 +793,7 @@ export async function PATCH(
 
     const returnRoute =
       (invoice.currentRole === "Aprobador" && (targetRole === "Radicador" || targetRole === "Rechazos DIAN manuales")) ||
+      (user.role === "Contabilidad" && invoice.currentRole === "Contabilidad" && targetRole === "Rechazos DIAN manuales") ||
       (invoice.currentRole === "Contabilidad" && targetRole === "Aprobador") ||
       (user.role === "Legalizaciones" && invoice.currentRole === "Legalizaciones" && (targetRole === "Radicador" || targetRole === "Contabilidad")) ||
       (invoice.currentRole === "Tesorería" && targetRole === "Contabilidad");
@@ -611,7 +803,7 @@ export async function PATCH(
         stateUpdates.internalReturnReason ?? stateUpdates.accountingReturnReason ??
         stateUpdates.treasuryReturnReason ?? stateUpdates.legalizationReturnReason ?? stateUpdates.rejectionReason ?? "",
       ).trim();
-      if (!validReturnCategories.has(category) || !detail) {
+      if (!(validReturnCategories.has(category) || (user.role === "Contabilidad" && targetRole === "Rechazos DIAN manuales" && category === "Nota crédito aplicada")) || !detail) {
         return Response.json({ error: "La devolución requiere categoría y motivo." }, { status: 400 });
       }
       const returnEvents = Array.isArray(previousState.returnEvents)

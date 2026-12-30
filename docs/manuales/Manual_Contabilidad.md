@@ -52,7 +52,15 @@ Si cambias el número de causación después de subir el PDF, vuelve a cargar y 
 
 El PDF debe tener formato válido y pesar como máximo 4 MB. Al reemplazarlo, el documento anterior se conserva en el historial.
 
+Antes de enviar, registra y guarda el **valor neto a pagar** en pesos colombianos enteros, igual o mayor que cero. El valor original de la factura permanece intacto. Si el neto supera el valor de la factura, confirma la advertencia. Si Preparación devuelve el expediente, puedes corregir el neto, la causación y el PDF.
+
 ![captura: número de causación, PDF actual y botón Enviar a Preparación de pago]
+
+## Notas crédito y corrección de tipo
+
+En un documento en revisión de tu bandeja, puedes corregir el tipo entre **Factura electrónica** y **Nota crédito** indicando el motivo. El cambio queda en la bitácora y no mueve el expediente ni modifica sus archivos.
+
+Para enviar una nota crédito a Rechazos manuales, selecciona **Enviar a rechazo manual**, revisa el motivo prellenado e indica la factura relacionada si falta. La categoría es **Nota crédito aplicada**. Este envío no exige otra nota crédito adjunta, causación ni valor neto; Rechazos manuales realiza su gestión y archiva el expediente.
 
 ## Enviar a Legalizaciones
 

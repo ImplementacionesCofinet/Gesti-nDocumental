@@ -15,7 +15,7 @@ const acceptedDocumentTypes = [
 ];
 
 export async function GET() {
-  const user = await requireApiUser(["Contabilidad"]);
+  const user = await requireApiUser(["Contabilidad", "Preparación de pago"]);
   if (user instanceof Response) return user;
 
   try {

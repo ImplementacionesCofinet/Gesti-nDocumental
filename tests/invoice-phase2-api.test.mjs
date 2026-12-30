@@ -16,6 +16,8 @@ mock.module(new URL("../lib/app-users.ts", import.meta.url), {
     rolesForEmail: async () => assignedRoles,
     areasForEmail: async () => [],
     approverEmailsForArea: async () => [],
+    environmentRoleAssignments: () => ({}),
+    fixedAdminEmail: () => "admin@example.test",
     isAssignedToApproverGroup: () => false,
   },
 })

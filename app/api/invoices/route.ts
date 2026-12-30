@@ -8,6 +8,7 @@ import { areasForEmail, isAssignedToApproverGroup } from "@/lib/app-users";
 import { invoiceEvents, invoiceFiles, invoiceRecords, paymentBatchItems, paymentBatches } from "@/db/schema";
 import { insertInvoiceFileWithEventQuery, insertInvoiceWithEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
+import { validNetAmount } from "@/lib/net-payment";
 import { normalizeNit } from "@/lib/dian-identifiers";
 import { invoiceIsVisible } from "@/lib/invoice-visibility";
 import { cufeConflictMessage, findInvoiceByCufe } from "@/lib/invoice-identity";
@@ -161,6 +162,28 @@ export async function GET(request?: Request) {
       : [];
     const batchesByInvoice = new Map(batchRows.map((batch) => [batch.invoiceId, batch]));
     const activeBatchInvoiceIds = new Set(activeBatchItems.map((item) => item.invoiceId));
+    const batchIds = [...new Set(rows.map((row) => row.workflowState.paymentBatchId)
+      .filter((id): id is string => typeof id === "string" && Boolean(id)))];
+    const batchAmounts = batchIds.length ? await db.select({
+      batchId: paymentBatchItems.batchId,
+      amount: invoiceRecords.amount,
+      workflowState: invoiceRecords.workflowState,
+    }).from(paymentBatchItems)
+      .innerJoin(invoiceRecords, eq(paymentBatchItems.invoiceId, invoiceRecords.id))
+      .where(and(
+        eq(paymentBatchItems.active, true),
+        inArray(paymentBatchItems.batchId, batchIds),
+        invoiceIsVisible(invoiceRecords.receivedAt, invoiceRecords.workflowState),
+        sql`${invoiceRecords.workflowState}->>'paymentBatchId' = ${paymentBatchItems.batchId}`,
+      )) : [];
+    const batchTotals = new Map<string, { billed: number; net: number; missing: number }>();
+    for (const item of batchAmounts) {
+      const total = batchTotals.get(item.batchId) ?? { billed: 0, net: 0, missing: 0 };
+      total.billed += item.amount;
+      if (validNetAmount(item.workflowState.netAmount)) total.net += item.workflowState.netAmount;
+      else total.missing += 1;
+      batchTotals.set(item.batchId, total);
+    }
     const replacementsByFileId = new Map(replacementEvents.map((event) => [event.metadata.previousFileId, event]));
     const filesByInvoice = new Map<string, InvoiceFileRow[]>();
     for (const file of fileRows) {
@@ -240,6 +263,9 @@ export async function GET(request?: Request) {
         supplier: row.supplier,
         nit: row.supplierNit,
         amount: row.amount,
+        paymentBatchTotals: typeof row.workflowState.paymentBatchId === "string"
+          ? batchTotals.get(row.workflowState.paymentBatchId)
+          : undefined,
         dueDate: row.dueDate ?? "",
         dueSource: row.dueSource,
         received: new Date(row.receivedAt).toLocaleDateString("en-CA", { timeZone: "America/Bogota" }),

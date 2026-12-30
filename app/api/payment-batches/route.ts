@@ -6,6 +6,7 @@ import { updateInvoiceWithEventQuery } from "@/lib/invoice-events";
 import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { databaseErrorCode } from "@/lib/db-errors";
 import { invoiceIsVisible } from "@/lib/invoice-visibility";
+import { validNetAmount } from "@/lib/net-payment";
 
 function parseHistory(value: string): string[] {
   try {
@@ -78,6 +79,13 @@ export async function POST(request: Request) {
     );
     if (notReady) {
       return Response.json({ error: "Todos los documentos deben estar en Preparación de pago y tener número y PDF de causación válidos." }, { status: 409 });
+    }
+    const missingNet = invoices.filter((invoice) => !validNetAmount(invoice.workflowState.netAmount));
+    if (missingNet.length) {
+      return Response.json({
+        error: `Falta valor neto en: ${missingNet.map((invoice) => invoice.number).join(", ")}.`,
+        missingNetInvoices: missingNet.map((invoice) => ({ id: invoice.id, number: invoice.number })),
+      }, { status: 400 });
     }
 
     const batchId = crypto.randomUUID();

@@ -13,6 +13,7 @@ import { invoiceEventTypes } from "@/lib/invoice-event-types";
 import { invoiceIsVisible } from "@/lib/invoice-visibility";
 import { updateInvoiceWithEvent } from "@/lib/invoice-events";
 import { activeManagedUserRoles, rolesForEmail } from "@/lib/app-users";
+import { validNetAmount } from "@/lib/net-payment";
 
 const validRoles = new Set<AppRole>([
   "Administrador",
@@ -200,6 +201,9 @@ export async function POST(
         : [];
       if (!causationFile) {
         return Response.json({ error: "Falta PDF de causación" }, { status: 400 });
+      }
+      if (invoice.currentRole === "Contabilidad" && !validNetAmount(workflowState.netAmount)) {
+        return Response.json({ error: "Falta el valor neto a pagar" }, { status: 400 });
       }
     }
 

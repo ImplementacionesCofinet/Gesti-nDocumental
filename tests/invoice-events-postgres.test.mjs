@@ -967,6 +967,10 @@ if (!connectionString) {
     const finalUpload = await uploadFile(causationFileRequest(id, "causacion-correcta.pdf"), params)
     const currentFile = await finalUpload.json()
     assert.equal(finalUpload.status, 201, JSON.stringify(currentFile))
+    const net = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", body: JSON.stringify({ updates: { netAmount: 100 } }),
+    }), params)
+    assert.equal(net.status, 200, await net.text())
     const sendWithPdf = await updateInvoice(new Request("http://localhost/api/invoices/test", {
       method: "PATCH", headers: { "content-type": "application/json" },
       body: JSON.stringify({ updates: { currentRole: "Preparación de pago", stage: "En revisión" } }),
@@ -1444,6 +1448,10 @@ if (!connectionString) {
     }), params)
     assert.equal(saveNumber.status, 200, await saveNumber.text())
     await uploadFile(causationFileRequest(id), params)
+    const net = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", body: JSON.stringify({ updates: { netAmount: 100 } }),
+    }), params)
+    assert.equal(net.status, 200, await net.text())
     const response = await updateInvoice(new Request("http://localhost/api/invoices/test", {
       method: "PATCH", headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -1506,7 +1514,7 @@ if (!connectionString) {
     await pool.query(`UPDATE invoice_records SET "current_role" = 'Preparación de pago', stage = 'En revisión',
       workflow_state = $2::jsonb WHERE id = $1`, [
       id,
-      JSON.stringify({ causationDocument: "CP-123", causationDocumentFileId: causationFileId }),
+      JSON.stringify({ causationDocument: "CP-123", causationDocumentFileId: causationFileId, netAmount: 100, netAmountRecordedByRole: "Contabilidad" }),
     ])
   }
   function paymentRequest(ids) {
@@ -1515,6 +1523,204 @@ if (!connectionString) {
       body: JSON.stringify({ invoiceIds: ids, paymentDate: "2026-12-20" }),
     })
   }
+  test("corrección auditada y rechazo de nota desde Contabilidad", async () => {
+    const id = await create("nota-contabilidad")
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Contabilidad', stage = 'En revisión' WHERE id = $1`, [id])
+    const params = { params: Promise.resolve({ invoiceId: id }) }
+    const patch = (updates) => updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", body: JSON.stringify({ updates }),
+    }), params)
+    for (const role of ["Radicador", "Aprobador", "Preparación de pago", "Aprobación de pago", "Tesorería", "Legalizaciones", "Rechazos DIAN manuales", "Administrador", "Consulta global", "Dirección contable"]) {
+      actor = { email: "otro@example.test", name: "Otro", role }
+      assert.equal((await patch({ documentTypeCorrection: "Nota crédito", documentTypeCorrectionReason: "Corrección" })).status, 403, role)
+    }
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+    assert.equal((await patch({ documentTypeCorrection: "Nota crédito", documentTypeCorrectionReason: "" })).status, 400)
+    const correction = await patch({ documentTypeCorrection: "Nota crédito", documentTypeCorrectionReason: "Comprobado en PDF" })
+    assert.equal(correction.status, 200, await correction.text())
+    const event = await pool.query(`SELECT metadata, motivo_comentario FROM factura_eventos
+      WHERE factura_id = $1 AND tipo_evento = 'correccion_tipo_documental'`, [id])
+    assert.equal(event.rows[0].metadata.documentTypeBefore, "Factura electrónica")
+    assert.equal(event.rows[0].metadata.documentTypeAfter, "Nota crédito")
+    assert.equal(event.rows[0].motivo_comentario, "Comprobado en PDF")
+    const send = { currentRole: "Rechazos DIAN manuales", stage: "Por rechazar", rejectionReason: "Nota aplicada", returnReasonCategory: "Nota crédito aplicada" }
+    assert.equal((await patch(send)).status, 400)
+    const accepted = await patch({ ...send, relatedDocumentReference: "FAC-10" })
+    assert.equal(accepted.status, 200, await accepted.text())
+    actor = { email: "rechazos@example.test", name: "Rechazos", role: "Rechazos DIAN manuales" }
+    const archived = await patch({ stage: "Archivada" })
+    assert.equal(archived.status, 200, await archived.text())
+    const row = (await pool.query("SELECT document_type, related_document_reference, stage FROM invoice_records WHERE id = $1", [id])).rows[0]
+    assert.deepEqual(row, { document_type: "Nota crédito", related_document_reference: "FAC-10", stage: "Archivada" })
+    const other = await create("factura-no-rechazo")
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Contabilidad', stage = 'En revisión' WHERE id = $1`, [other])
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+    const forbidden = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", body: JSON.stringify({ updates: { ...send, relatedDocumentReference: "FAC-10" } }),
+    }), { params: Promise.resolve({ invoiceId: other }) })
+    assert.equal(forbidden.status, 403)
+  })
+
+  test("rechazo del Aprobador sigue exigiendo nota crédito adjunta", async () => {
+    const id = await create("rechazo-aprobador")
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Aprobador', stage = 'En revisión',
+      assigned_to = 'aprobador@example.test' WHERE id = $1`, [id])
+    actor = { email: "aprobador@example.test", name: "Aprobador", role: "Aprobador" }
+    const params = { params: Promise.resolve({ invoiceId: id }) }
+    const updates = {
+      currentRole: "Rechazos DIAN manuales", stage: "Por rechazar", rejectionReason: "Factura incorrecta",
+      returnReasonCategory: "Datos incompletos o incorrectos",
+    }
+    const patch = () => updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", body: JSON.stringify({ updates }),
+    }), params)
+    assert.equal((await patch()).status, 400)
+    const form = new FormData()
+    form.set("kind", "rejection_credit_note")
+    form.set("file", new File(["%PDF-1.4 nota"], "nota.pdf", { type: "application/pdf" }))
+    const uploaded = await uploadFile(new Request("http://localhost/api/invoices/test/files", { method: "POST", body: form }), params)
+    assert.equal(uploaded.status, 201, await uploaded.text())
+    const response = await patch()
+    assert.equal(response.status, 200, await response.text())
+  })
+
+  test("neto exige entero, confirmación y permisos; lote bloquea los faltantes", async () => {
+    const id = await create("neto-permisos")
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Contabilidad', stage = 'En revisión' WHERE id = $1`, [id])
+    const params = { params: Promise.resolve({ invoiceId: id }) }
+    const patch = (updates) => updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", body: JSON.stringify({ updates }),
+    }), params)
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+    for (const netAmount of ["", -1, 0.5, null]) assert.equal((await patch({ netAmount })).status, 400)
+    assert.equal((await patch({ netAmount: 101 })).status, 400)
+    assert.equal((await patch({ netAmount: 101, netAmountConfirmed: true })).status, 200)
+    assert.equal((await patch({ netAmount: 0 })).status, 200)
+    const netEvents = await pool.query(`SELECT metadata FROM factura_eventos WHERE factura_id = $1 AND tipo_evento = 'actualizacion_valor_neto' ORDER BY fecha_hora`, [id])
+    assert.equal(netEvents.rows[0].metadata.netAmountBefore, null)
+    assert.equal(netEvents.rows[1].metadata.netAmountBefore, 101)
+    assert.equal(netEvents.rows[1].metadata.netAmountAfter, 0)
+    for (const role of ["Radicador", "Aprobador", "Aprobación de pago", "Tesorería", "Legalizaciones", "Rechazos DIAN manuales", "Administrador", "Consulta global", "Dirección contable"]) {
+      actor = { email: "otro@example.test", name: "Otro", role }
+      assert.equal((await patch({ netAmount: 10 })).status, 403, role)
+    }
+    await readyForPayment(id)
+    actor = { email: "pagos@example.test", name: "Pagos", role: "Preparación de pago" }
+    assert.equal((await patch({ netAmount: 20 })).status, 403)
+    await pool.query(`UPDATE invoice_records SET workflow_state = workflow_state - 'netAmount' - 'netAmountRecordedByRole' WHERE id = $1`, [id])
+    const blocked = await preparePayment(paymentRequest([id]))
+    assert.equal(blocked.status, 400)
+    assert.deepEqual((await blocked.json()).missingNetInvoices.map((item) => item.number), ["neto-permisos"])
+    assert.equal((await patch({ netAmount: 0 })).status, 200)
+    assert.equal((await patch({ netAmount: 10 })).status, 200)
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Contabilidad' WHERE id = $1`, [id])
+    actor = { email: "contabilidad@example.test", name: "Contabilidad", role: "Contabilidad" }
+    assert.equal((await patch({ netAmount: 20 })).status, 200)
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Preparación de pago' WHERE id = $1`, [id])
+    actor = { email: "pagos@example.test", name: "Pagos", role: "Preparación de pago" }
+    assert.equal((await patch({ netAmount: 30 })).status, 403)
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Aprobación de pago' WHERE id = $1`, [id])
+    assert.equal((await patch({ netAmount: 20 })).status, 403)
+  })
+
+  test("documentos antiguos sin neto continúan en aprobación y Tesorería; al volver a Preparación se completa", async () => {
+    const id = await create("historica-sin-neto-aprobacion")
+    await readyForPayment(id)
+    await pool.query(`UPDATE invoice_records SET "current_role" = 'Aprobación de pago',
+      workflow_state = workflow_state - 'netAmount' - 'netAmountRecordedByRole' WHERE id = $1`, [id])
+    const params = { params: Promise.resolve({ invoiceId: id }) }
+    const patch = (updates) => updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", body: JSON.stringify({ updates }),
+    }), params)
+    actor = { email: "aprobacion-pago@example.test", name: "Aprobación", role: "Aprobación de pago" }
+    const returned = await patch({ currentRole: "Preparación de pago", stage: "En revisión", paymentApprovalStatus: "Pendiente" })
+    assert.equal(returned.status, 200, await returned.text())
+    actor = { email: "pagos@example.test", name: "Pagos", role: "Preparación de pago" }
+    assert.equal((await patch({ netAmount: 0 })).status, 200)
+
+    const paid = await create("historica-sin-neto-tesoreria")
+    await readyForPayment(paid)
+    actor = { email: "pagos@example.test", name: "Pagos", role: "Preparación de pago" }
+    assert.equal((await preparePayment(paymentRequest([paid]))).status, 200)
+    await pool.query(`UPDATE invoice_records SET workflow_state = workflow_state - 'netAmount' - 'netAmountRecordedByRole' WHERE id = $1`, [paid])
+    const paidParams = { params: Promise.resolve({ invoiceId: paid }) }
+    actor = { email: "aprobacion-pago@example.test", name: "Aprobación", role: "Aprobación de pago" }
+    const approval = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", body: JSON.stringify({ updates: { currentRole: "Tesorería", stage: "En pago", paymentApprovalStatus: "Aprobada" } }),
+    }), paidParams)
+    assert.equal(approval.status, 200, await approval.text())
+    actor = { email: "tesoreria@example.test", name: "Tesorería", role: "Tesorería" }
+    const treasuryReturn = await updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", body: JSON.stringify({ updates: {
+        currentRole: "Contabilidad", stage: "En revisión", treasuryReturnReason: "Revisar",
+        returnReasonCategory: "Datos incompletos o incorrectos",
+      } }),
+    }), paidParams)
+    assert.equal(treasuryReturn.status, 200, await treasuryReturn.text())
+  })
+
+  test("devolución de Preparación es atómica, conserva el lote y notifica al causante activo", async () => {
+    const id = await create("devolucion-preparacion")
+    await readyForPayment(id)
+    await pool.query(`INSERT INTO factura_eventos (factura_id, tipo_evento, usuario_id, rol)
+      VALUES ($1, 'causacion', 'contabilidad@example.test', 'Contabilidad')`, [id])
+    await pool.query(`INSERT INTO payment_batches (id, payment_date, created_by) VALUES ('lote-devolucion', '2026-12-20', 'pagos@example.test')`)
+    await pool.query(`INSERT INTO payment_batch_items (batch_id, invoice_id, active) VALUES ('lote-devolucion', $1, true)`, [id])
+    await pool.query(`UPDATE invoice_records SET workflow_state = workflow_state || '{"paymentBatchId":"lote-devolucion","paymentDate":"2026-12-20"}'::jsonb WHERE id = $1`, [id])
+    const params = { params: Promise.resolve({ invoiceId: id }) }
+    const updates = { currentRole: "Contabilidad", stage: "En revisión", preparationReturnReason: "Corregir valor", returnReasonCategory: "Datos incompletos o incorrectos" }
+    const patch = () => updateInvoice(new Request("http://localhost/api/invoices/test", { method: "PATCH", body: JSON.stringify({ updates }) }), params)
+    actor = { email: "pagos@example.test", name: "Pagos", role: "Preparación de pago" }
+    await pool.query(`CREATE FUNCTION test_fail_return_notification() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      RAISE EXCEPTION 'fallo notificación de prueba'; END $$`)
+    await pool.query(`CREATE TRIGGER test_fail_return_notification BEFORE INSERT ON workflow_notifications
+      FOR EACH ROW EXECUTE FUNCTION test_fail_return_notification()`)
+    try {
+      assert.equal((await patch()).status, 500)
+      assert.equal((await pool.query('SELECT "current_role" FROM invoice_records WHERE id = $1', [id])).rows[0].current_role, "Preparación de pago")
+      assert.equal((await pool.query("SELECT active FROM payment_batch_items WHERE invoice_id = $1", [id])).rows[0].active, true)
+      assert.ok(!(await eventTypes(id)).includes("devolucion"))
+    } finally {
+      await pool.query("DROP TRIGGER test_fail_return_notification ON workflow_notifications")
+    }
+    const returned = await patch()
+    assert.equal(returned.status, 200, await returned.text())
+    const row = (await pool.query('SELECT "current_role", workflow_state FROM invoice_records WHERE id = $1', [id])).rows[0]
+    assert.equal(row.current_role, "Contabilidad")
+    assert.equal(row.workflow_state.paymentBatchId, undefined)
+    assert.equal(row.workflow_state.causationDocument, "CP-123")
+    assert.equal(row.workflow_state.netAmount, 100)
+    assert.equal((await pool.query("SELECT active FROM payment_batch_items WHERE invoice_id = $1", [id])).rows[0].active, false)
+    assert.equal((await pool.query("SELECT recipient_email FROM workflow_notifications WHERE invoice_id = $1", [id])).rows[0].recipient_email, "contabilidad@example.test")
+    assert.ok((await eventTypes(id)).includes("devolucion"))
+  })
+
+  test("devolución sin lote usa destinatarios activos si el causante ya no es elegible", async () => {
+    const id = await create("devolucion-sin-lote")
+    await readyForPayment(id)
+    await pool.query(`INSERT INTO app_users (email, roles, active) VALUES
+      ('causante-inactivo@example.test', '["Contabilidad"]', false),
+      ('segundo-contable@example.test', '["Contabilidad"]', true)`)
+    await pool.query(`INSERT INTO factura_eventos (factura_id, tipo_evento, usuario_id, rol)
+      VALUES ($1, 'causacion', 'causante-inactivo@example.test', 'Contabilidad')`, [id])
+    const params = { params: Promise.resolve({ invoiceId: id }) }
+    const send = (reason) => updateInvoice(new Request("http://localhost/api/invoices/test", {
+      method: "PATCH", body: JSON.stringify({ updates: {
+        currentRole: "Contabilidad", stage: "En revisión", preparationReturnReason: reason,
+        returnReasonCategory: "Datos incompletos o incorrectos",
+      } }),
+    }), params)
+    actor = { email: "pagos@example.test", name: "Pagos", role: "Preparación de pago" }
+    assert.equal((await send("")).status, 400)
+    const returned = await send("Ajustar causación")
+    assert.equal(returned.status, 200, await returned.text())
+    const recipients = (await pool.query("SELECT recipient_email FROM workflow_notifications WHERE invoice_id = $1 ORDER BY recipient_email", [id])).rows.map((row) => row.recipient_email)
+    assert.ok(recipients.includes("contabilidad@example.test"))
+    assert.ok(recipients.includes("segundo-contable@example.test"))
+    assert.ok(!recipients.includes("causante-inactivo@example.test"))
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM payment_batch_items WHERE invoice_id = $1", [id])).rows[0].n, 0)
+    assert.equal((await listPendingApprovals()).status, 200)
+  })
   test("lote registra eventos y ante conflicto revierte lote, movimientos y eventos", async () => {
     const one = await create("105")
     const two = await create("106")
@@ -1560,6 +1766,7 @@ if (!connectionString) {
     const secondBatch = await second.json()
     await pool.query(`UPDATE invoice_records SET workflow_state = workflow_state || '{"paymentApprovalStatus":"En espera"}'::jsonb WHERE id = $1`, [waiting])
     await pool.query(`UPDATE invoice_records SET workflow_state = workflow_state - 'causationDocument' WHERE id = $1`, [waiting])
+    await pool.query(`UPDATE invoice_records SET workflow_state = workflow_state - 'netAmount' WHERE id = $1`, [waiting])
 
     const request = () => new Request("http://localhost/api/invoices?view=payment-approval")
     actor = { email: "pagos@example.test", name: "Pagos", role: "Preparación de pago" }
@@ -1575,6 +1782,7 @@ if (!connectionString) {
     assert.ok(own.paymentBatchCreatedAt)
     assert.equal(own.paymentDate, "2026-12-20")
     assert.equal(own.causationDocument, "CP-123")
+    assert.deepEqual(own.paymentBatchTotals, { billed: 200, net: 100, missing: 1 })
     assert.equal(held.paymentApprovalStatus, "En espera")
     assert.equal(held.causationDocument, undefined)
     assert.equal(other.paymentBatchId, secondBatch.batchId)
@@ -2088,6 +2296,10 @@ if (!connectionString) {
     }
     await pool.query("UPDATE invoice_records SET workflow_state = $1 WHERE id = 'move-payment'",
       [JSON.stringify({ causationDocument: "CP-123", causationDocumentFileId: "move-pdf-valid" })])
+    response = await move("move-payment", target)
+    assert.equal(response.status, 400)
+    assert.match((await response.json()).error, /neto/)
+    await pool.query("UPDATE invoice_records SET workflow_state = workflow_state || '{\"netAmount\":0}'::jsonb WHERE id = 'move-payment'")
     response = await move("move-payment", target)
     assert.equal(response.status, 200, await response.text())
     assert.equal((await pool.query(`SELECT "current_role" FROM invoice_records WHERE id = 'move-payment'`)).rows[0].current_role, "Preparación de pago")
